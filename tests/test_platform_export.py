@@ -676,6 +676,76 @@ class PlatformPackExportTests(unittest.TestCase):
             "4dRu1OUz", "V3i1l5tv", "1.7.10", "FORGE"
         )
 
+    def test_mrpack_missing_native_release_requires_bundled_filedirector(self):
+        for optional_state in (0, 1):
+            selected = replace(
+                modrinth_package(),
+                optional=optional_state == 1,
+                optional_state=optional_state,
+                membership_id=44,
+            )
+            with (
+                self.subTest(optional_state=optional_state),
+                patch(
+                    "models.platform_export.ModrinthProvider.get_versions",
+                    return_value={},
+                ),
+            ):
+                arguments = (
+                    build(), [selected], "filedirector:V3i1l5tv",
+                    REPOSITORY, "./mods/", APPLICATION,
+                )
+                with self.assertRaisesRegex(
+                    PlatformExportError, "Select 'Include in archive'"
+                ):
+                    PlatformPackExport.render_mrpack(
+                        *arguments, source_mode="hybrid", delivery="hosted"
+                    )
+
+                archive = PlatformPackExport.render_mrpack(
+                    *arguments, source_mode="hybrid", delivery="bundled"
+                )
+                with archive, zipfile.ZipFile(archive) as result:
+                    index = json.loads(result.read("modrinth.index.json"))
+                    bundle = json.loads(result.read(
+                        "overrides/config/mod-director/solder.bundle.json"
+                    ))
+                self.assertNotIn(
+                    "mods/native-mod.jar",
+                    [entry["path"] for entry in index["files"]],
+                )
+                self.assertEqual(
+                    [entry["url"] for entry in bundle["url"]],
+                    [REPOSITORY + "native-mod/native-mod-1.0.jar"],
+                )
+
+    def test_mrpack_hosted_filedirector_keeps_advanced_choices(self):
+        for optional_state in (0, 1, 2):
+            selected = replace(
+                modrinth_package(),
+                optional_state=optional_state,
+                membership_id=44,
+            )
+            group = SimpleNamespace(
+                items=(SimpleNamespace(build_modversion_id=44),)
+            )
+            with self.subTest(optional_state=optional_state):
+                archive = PlatformPackExport.render_mrpack(
+                    build(), [selected], "filedirector:V3i1l5tv",
+                    REPOSITORY, "./mods/", APPLICATION,
+                    source_mode="hybrid", delivery="hosted",
+                    optional_groups=(group,),
+                )
+                with archive, zipfile.ZipFile(archive) as result:
+                    remote = json.loads(result.read(
+                        "overrides/config/mod-director/solder.remote.json"
+                    ))
+                self.assertEqual(
+                    remote["url"],
+                    APPLICATION + "filedirector/example-pack/2.0/"
+                    "modrinth-fallback.bundle.json",
+                )
+
     def test_mrpack_can_bootstrap_solderpy_loader_from_api(self):
         with patch(
             "models.platform_export.ModrinthProvider.list_versions",

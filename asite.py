@@ -4,10 +4,9 @@ from pathlib import Path
 import tempfile
 import boto3
 import requests
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
-from api import solderpy_version
-from flask import Blueprint, app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, app, current_app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from models.build import (
     Build,
     InvalidJavaRuntimeError,
@@ -39,7 +38,7 @@ from models.distribution_settings import (
     DistributionSettings,
     DistributionSettingsError,
 )
-from models.distribution import DistributionExportError
+from models.distribution import DistributionExport, DistributionExportError
 from models.key import Key
 from models.mcinstance import (
     MCInstanceExport,
@@ -99,16 +98,13 @@ from models.session import Session
 from models.user import User
 from mysql import connector
 from werkzeug.utils import secure_filename
-from models.common import api_only, app_url, public_repo_url, debug, host, port, md5_repo_url, R2_URL, db_name, R2_BUCKET, new_user, migratetechnic, solderpy_version, R2_REGION, R2_ENDPOINT, R2_ACCESS_KEY, R2_SECRET_KEY, UPLOAD_FOLDER, common, DB_IS_UP, cache_size, cache_ttl, write_api, curseforge_api_key, legacy_modversion_adding
+from models.common import app_url, public_repo_url, debug, host, port, md5_repo_url, R2_URL, db_name, R2_BUCKET, new_user, migratetechnic, solderpy_version, R2_REGION, R2_ENDPOINT, R2_ACCESS_KEY, R2_SECRET_KEY, UPLOAD_FOLDER, common, cache_size, cache_ttl, curseforge_api_key, legacy_modversion_adding
 from models.user_modpack import User_modpack
 from models.errorPrinter import ErrorPrinter
 
 __version__ = solderpy_version
 
 asite = Blueprint("asite", __name__)
-
-if DB_IS_UP == 1 and not api_only:
-    Session.start_session_loop()
 
 
 def _redirect_back():
@@ -257,7 +253,7 @@ def inject_menu():
         markedbuildid2=markedbuildid2,
         solderversion=solderpy_version,
         pinnedmodpacks=pinnedmodpacks,
-        write_api_enabled=write_api,
+        write_api_enabled=current_app.config["WRITE_API"],
         night_mode=bool(getattr(g, "solder_night_mode", False)),
     )
 
@@ -363,7 +359,7 @@ def manage_modversion(mod_id, version_id):
         return render_template("404.html", error="Mod version not found"), 404
 
     if request.method == "POST":
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         if "verify_zip_submit" in request.form:
             try:
@@ -642,7 +638,7 @@ def newmodversion(id):
             request.form.get("notes", request.form.get("internal_note", "")),
             "enforce" in request.form,
         )
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         clear_api_caches()
         flash("updated " + id, "success")
@@ -1108,7 +1104,7 @@ def maven_artifact(artifact_id):
                     artifact_id,
                     request.form.get("solderpy_loader_direct") == "1",
                 )
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
                 flash("updated SolderPy Modpack Loader Maven downloads", "success")
@@ -1311,7 +1307,7 @@ def mainsettings():
                         len(result.failures) - 25,
                     )
             if result.converted_mods:
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
             flash(message, "success")
@@ -1394,7 +1390,7 @@ def mainsettings():
         return redirect(url_for("asite.mainsettings"))
 
     distribution_settings = DistributionSettings.get_all()
-    return render_template("mainsettings.html", nam=__name__, deb=debug, host=host, port=port, app_url=app_url, public_repo_url=public_repo_url, md5_repo_url=md5_repo_url, r2_url=R2_URL, db_name=db_name, versr=__version__, r2_bucket=R2_BUCKET, newuser=new_user, technic=migratetechnic, DB_IS_UP=DB_IS_UP, cache_size=cache_size, cache_ttl=cache_ttl, distribution_settings=distribution_settings, curseforge_api_configured=bool(curseforge_api_key), legacy_modversion_adding=legacy_modversion_adding)
+    return render_template("mainsettings.html", nam=__name__, deb=debug, host=host, port=port, app_url=app_url, public_repo_url=public_repo_url, md5_repo_url=md5_repo_url, r2_url=R2_URL, db_name=db_name, versr=__version__, r2_bucket=R2_BUCKET, newuser=new_user, technic=migratetechnic, DB_IS_UP=1 if current_app.config["DATABASE_READY"] else 2, cache_size=cache_size, cache_ttl=cache_ttl, distribution_settings=distribution_settings, curseforge_api_configured=bool(curseforge_api_key), legacy_modversion_adding=legacy_modversion_adding)
 
 
 @asite.route("/platform-export-overrides", methods=["GET", "POST"])
@@ -1709,7 +1705,7 @@ def apitokens():
         session["token"], request.remote_addr
     ):
         return redirect(url_for("alogin.login"))
-    if not write_api:
+    if not current_app.config["WRITE_API"]:
         return render_template("404.html", error="Not Found"), 404
 
     user_id = Session.get_user_id(session["token"])
@@ -1850,7 +1846,7 @@ def modpackbuild(id):
             except (AdvancedOptionalError, ValueError) as error:
                 flash(str(error), "error")
             else:
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
                 flash(message, "success")
@@ -2243,7 +2239,7 @@ def advanced_optionals(build_id):
             )
         # Advanced choices can now change the public Technic manifest. Clear
         # only this process's short-lived read cache after any submitted edit.
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         clear_api_caches()
         return redirect(
@@ -2453,6 +2449,30 @@ def _hosted_export_allowed(build):
         return True
     flash("Hosted configs require a published, non-private build.", "error")
     return False
+
+
+def _hosted_distribution_url(endpoint, **values):
+    """Link hosted exports to the public service when its routes are not local."""
+    if endpoint in current_app.view_functions:
+        return url_for(endpoint, **values)
+
+    try:
+        base = DistributionExport.application_base(app_url)
+    except DistributionExportError as error:
+        raise PlatformExportError(str(error)) from error
+    pack_slug = quote(str(values.pop("pack_slug")), safe="-._~")
+    selector = quote(str(values.pop("selector")), safe="-._~")
+    if endpoint == "distribution_api.packwiz_pack":
+        source = values.pop("source", "solder")
+        source_path = "" if source == "solder" else f"/{quote(source, safe='-._~')}"
+        path = f"/packwiz/{pack_slug}/{selector}{source_path}/pack.toml"
+    elif endpoint == "distribution_api.filedirector_remote":
+        bundle = quote(str(values.pop("bundle_name")), safe="-._~")
+        path = f"/filedirector/{pack_slug}/{selector}/{bundle}.remote.json"
+    else:
+        raise ValueError("Unsupported hosted distribution endpoint")
+    query = urlencode({key: value for key, value in values.items() if value is not None}, doseq=True)
+    return base + path + (f"?{query}" if query else "")
 
 
 def _render_native_platform_archive(
@@ -2666,7 +2686,7 @@ def export_packwiz(id):
             if "forge_version" in request.args:
                 route_values["forge_version"] = request.args.get("forge_version")
             return redirect(
-                url_for("distribution_api.packwiz_pack", **route_values)
+                _hosted_distribution_url("distribution_api.packwiz_pack", **route_values)
             )
         archive = PlatformPackExport.render_packwiz(
             build,
@@ -2706,7 +2726,7 @@ def export_filedirector(id):
                 build, request.args.get("selector")
             )
             return redirect(
-                url_for(
+                _hosted_distribution_url(
                     "distribution_api.filedirector_remote",
                     pack_slug=build.modpack_slug,
                     selector=selector,
@@ -3171,7 +3191,7 @@ def modpacklibrary_post():
             ModpackBootstrapSettings.save(
                 request.form["modid"], request.form["check"] == "1"
             )
-            from api import clear_api_caches
+            from models.api_cache import clear_api_caches
 
             clear_api_caches()
             flash("updated SolderPy Modpack Loader cleanup policy", "success")
@@ -3179,7 +3199,7 @@ def modpacklibrary_post():
             ModpackBootstrapSettings.save_always_hash_files(
                 request.form["modid"], request.form["check"] == "1"
             )
-            from api import clear_api_caches
+            from models.api_cache import clear_api_caches
 
             clear_api_caches()
             flash("updated SolderPy Modpack Loader hashing policy", "success")

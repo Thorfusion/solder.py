@@ -1,14 +1,10 @@
 import hashlib
 import json
 import logging
-from threading import RLock
 
-from cachetools import cached, TTLCache
 from flask import Blueprint, current_app, g, jsonify, request
 
 from models.common import (
-    cache_size,
-    cache_ttl,
     public_repo_url,
     solderpy_version,
     write_api,
@@ -23,6 +19,7 @@ from models.bootstrap_manifest import (
 from models.bootstrap_signing import BootstrapSigning, BootstrapSigningError
 from models.key import Key
 from models.cache_revision import CacheRevision
+from models.api_cache import api_cached as _api_cached, clear_api_caches
 from models.mod import Mod
 from models.modversion import Modversion
 from models.mod_dependency import ModDependency
@@ -32,22 +29,7 @@ from models.platform_export_override import PlatformExportOverride
 from models.technic_solderpy_loader import TechnicSolderPyLoader
 
 api = Blueprint("api", __name__)
-_api_caches = []
 logger = logging.getLogger(__name__)
-
-
-def _api_cached(key):
-    # Gunicorn serves this application with multiple threads, while cachetools
-    # cache objects require external synchronization for shared access.
-    cache = TTLCache(cache_size, cache_ttl)
-    _api_caches.append(cache)
-    return cached(cache, key=key, lock=RLock())
-
-
-def clear_api_caches():
-    """Discard read responses after a successful write in this process."""
-    for cache in _api_caches:
-        cache.clear()
 
 
 def _cache_key(*path_parts):
@@ -70,7 +52,7 @@ def _cache_key(*path_parts):
 
 def _read_principal():
     """Authenticate Technic-style read requests when write API is enabled."""
-    if not write_api:
+    if not current_app.config.get("WRITE_API", write_api):
         return None
     if not hasattr(g, "read_api_principal"):
         g.read_api_principal = ApiToken.authenticate(
@@ -325,7 +307,7 @@ def api_info():
         {
             "api": "solder.py",
             "version": "v" + solderpy_version,
-            "stream": "DEV",
+            "stream": "STABLE",
             "capabilities": {
                 "advanced_optionals": True,
                 "bootstrap_manifest": True,
@@ -335,7 +317,7 @@ def api_info():
                 "build_comparison": True,
                 "optional_manifests": True,
                 "server_manifests": True,
-                "write_api": write_api,
+                "write_api": current_app.config.get("WRITE_API", write_api),
             },
         }
     )

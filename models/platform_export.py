@@ -1501,6 +1501,27 @@ class PlatformPackExport:
                 raise PlatformExportError(
                     "Hosted FileDirector configs require a published, non-private build."
                 )
+            if source_mode == "hybrid" and bundle_name == "modrinth-fallback":
+                grouped_memberships = {
+                    item.build_modversion_id
+                    for group in optional_groups or ()
+                    for item in group.items
+                }
+                if any(
+                    package.is_native_modrinth
+                    and cls._optional_state(package) != 2
+                    and package.membership_id not in grouped_memberships
+                    for package in packages
+                ):
+                    # These packages remained after native MRPack selection
+                    # because their exact upstream release was unavailable.
+                    # The hosted endpoint cannot recover that export decision.
+                    raise PlatformExportError(
+                        "A Modrinth file could not be resolved for native "
+                        "installation. Select 'Include in archive' for "
+                        "FileDirector configuration so it downloads every "
+                        "fallback package."
+                    )
             DistributionExport.repository_base(public_repo_url)
             hosted_bundle_name = (
                 "mods"

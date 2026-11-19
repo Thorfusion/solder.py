@@ -1,0 +1,64 @@
+"""Live readiness failures must remain bounded and independent of sessions."""
+
+import unittest
+from unittest.mock import Mock, patch
+
+from tests.environment import configure_test_environment
+
+
+configure_test_environment()
+
+
+class HealthReadinessTests(unittest.TestCase):
+    def test_api_only_database_loss_returns_503_without_creating_a_session(self):
+        from models.runtime import RuntimeSettings
+
+        with patch("boto3.client"):
+            from app import create_app
+        application = create_app(RuntimeSettings.from_environment({"API_ONLY": "true"}))
+        application.testing = True
+        self.assertIsNone(application.secret_key)
+        with (
+            patch("models.database.DISABLE_is_setup", False),
+            patch("models.database.connector.connect", side_effect=RuntimeError("offline")) as connect,
+            patch("models.database.ErrorPrinter.message"),
+            patch("models.database.flash") as flash,
+        ):
+            response = application.test_client().get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json, {"status": "unavailable"})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertNotIn("Set-Cookie", response.headers)
+        flash.assert_not_called()
+        for name in ("connection_timeout", "read_timeout", "write_timeout"):
+            self.assertEqual(connect.call_args.kwargs[name], 2)
+
+    def test_health_catches_unexpected_connection_acquisition_failures(self):
+        from models.startup import database_available
+
+        with patch("models.database.DISABLE_is_setup", False), patch(
+            "models.startup.Database.get_connection", side_effect=RuntimeError("acquisition failed"),
+        ) as connect:
+            self.assertFalse(database_available())
+        connect.assert_called_once_with(notify=False, timeout=2)
+
+    def test_health_closes_resources_after_query_timeout(self):
+        from models.startup import database_available
+
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        cursor.execute.side_effect = TimeoutError("query timed out")
+        with patch("models.database.DISABLE_is_setup", False), patch(
+            "models.startup.Database.get_connection", return_value=connection,
+        ):
+            self.assertFalse(database_available())
+        cursor.close.assert_called_once()
+        connection.close.assert_called_once()
+
+    def test_regular_database_connections_keep_existing_timeout_defaults(self):
+        from models.database import Database
+
+        with patch("models.database.connector.connect") as connect:
+            Database.get_connection()
+        for name in ("connection_timeout", "read_timeout", "write_timeout"):
+            self.assertNotIn(name, connect.call_args.kwargs)

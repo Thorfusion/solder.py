@@ -1,0 +1,18 @@
+# Replace the domain as in the README installation example.
+solder.example.com {
+	encode zstd gzip
+
+	handle_path /mods/* {
+		root * /srv/solder-mods
+		file_server
+	}
+
+	@public_api path /api /api/* /packwiz/* /filedirector/*
+	handle @public_api {
+		reverse_proxy solderpy-api:5000
+	}
+
+	handle {
+		reverse_proxy solderpy:5000
+	}
+}

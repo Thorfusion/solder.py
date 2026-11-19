@@ -1,4 +1,4 @@
-"""Boot a built solder.py image and verify its public health endpoint."""
+"""Verify image startup and unhealthy readiness when MySQL is unavailable."""
 
 from __future__ import annotations
 
@@ -28,6 +28,9 @@ def main(image: str) -> None:
             container,
             "--publish",
             f"127.0.0.1:0:{container_port}",
+            "--health-interval=1s",
+            "--health-start-period=1s",
+            "--health-retries=2",
             "--env",
             f"APP_PORT={container_port}",
             "--env",
@@ -76,6 +79,17 @@ def main(image: str) -> None:
                     and payload.get("api") == "solder.py"
                     and payload.get("capabilities", {}).get("write_api") is False
                 ):
+                    try:
+                        urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/health", timeout=3
+                        ).close()
+                    except urllib.error.HTTPError as error:
+                        if error.code != 503:
+                            raise AssertionError(
+                                f"Missing database readiness returned {error.code}"
+                            ) from error
+                    else:
+                        raise AssertionError("Missing database reported ready")
                     health = subprocess.check_output(
                         [
                             "docker",
@@ -86,11 +100,11 @@ def main(image: str) -> None:
                         ],
                         text=True,
                     ).strip()
-                    if health == "healthy":
-                        print(f"Container smoke test passed: {payload}")
+                    if health == "unhealthy":
+                        print("Container smoke test passed: unavailable MySQL reports unhealthy")
                         return
                     last_error = RuntimeError(
-                        f"API is ready but Docker health status is {health!r}"
+                        f"Waiting for unavailable MySQL to mark Docker unhealthy: {health!r}"
                     )
                 else:
                     last_error = RuntimeError(

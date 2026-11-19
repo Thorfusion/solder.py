@@ -232,16 +232,24 @@ def _director_bundle(pack_slug, selector, bundle_name, setting):
             packages = DistributionExport.load_packages(
                 build.id, optional=optional
             )
+        optional_groups = AdvancedOptional.get_active_groups_for_packages(
+            build.id, packages
+        )
         if bundle_name == "modrinth-fallback":
+            # MRPack leaves advanced choices to the downloader, including
+            # members whose basic/Technic state is required or optional.
+            grouped_memberships = {
+                item.build_modversion_id
+                for group in optional_groups
+                for item in group.items
+            }
             packages = [
                 package
                 for package in packages
                 if not package.is_native_modrinth
                 or package.optional_state == 2
+                or package.membership_id in grouped_memberships
             ]
-        optional_groups = AdvancedOptional.get_active_groups_for_packages(
-            build.id, packages
-        )
         native_files = (
             PlatformPackExport.stored_native_modrinth_files(build, packages)
             if source == "hybrid"
@@ -295,10 +303,17 @@ def _director_remote(pack_slug, selector, bundle_name, setting, bundle_endpoint)
     }
     if source == "hybrid":
         route_values["source"] = source
-    bundle_url = base_url + url_for(
+    bundle_path = url_for(
         bundle_endpoint,
         **route_values,
     )
+    # APP_URL already supplies the public mount point. url_for includes the
+    # backend SCRIPT_NAME, which may be the same path or a different internal
+    # mount; keep only the application-relative path before joining them.
+    script_root = request.script_root.rstrip("/")
+    if script_root and bundle_path.startswith(script_root + "/"):
+        bundle_path = bundle_path[len(script_root):]
+    bundle_url = base_url + bundle_path
     return _response(FileDirectorExport.remote(bundle_url), "application/json")
 
 

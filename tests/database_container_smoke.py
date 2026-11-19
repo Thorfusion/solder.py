@@ -40,6 +40,7 @@ def database_environment(
     host: str,
     *,
     api_only: bool = False,
+    management_only: bool = False,
     write_api: bool = False,
     user: str = DATABASE_USER,
     password: str = DATABASE_PASSWORD,
@@ -48,6 +49,7 @@ def database_environment(
         "APP_PORT": "5000",
         "APP_URL": "https://solder.example.invalid/",
         "API_ONLY": str(api_only).lower(),
+        "MANAGEMENT_ONLY": str(management_only).lower(),
         "WRITE_API": str(write_api).lower(),
         "AWS_EC2_METADATA_DISABLED": "true",
         "CACHE_SIZE": "100",
@@ -66,6 +68,7 @@ def database_environment(
         # The smoke endpoint is deliberately plain HTTP on loopback. Production
         # keeps Secure cookies enabled behind its HTTPS reverse proxy.
         "SESSION_COOKIE_SECURE": "false",
+        "SECRET_KEY": "database-smoke-shared-session-secret",
     }
     arguments: list[str] = []
     for key, value in values.items():
@@ -186,12 +189,13 @@ def verify_read_only_api_startup(image: str, network: str, database_container: s
         "GRANT SELECT ON solder.* TO 'solder-readonly'@'%';",
     )
     command = (
-        "from models.common import DB_IS_UP; from app import app; "
+        "import sys; from app import app; "
         "routes = {rule.rule for rule in app.url_map.iter_rules()}; "
         "required = {'/api/', '/packwiz/<pack_slug>/<selector>/pack.toml', "
         "'/filedirector/<pack_slug>/<selector>/<bundle_name>.bundle.json'}; "
-        "raise SystemExit(0 if DB_IS_UP == 1 and required <= routes "
-        "and '/mainsettings' not in routes else 1)"
+        "raise SystemExit(0 if app.config['DATABASE_READY'] and required <= routes "
+        "and '/mainsettings' not in routes and not "
+        "({'asite', 'asetup', 'alogin', 'api_write'} & sys.modules.keys()) else 1)"
     )
     result = subprocess.run(
         [
@@ -1357,11 +1361,15 @@ def wait_for_application(container: str, endpoint: str) -> None:
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            payload = request_json(endpoint)
-            if payload.get("api") == "solder.py":
+            request_json(endpoint)
+            health = docker(
+                "inspect", "--format", "{{.State.Health.Status}}", container,
+                capture_output=True,
+            ).stdout.strip()
+            if health == "healthy":
                 return
-            last_error = AssertionError(f"Unexpected API response: {payload}")
-        except (OSError, ValueError, urllib.error.URLError) as error:
+            last_error = AssertionError(f"Docker health status: {health}")
+        except (AssertionError, OSError, ValueError, urllib.error.URLError) as error:
             last_error = error
         if not container_running(container):
             raise RuntimeError(f"solder.py exited before becoming ready: {last_error}")
@@ -2039,13 +2047,16 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             verify_technic_migration(database_container)
 
         if fixture is not None:
-            verify_read_only_api_startup(image, network, database_container)
             seed_dependency_scenario(database_container)
             seed_api_access_scenario(database_container)
             seed_mcinstance_scenario(database_container)
         start_maven_fixture(image, network, maven_container)
 
         application_environment = database_environment("mysql", write_api=True)
+        # Exercise schema repair and management sessions across real processes.
+        application_environment.extend((
+            "--env", "GUNICORN_WORKERS=2", "--env", "GUNICORN_THREADS=4",
+        ))
         if fixture is not None and fixture.name == "solderpy.sql":
             # This historical database has no login_attempts table. Even if a
             # deployment carries the old skip flag, startup must repair it.
@@ -2075,18 +2086,21 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             ["docker", "port", application_container, "5000/tcp"], text=True
         ).strip()
         base_url = f"http://127.0.0.1:{port_mapping.rsplit(':', 1)[1]}"
-        wait_for_application(application_container, f"{base_url}/api/")
+        wait_for_application(application_container, f"{base_url}/health")
         if fixture is None:
             # A real first boot must create the schema before exposing login.
             verify_fresh_schema(database_container)
             with urllib.request.urlopen(f"{base_url}/setup", timeout=5) as response:  # nosec B310
                 if response.status != 200:
                     raise AssertionError("First-boot setup page was not available")
+            from setup_smoke import exercise_initial_setup
+
+            exercise_initial_setup(image, network, database_container)
             seed_fresh_database(database_container)
-            verify_read_only_api_startup(image, network, database_container)
             seed_dependency_scenario(database_container)
             seed_api_access_scenario(database_container)
             seed_mcinstance_scenario(database_container)
+        verify_read_only_api_startup(image, network, database_container)
         login_table_count = mysql(
             database_container,
             "SELECT COUNT(*) FROM information_schema.TABLES "
@@ -2281,6 +2295,10 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             application_container,
             legacy_jar_md5,
         )
+        if fixture is None:
+            from deployment_smoke import exercise_split_deployment
+
+            exercise_split_deployment(image, network, database_container, write_token)
         failed = False
         fixture_name = fixture.name if fixture is not None else "fresh database"
         print(f"Database image test passed: {fixture_name}")

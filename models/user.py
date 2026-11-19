@@ -2,7 +2,7 @@ import datetime
 import logging
 
 from flask import flash
-from models.common import DB_IS_UP, new_user
+from models.common import new_user
 
 from .database import Database
 from .modpack import Modpack
@@ -10,6 +10,10 @@ from .passhasher import Passhasher
 
 
 logger = logging.getLogger(__name__)
+
+
+class SetupAlreadyComplete(RuntimeError):
+    """Another setup request has already created the first user."""
 
 
 class User:
@@ -49,6 +53,20 @@ class User:
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
+            if setup and not new_user:
+                # Serialize the existence check and insertion across workers.
+                # This is a fresh connection; closing it in finally releases
+                # the lock after commit or rollback, including failed setup.
+                cur.execute(
+                    "SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), "
+                    "':solderpy-initial-user'), 256), 10) AS acquired"
+                )
+                acquired = cur.fetchone()
+                if not acquired or acquired["acquired"] != 1:
+                    raise TimeoutError("Initial user setup is busy; try again.")
+                cur.execute("SELECT 1 FROM users LIMIT 1")
+                if cur.fetchone() is not None:
+                    raise SetupAlreadyComplete("Initial user setup is already complete.")
             now = datetime.datetime.now()
             password = Passhasher.hasher(hash1, username)
             add_user = ("INSERT INTO users (username, email, password, created_ip, last_ip, created_at, updated_at, updated_by_ip, created_by_user_id, updated_by_user_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)")
@@ -56,7 +74,7 @@ class User:
             cur.execute(add_user, data_user)
             cur.execute("SELECT LAST_INSERT_ID() AS id")
             id = cur.fetchone()["id"]
-            if new_user is True or setup == True and DB_IS_UP == 0:
+            if new_user or setup:
                 cur.execute("INSERT INTO user_permissions (user_id, solder_full, solder_users, solder_keys, solder_clients, solder_env, mods_create, mods_manage, mods_delete, modpacks_create, modpacks_manage, modpacks_delete) VALUES (%s, 1, 1, 1, 1, 1, 1, 1, 1 ,1 ,1 ,1)", (id,))
             else:
                 cur.execute("INSERT INTO user_permissions (user_id) VALUES (%s)", (id,))
@@ -65,8 +83,10 @@ class User:
             conn.rollback()
             raise
         finally:
-            cur.close()
-            conn.close()
+            try:
+                cur.close()
+            finally:
+                conn.close()
         return cls(id, username, email, password, ip, ip, now, now, ip, creator_id, creator_id, False)
 
     @staticmethod
@@ -237,7 +257,7 @@ class User:
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
-            cur.execute("SELECT * FROM users")
+            cur.execute("SELECT 1 FROM users LIMIT 1")
             check = cur.fetchone()
         except Exception:
             flash("failed to check for existing users", "error")

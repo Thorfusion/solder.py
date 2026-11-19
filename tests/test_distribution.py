@@ -713,6 +713,66 @@ class DistributionRouteTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertIn("manual-mod-2.0.jar", entries[0]["url"])
 
+    def test_filedirector_fallback_keeps_advanced_modrinth_choices(self):
+        native = package(
+            "native-mod",
+            integration_provider="MODRINTH",
+            integration_project_id="native-project",
+            integration_version_id="native-version",
+            membership_id=45,
+        )
+        fallback = package("manual-mod")
+        for optional_state in (0, 1, 2):
+            grouped = package(
+                "grouped-mod",
+                optional=optional_state == 1,
+                optional_state=optional_state,
+                membership_id=44,
+                integration_provider="MODRINTH",
+                integration_project_id="grouped-project",
+                integration_version_id="grouped-version",
+            )
+            group = AdvancedOptionalGroup(
+                id=3,
+                build_id=7,
+                name="Choose a map",
+                description="",
+                selection_type=SINGLE,
+                sort_order=0,
+                items=[AdvancedOptionalItem(
+                    id=9,
+                    group_id=3,
+                    build_modversion_id=44,
+                    selected_by_default=True,
+                    sort_order=0,
+                    optional_state=optional_state,
+                )],
+            )
+            with (
+                self.subTest(optional_state=optional_state),
+                patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+                patch.object(routes.DistributionExport, "load_build", return_value=build()),
+                patch.object(routes.DistributionExport, "load_packages", return_value=[native, grouped, fallback]),
+                patch.object(routes.AdvancedOptional, "get_active_groups_for_packages", return_value=[group]),
+            ):
+                response = self.client.get(
+                    "/filedirector/example-pack/1.0/modrinth-fallback.bundle.json"
+                )
+
+                self.assertEqual(response.status_code, 200)
+                entries = response.get_json()["url"]
+                self.assertEqual(
+                    [entry["fileName"] for entry in entries],
+                    ["grouped-mod-2.0.jar", "manual-mod-2.0.jar"],
+                )
+                self.assertEqual(
+                    entries[0]["installationPolicy"]["optionalKey"],
+                    "Choose a map",
+                )
+                self.assertTrue(
+                    entries[0]["installationPolicy"]["selectedByDefault"]
+                )
+
     def test_filedirector_remote_file_keeps_channel_url(self):
         with (
             patch.object(
@@ -736,6 +796,51 @@ class DistributionRouteTests(unittest.TestCase):
                 "recommended/mods.bundle.json"
             },
         )
+
+    def test_filedirector_remote_uses_public_mount_once(self):
+        cases = (
+            ("https://public.example.test/solder/", ""),
+            ("https://public.example.test/solder/", "/solder"),
+            ("https://public.example.test/solder/", "/internal"),
+            ("https://public.example.test/", "/internal"),
+            ("https://public.example.test/solder%20packs/", "/internal mount"),
+            ("https://public.example.test/solder%20ui/", "/solder ui"),
+            ("https://public.example.test/s%C3%B6ld%C3%A9r/",
+             "/s\u00f6ld\u00e9r".encode("utf-8").decode("latin1")),
+        )
+        for application_url, script_name in cases:
+            with (
+                self.subTest(application_url=application_url, script_name=script_name),
+                patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+                patch.object(routes.DistributionExport, "load_build", return_value=build()),
+                patch.object(routes, "app_url", application_url),
+            ):
+                response = self.client.get(
+                    "/filedirector/example-pack/1.0%20beta+1/mods.remote.json?source=hybrid",
+                    headers={"Host": "attacker.example"},
+                    environ_overrides={"SCRIPT_NAME": script_name},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(), {
+                    "url": application_url.rstrip("/")
+                    + "/filedirector/example-pack/1.0%20beta+1/mods.bundle.json?source=hybrid"
+                })
+
+    def test_filedirector_remote_requires_configured_public_url(self):
+        for application_url in (None, ""):
+            with (
+                self.subTest(application_url=application_url),
+                patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+                patch.object(routes.DistributionExport, "load_build", return_value=build()),
+                patch.object(routes, "app_url", application_url),
+                patch.object(self.application.logger, "warning"),
+            ):
+                response = self.client.get(
+                    "/filedirector/example-pack/1.0/mods.remote.json",
+                    environ_overrides={"SCRIPT_NAME": "/solder"},
+                )
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.text, routes.PUBLIC_EXPORT_ERROR)
 
     def test_hybrid_hosted_routes_use_validated_modrinth_urls(self):
         native_package = package(

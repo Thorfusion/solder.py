@@ -391,7 +391,7 @@ Create a Compose `.env` file beside `compose.yml`. Use different, randomly
 generated values in production and do not commit this file:
 
 ```dotenv
-SOLDER_IMAGE=thorfusion/solderpy:1.10.2
+SOLDER_IMAGE=thorfusion/solderpy:1.10.3
 SOLDER_DB_PASSWORD=replace-with-a-long-random-password
 MYSQL_ROOT_PASSWORD=replace-with-another-long-random-password
 SOLDER_SECRET_KEY=replace-with-a-long-random-application-secret
@@ -771,6 +771,47 @@ API_ONLY=True
 ```dotenv
 MANAGEMENT_ONLY=True
 ```
+
+Leave both settings false for the default combined installation. Do not enable
+both at once. Management-only also disables the public Packwiz and FileDirector
+routes; `WRITE_API` remains a separate setting.
+
+The Docker image uses these defaults:
+
+| Mode | Workers | Threads per worker |
+| --- | ---: | ---: |
+| Combined | 1 | 8 |
+| Management-only | 1 | 8 |
+| API-only | 2 | 4 |
+
+Set `GUNICORN_WORKERS` and `GUNICORN_THREADS` to positive integers to override
+either value for that container. Keep `SECRET_KEY` stable across management
+workers. Docker checks `/health`, which works in every mode and reports whether
+startup completed successfully and the database is reachable.
+
+To split the Docker/Caddy installation above, save
+[compose.split.yml](docs/examples/compose.split.yml) and
+[Caddyfile.split](docs/examples/Caddyfile.split) beside your existing `compose.yml`.
+Use an image containing these deployment settings, then run:
+
+```bash
+docker compose -f compose.yml -f compose.split.yml up -d
+```
+
+This runs management and API from the same image with the same database and mod
+repository. Management completes schema repair before the API service starts.
+In Docker, repair runs before Gunicorn forks its workers, under a database lock
+shared with other writable instances.
+Caddy sends `/api/*`, `/packwiz/*`, and `/filedirector/*` to the API service,
+serves `/mods/*` itself, and sends management pages to the management service.
+The example uses the existing database account; the API service can instead
+use a MySQL account with `SELECT` access to the repaired application database.
+For upgrades, start management first and wait for it to become healthy before
+restarting the API service. The services must use compatible application versions.
+
+If management runs behind a VPN, keep its proxy address private. Send writable
+API requests to that trusted management address; the public API service in this
+example has `WRITE_API=False`.
 
 ### Writable API
 

@@ -877,7 +877,14 @@ class Database:
             )
 
     @staticmethod
-    def get_connection() -> connector.connection:
+    def get_connection(*, notify=True, timeout=None) -> connector.connection:
+        options = {}
+        if timeout is not None:
+            options.update(
+                connection_timeout=int(timeout),
+                read_timeout=int(timeout),
+                write_timeout=int(timeout),
+            )
         try:
             conn: connector.MySQLConnection = connector.connect(
                 host=db_host,
@@ -885,12 +892,13 @@ class Database:
                 user=db_user,
                 password=db_pass,
                 database=db_name,
+                **options,
             )
         except Exception as error:
             ErrorPrinter.message("Database connection failed.", error)
             # Connections are also checked while the application is importing,
             # before Flask has established a request context.
-            if has_request_context():
+            if notify and has_request_context():
                 flash("Error connecting to database", "error")
             return None
         return conn

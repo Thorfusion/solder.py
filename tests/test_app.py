@@ -46,7 +46,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         cls.client = cls.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
-        self.assertEqual(self.app_module.__version__, "1.10.2")
+        self.assertEqual(self.app_module.__version__, "1.10.3")
 
     def test_management_session_cookie_has_safe_defaults(self):
         self.assertTrue(self.app_module.app.config["SESSION_COOKIE_HTTPONLY"])
@@ -144,7 +144,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=True,
             ),
             patch("asite.ModpackBootstrapSettings.save") as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modpacklibrary",
@@ -173,7 +173,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch(
                 "asite.ModpackBootstrapSettings.save_always_hash_files"
             ) as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modpacklibrary",
@@ -688,7 +688,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             "created_at": None,
         }
         with (
-            patch("asite.write_api", True),
+            patch.dict(self.app_module.app.config, {"WRITE_API": True}),
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.Session.get_user_id", return_value=4),
             patch("asite.ApiToken.create", return_value=created) as create,
@@ -1363,6 +1363,68 @@ class ApplicationSmokeTests(unittest.TestCase):
             "/filedirector/example-pack/latest/mods.remote.json?source=hybrid",
         )
 
+    def test_management_only_hosted_exports_use_public_app_url(self):
+        from models.runtime import RuntimeSettings
+
+        application = self.app_module.create_app(RuntimeSettings.from_environment({
+            "MANAGEMENT_ONLY": "true",
+        }))
+        application.testing = True
+        self.assertNotIn("distribution_api", application.blueprints)
+        client = application.test_client()
+        build = SimpleNamespace(
+            modpack_slug="example-pack", version="2.0 beta+1",
+            is_published=True, private=False,
+        )
+        cases = (
+            ("filedirector", {"source": "hybrid", "selector": "latest"},
+             "filedirector/example-pack/latest/mods.remote.json?source=hybrid"),
+            ("packwiz", {"source": "hybrid", "selector": "build",
+                         "forge_version": "10.13.4.1614+custom"},
+             "packwiz/example-pack/2.0%20beta%2B1/hybrid/pack.toml?forge_version=10.13.4.1614%2Bcustom"),
+            ("packwiz", {"source": "solder", "selector": "recommended"},
+             "packwiz/example-pack/recommended/pack.toml"),
+        )
+        with (
+            patch("asite.DistributionSettings.is_enabled", return_value=True),
+            patch("asite._platform_export_build", return_value=((build, []), None)),
+            patch("asite.app_url", "https://public.example.test/solder/"),
+        ):
+            for format_name, query, expected in cases:
+                with self.subTest(format=format_name, query=query):
+                    response = client.get(
+                        f"/modpackbuild/7/{format_name}",
+                        query_string={"delivery": "hosted", **query},
+                    )
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.headers["Location"],
+                                     "https://public.example.test/solder/" + expected)
+
+    def test_management_only_hosted_exports_require_valid_public_app_url(self):
+        from models.runtime import RuntimeSettings
+
+        application = self.app_module.create_app(RuntimeSettings.from_environment({
+            "MANAGEMENT_ONLY": "true",
+        }))
+        application.testing = True
+        client = application.test_client()
+        build = SimpleNamespace(
+            modpack_slug="example-pack", version="2.0",
+            is_published=True, private=False,
+        )
+        with (
+            patch("asite.DistributionSettings.is_enabled", return_value=True),
+            patch("asite._platform_export_build", return_value=((build, []), None)),
+            patch("asite.app_url", ""),
+        ):
+            for format_name in ("packwiz", "filedirector"):
+                with self.subTest(format=format_name):
+                    response = client.get(f"/modpackbuild/7/{format_name}?delivery=hosted")
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.headers["Location"], "/modpackbuild/7")
+                    with client.session_transaction() as browser_session:
+                        self.assertIn("APP_URL must be configured", browser_session["_flashes"][-1][1])
+
     def test_management_permission_redirects_do_not_trust_referer(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
@@ -1487,7 +1549,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
             patch("asite.Modversion.update_jar_url_override") as update,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -1522,7 +1584,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=mapping,
             ),
             patch("asite.ModversionProviderId.save") as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -1662,7 +1724,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
             patch("asite.MCInstanceJar.create", return_value=jar_md5) as create,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -2767,7 +2829,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.User.get_permission_token", return_value=1),
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
