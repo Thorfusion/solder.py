@@ -78,6 +78,40 @@ def group(identifier, membership_id):
 
 
 class BootstrapManifestTests(unittest.TestCase):
+    def test_unknown_zip_size_preserves_md5_and_known_zero_size(self):
+        item = package(4, 10, "manual-zip")
+        item.jarmd5 = None
+        for stored, expected in ((-1, None), (None, None), (0, 0)):
+            with self.subTest(stored=stored):
+                item.filesize = stored
+                manifest = BootstrapManifest.render(
+                    modpack(), build(1, "1.0"), [item], [],
+                    "https://cdn.example.test/mods/", {},
+                )
+                entry = manifest["packages"][0]
+                self.assertEqual(entry["filesize"], expected)
+                self.assertEqual(entry["download"]["filesize"], expected)
+                self.assertEqual(entry["download"]["md5"], item.md5)
+
+    def test_artifact_urls_join_repository_and_encode_filename_components(self):
+        for suffix in ("", "/", "///"):
+            for extension in ("jar", "zip"):
+                with self.subTest(suffix=suffix, extension=extension):
+                    selected = package(4, 10, "example-mod")
+                    selected.version = "1.0+test #2"
+                    if extension == "zip":
+                        selected.jarmd5 = None
+                    manifest = BootstrapManifest.render(
+                        modpack(), build(1, "1.0"), [selected], [],
+                        "https://cdn.example.test/mods" + suffix, {},
+                    )
+                    expected = (
+                        "https://cdn.example.test/mods/example-mod/"
+                        "example-mod-1.0%2Btest%20%232." + extension
+                    )
+                    self.assertEqual(manifest["packages"][0]["url"], expected)
+                    self.assertEqual(manifest["packages"][0]["download"]["url"], expected)
+
     def test_modpack_can_request_strict_mod_folder_cleanup(self):
         manifest = BootstrapManifest.render(
             modpack(remove_unlisted_mod_files=True),

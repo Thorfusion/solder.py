@@ -772,6 +772,47 @@ API_ONLY=True
 MANAGEMENT_ONLY=True
 ```
 
+Leave both settings false for the default combined installation. Do not enable
+both at once. Management-only also disables the public Packwiz and FileDirector
+routes; `WRITE_API` remains a separate setting.
+
+The Docker image uses these defaults:
+
+| Mode | Workers | Threads per worker |
+| --- | ---: | ---: |
+| Combined | 1 | 8 |
+| Management-only | 1 | 8 |
+| API-only | 2 | 4 |
+
+Set `GUNICORN_WORKERS` and `GUNICORN_THREADS` to positive integers to override
+either value for that container. Keep `SECRET_KEY` stable across management
+workers. Docker checks `/health`, which works in every mode and reports whether
+startup completed successfully and the database is reachable.
+
+To split the Docker/Caddy installation above, save
+[compose.split.yml](docs/examples/compose.split.yml) and
+[Caddyfile.split](docs/examples/Caddyfile.split) beside your existing `compose.yml`.
+Use an image containing these deployment settings, then run:
+
+```bash
+docker compose -f compose.yml -f compose.split.yml up -d
+```
+
+This runs management and API from the same image with the same database and mod
+repository. Management completes schema repair before the API service starts.
+In Docker, repair runs before Gunicorn forks its workers, under a database lock
+shared with other writable instances.
+Caddy sends `/api/*`, `/packwiz/*`, and `/filedirector/*` to the API service,
+serves `/mods/*` itself, and sends management pages to the management service.
+The example uses the existing database account; the API service can instead
+use a MySQL account with `SELECT` access to the repaired application database.
+For upgrades, start management first and wait for it to become healthy before
+restarting the API service. The services must use compatible application versions.
+
+If management runs behind a VPN, keep its proxy address private. Send writable
+API requests to that trusted management address; the public API service in this
+example has `WRITE_API=False`.
+
 ### Writable API
 
 The authenticated write API is disabled by default. Enable it only on the
@@ -793,18 +834,11 @@ For a clean database, wait until MySQL and solder.py are healthy, then open
 `https://solder.example.com/setup`. Enter the first administrator's email and a
 strong password. After submission, sign in through `/login`.
 
-If `/setup` reports a database error, do not keep retrying account creation.
-Check `docker compose logs solderpy mysql`, correct the database connection,
-and restart the services. On an existing database, `/setup` is closed when a
-user already exists unless `NEW_USER=True` was deliberately enabled.
-
-If `/` or `/login` returns solder.py's 404 page, check the container logs before
-assuming that the URL is wrong. Management and login routes are deliberately
-not registered when the database cannot be verified during startup. Container
-logs include the underlying connector exception for administrators, while the
-web response remains generic and does not expose those details. Keep container
-logs private. Confirm the `DB_*` settings, MySQL network access, and MySQL
-readiness, then restart solder.py.
+If MySQL is unavailable at startup, solder.py retries automatically. While it
+retries, `/health` and `/setup` return HTTP 503. If the error persists, check
+`docker compose logs solderpy mysql` and the `DB_*` settings. Recreate the
+application container after changing its environment. Once a user exists,
+`/setup` redirects to login unless `NEW_USER=True`.
 
 After the first login:
 
@@ -818,11 +852,17 @@ After the first login:
 
 ## Development environment
 
+Use Python 3.14.
+
 ```bash
 python -m pip install pipenv
-python -m pipenv install
+python -m pipenv sync
 python -m pipenv run app
+```
 
+To update the dependency versions in `Pipfile.lock`, run:
+
+```bash
 python -m pipenv lock
 ```
 
@@ -838,62 +878,46 @@ python -m pipenv sync
 python -m pipenv run python -m unittest discover -s tests -v
 ```
 
-The production container and both MySQL fixtures can be tested locally with:
+To test the production image with MySQL unavailable, then with a fresh database
+and both migration fixtures, run
 
 ```bash
-docker build --tag solderpy:database-test .
+docker build --pull --tag solderpy:database-test .
+python -m pipenv run python tests/container_smoke.py solderpy:database-test
 python -m pipenv run python tests/database_container_smoke.py solderpy:database-test
 ```
 
-The checked-in SQL fixtures contain only table definitions and synthetic `ci-*`
-records. The original populated dumps remain ignored and must not be committed.
+The Technic Solder 1.4.0 and solder.py 1.7.4 fixtures contain only table
+definitions and synthetic `ci-*` records. The MySQL suite repeats the Technic
+migration and checks launcher responses and API workers with read-only database
+credentials. The original populated dumps remain ignored and must not be committed.
 
 GitHub Actions also verifies the lock file, imports/compiles the Python sources,
 checks the installed dependency set, and runs the same suite on every pull
-request and trusted branch push.
+request and trusted branch push. The `latest` image passes both Docker smoke
+tests before each publication, including daily rebuilds.
 
-The weekly dependency updater needs a repository secret named
-`DEPENDENCY_UPDATE_TOKEN`. Use a fine-grained token from an automation account
-with access only to this repository and only **Contents: read/write** and
-**Pull requests: read/write**. This separate token ensures the updater's pull
-request triggers the required checks; the workflow never approves or merges it.
-
-To prevent an untested pull request from being merged, add a branch rule for
-`main`, enable **Require status checks to pass before merging**, and select the
-`solder.py tests` check. The workflow also supports GitHub's merge queue.
+Dependabot checks Python, Docker, and GitHub Actions dependencies weekly.
+Routine updates merge after required CI checks pass.
 
 ## Security checks
 
 New and changed management passwords use Argon2id with a random salt embedded
-in the encoded value stored in `users.password`. Existing solder.py BLAKE2 and
-passwords remain usable and are replaced with Argon2id automatically after
-their next successful login. No password or salt schema migration is required.
+in the encoded value stored in `users.password`. When a user signs in with a
+legacy solder.py BLAKE2 hash, solder.py upgrades it to Argon2id automatically.
 
-Pull requests and trusted branch pushes run several complementary checks:
+CodeQL scans Python and JavaScript on pull requests and trusted branch pushes.
+GitHub dependency review also checks dependency changes in pull requests.
 
-- CodeQL scans the Python and JavaScript sources with extended security queries.
-- Bandit checks Python-specific security problems.
-- pip-audit checks every locked production dependency for known vulnerabilities.
-- Trivy checks the built production image for fixable high and critical operating
-  system and Python-package vulnerabilities, and publishes SARIF results to the
-  repository Security tab. The same workflow boots the image and verifies the
-  `/api/` health endpoint before the scan.
-- Container integration tests restore sanitized, synthetic versions of both a
-  Technic Solder v1.3.1 database and a solder.py 1.7.4 database. They verify the
-  Technic migration twice for idempotency, create a fresh database, and prove
-  API-only startup works with read-only database credentials. They then exercise
-  API keys, clients, modpacks, builds, and mod versions against a real MySQL
-  server. The API checks cover public, hidden, private, unpublished, optional,
-  server, and hyphenated build cases.
-- GitHub dependency review checks dependency changes made by pull requests.
+Scheduled and manually dispatched CI runs use Bandit to scan Python source and
+pip-audit to check locked production dependencies. Trivy scans the built image
+for fixable high and critical vulnerabilities in system and Python packages and
+publishes the results to the repository Security tab.
 
 Run the Python checks locally with:
 
 ```bash
 python -m pipenv sync --dev
 python -m pipenv run python audit_dependencies.py
-python -m pipenv run bandit --recursive app.py api.py alogin.py asetup.py asite.py models --severity-level medium --confidence-level medium
+python -m pipenv run bandit --recursive app.py api.py api_write.py distribution_api.py alogin.py asetup.py asite.py models --severity-level medium --confidence-level medium
 ```
-
-The `Python security` and `Container security` checks can also be selected as
-required status checks in the `main` branch rule.

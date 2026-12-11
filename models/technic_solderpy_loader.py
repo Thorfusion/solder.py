@@ -9,6 +9,7 @@ import tempfile
 from urllib.parse import quote
 
 from .database import Database
+from .bootstrap_manifest import BootstrapManifest
 from .distribution import DistributionExport
 from .platform_export import PlatformExportError, PlatformPackExport
 
@@ -29,6 +30,7 @@ class TechnicSolderPyLoader:
     bootstrap_md5: str
     bootstrap_filesize: int
     delivery_mode: str = LOADER_DELIVERY
+    manifest_delivery: str = "hosted"
 
     @classmethod
     def normalize_delivery_mode(cls, value):
@@ -65,6 +67,7 @@ class TechnicSolderPyLoader:
         config,
         *,
         relauncher_config=None,
+        local_manifest=None,
         http=None,
     ):
         archive_path = cls._temporary_path(directory)
@@ -73,6 +76,7 @@ class TechnicSolderPyLoader:
                 selected,
                 config,
                 relauncher_config=relauncher_config,
+                local_manifest=local_manifest,
                 http=http,
             )
             with rendered, archive_path.open("wb") as destination:
@@ -103,6 +107,7 @@ class TechnicSolderPyLoader:
         application_url,
         *,
         delivery_mode=LOADER_DELIVERY,
+        manifest_delivery="hosted",
         r2_client=None,
         r2_bucket=None,
         http=None,
@@ -126,7 +131,7 @@ class TechnicSolderPyLoader:
         version_name = str(getattr(selected.release, "version", "") or "")
         if not version_id or len(version_id) > 64 or not version_name:
             raise TechnicSolderPyLoaderError(
-                "Modrinth returned an invalid SolderPy Modpack Loader version."
+                "The selected SolderPy Modpack Loader version is invalid."
             )
         if len(version_name) > 255:
             raise TechnicSolderPyLoaderError(
@@ -134,13 +139,22 @@ class TechnicSolderPyLoader:
             )
 
         delivery_mode = cls.normalize_delivery_mode(delivery_mode)
+        manifest_delivery = PlatformPackExport.delivery_mode(manifest_delivery, default="hosted")
         DistributionExport.repository_base(repository_url)
+        local_manifest = None
+        if manifest_delivery == "bundled":
+            manifest = BootstrapManifest.for_build(
+                modpack, build, repository_url, target="client", platform="technic",
+                technic_native=delivery_mode == cls.TECHNIC_DELIVERY,
+            )
+            local_manifest = BootstrapManifest.local_bytes(manifest)
         config = PlatformPackExport.solderpy_loader_config(
             build,
             application_url,
             selector="build",
             modpack_slug=getattr(modpack, "slug", None),
             target="client",
+            manifest_file="config/solderpy-loader/manifest.json" if local_manifest is not None else None,
             platform=(
                 "technic" if delivery_mode == cls.TECHNIC_DELIVERY else None
             ),
@@ -162,6 +176,7 @@ class TechnicSolderPyLoader:
                 selected,
                 config,
                 relauncher_config=relauncher_config,
+                local_manifest=local_manifest,
                 http=http,
             )
             bootstrap_md5, bootstrap_size = cls._checksum(temporary)
@@ -191,12 +206,13 @@ class TechnicSolderPyLoader:
                 cursor.execute(
                     """INSERT INTO technic_solderpy_loader_builds
                        (build_id, version_id, version, delivery_mode,
-                        bootstrap_path, bootstrap_md5, bootstrap_filesize)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        bootstrap_path, bootstrap_md5, bootstrap_filesize, manifest_delivery)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                        ON DUPLICATE KEY UPDATE
                            version_id = VALUES(version_id),
                            version = VALUES(version),
                            delivery_mode = VALUES(delivery_mode),
+                           manifest_delivery = VALUES(manifest_delivery),
                            bootstrap_path = VALUES(bootstrap_path),
                            bootstrap_md5 = VALUES(bootstrap_md5),
                            bootstrap_filesize = VALUES(bootstrap_filesize)""",
@@ -208,6 +224,7 @@ class TechnicSolderPyLoader:
                         relative,
                         bootstrap_md5,
                         bootstrap_size,
+                        manifest_delivery,
                     ),
                 )
                 # The legacy Technic optional shadow build and SolderPy
@@ -249,6 +266,7 @@ class TechnicSolderPyLoader:
             "bootstrap_md5",
             "bootstrap_filesize",
             "delivery_mode",
+            "manifest_delivery",
         }
         values = {
             name: row[name]

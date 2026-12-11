@@ -257,6 +257,31 @@ class TechnicSolderPyLoaderTests(unittest.TestCase):
         uploaded_key = r2.upload_file.call_args.args[2]
         self.assertTrue(uploaded_key.startswith("mods/_solderpy/"))
 
+    def test_configure_bundles_client_manifest_with_requested_technic_ownership(self):
+        selected, loader, relauncher = selected_downloader()
+        build = SimpleNamespace(id=7, version="1.0", private=0, is_published=1)
+        pack = SimpleNamespace(id=3, slug="example-pack", hidden=0, private=0)
+        for mode in ("TECHNIC", "LOADER"):
+            with (
+                self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory,
+                patch("models.technic_solderpy_loader.Database.get_connection"),
+                patch.object(TechnicSolderPyLoader, "get"),
+                patch("models.technic_solderpy_loader.BootstrapManifest.for_build",
+                      return_value={"target": "client"}) as assemble,
+                patch("models.platform_export.BootstrapSigning.public_config",
+                      side_effect=AssertionError("Local config consulted signing service")),
+            ):
+                TechnicSolderPyLoader.configure(
+                    build, pack, selected, directory, "https://cdn.example.test/mods/", None,
+                    delivery_mode=mode, manifest_delivery="bundled",
+                    http=FakeHTTP((loader, relauncher)),
+                )
+                self.assertEqual(assemble.call_args.kwargs["technic_native"], mode == "TECHNIC")
+                with zipfile.ZipFile(next(Path(directory).rglob("*.zip"))) as archive:
+                    config = json.loads(archive.read("config/solderpy-loader.json"))
+                    self.assertNotIn("api", config)
+                    self.assertEqual(json.loads(archive.read(config["manifestFile"])), {"target": "client"})
+
 
 if __name__ == "__main__":
     unittest.main()

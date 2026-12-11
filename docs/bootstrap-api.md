@@ -14,7 +14,8 @@ write API.
 [SolderPy Modpack Loader](https://github.com/Thorfusion/solderpy_loader) implements
 this contract and presents basic and advanced optional choices before mod
 discovery. Its distribution projects are Modrinth `5LpwENAj` and CurseForge
-`1702825`. SolderPy Modpack Loader requires Relauncher, published as Modrinth
+`1702825`. Exports can also use the latest Thorfusion Maven release of
+`com.thorfusion:solderpy-loader`. SolderPy Modpack Loader requires Relauncher, published as Modrinth
 `zCFNaupz` and CurseForge `1491728`.
 
 SolderPy Modpack Loader defaults its local `target` to `auto`. Relauncher detects the
@@ -43,7 +44,7 @@ The route accepts these query arguments:
 | `target` | `client`, `server` | `client` | Filter packages by their configured side. |
 | `source` | `hybrid`, `solder` | `hybrid` | Choose native-platform ownership (`hybrid`) or Loader-owned build packages (`solder`). Both retain the same verified JAR URL fallbacks. |
 | `platform` | `modrinth`, `curseforge`, `prism`, `technic` | none | Identify the native platform that installed SolderPy Modpack Loader and may own package files. |
-| `ownership` | `server`, `explicit` | `server` | Generated exports use `explicit`; it keeps the complete graph Loader-owned until the exported Loader config applies its exact native membership list. |
+| `ownership` | `server`, `explicit` | `server` | An API client with its own list of launcher-owned memberships can request `explicit` to apply that list locally. |
 | `from` | Build version, `recommended`, or `latest` | none | Add changes from an installed build. |
 | `cid` | Client UUID | none | Read a private modpack associated with that client. |
 | `k` | Solder API key | none | Privileged read access; do not distribute this secret in a client mod. |
@@ -315,10 +316,9 @@ legacy `bootstrap_managed` boolean mirroring whether that value is `loader`.
 Launcher-owned dependencies therefore remain visible and can satisfy closure
 without being downloaded twice.
 
-Generated Modrinth and CurseForge exports request `ownership=explicit` and put
-the exact memberships actually embedded in the native pack in the Loader
-configuration's `launcherOwnedMemberships`. This is intentionally based on the
-finished export plan, not merely provider metadata: if native resolution falls
+Generated Modrinth and CurseForge exports use a local client manifest and put
+the exact memberships installed by the platform in the Loader configuration's
+`launcherOwnedMemberships`. If native resolution falls
 back to Solder, the package remains Loader-owned. Advanced-group choices always
 remain Loader-owned because native manifests cannot enforce their selection
 rules. `platform=technic` is server-owned: Technic owns ungrouped required
@@ -443,8 +443,8 @@ example:
   "build": "recommended",
   "target": "client",
   "source": "hybrid",
-  "platform": "modrinth",
-  "launcherOwnedMemberships": [91],
+  "platform": "prism",
+  "launcherOwnedMemberships": [],
   "manifestVerification": {
     "required": true,
     "algorithm": "SHA256withECDSA",
@@ -462,6 +462,37 @@ only the documented same-origin endpoint from it. Do not place a Solder `k`
 value in a public pack: it grants broader repository read access and can be
 recovered from the client. Private packs should use a per-client `cid` assigned
 by Solder, or an administrator-designed short-lived credential exchange.
+
+### Local manifests
+
+SolderPy Modpack Loader also accepts a local snapshot of this manifest format:
+
+```json
+{
+  "enabled": true,
+  "target": "client",
+  "manifestFile": "config/solderpy-loader/manifest.json"
+}
+```
+
+The path is relative to the Minecraft instance directory. The exported file
+contains the same package metadata, optional groups, dependencies, update
+policy, and exact installation ownership as the bootstrap response. The Loader
+reads that file without requesting the API; the installed archive provides
+trust, so this configuration omits `api`, `clientId`, and
+`manifestVerification`. Package integrity checks still use the declared hashes
+and sizes.
+
+The local MRPack and dedicated Loader exports use `target=auto` and
+`manifestFile: "config/solderpy-loader/{target}.json"`, with both `client.json`
+and `server.json` included. CurseForge, Prism and Technic use a
+client manifest. The dedicated server export uses a server manifest.
+
+Modrinth and CurseForge exports and direct publishing always use a local Loader
+manifest. The dedicated configuration export, server, Prism and Technic default
+to the bootstrap API and also offer **Include in archive**. Local snapshots
+stay pinned to the build data at export time. To pick up changes, create a new
+export or platform patch, or regenerate the Technic bootstrap ZIP.
 
 ## Compatibility checklist
 

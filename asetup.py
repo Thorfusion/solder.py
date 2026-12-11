@@ -1,17 +1,16 @@
-from flask import Blueprint, flash, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, url_for
 
 from models.database import Database
-from models.session import Session
-from models.user import User
-from models.common import migratetechnic, new_user, DB_IS_UP, database_needs_setup
+from models.user import SetupAlreadyComplete, User
+from models.common import new_user
 
 asetup = Blueprint("asetup", __name__)
 
-if DB_IS_UP != 2:
-    if migratetechnic is True or new_user is True:
-        Database.create_session_table()
-    if database_needs_setup:
-        Session.start_session_loop()
+
+@asetup.before_request
+def require_ready_database():
+    if not current_app.config.get("DATABASE_READY", False):
+        abort(503, description="Database initialization has not completed. Check the startup logs.")
 
 @asetup.route("/setup", methods=["GET"])
 def setup():
@@ -28,16 +27,18 @@ def setup():
 def setup_creation():
     if Database.is_setup() != 2:
         if new_user or not User.any_user_exists():
-            if request.form["setupemail"] is None:
-                print("setup failed")
-                flash("setup failed due to missing email", "error")
-                return render_template("setup.html")
-            if request.form["setuppassword"] is None:
-                print("setup failed")
-                flash("setup failed due to missing password", "error")
-                return render_template("setup.html")
-            User.new(request.form["setupemail"], request.form["setupemail"],
-                    request.form["setuppassword"], request.remote_addr, '1', True)
+            email = request.form.get("setupemail", "").strip()
+            password = request.form.get("setuppassword", "")
+            if not email or not password.strip():
+                flash("Enter an email address and password to create the administrator.", "error")
+                return render_template("setup.html"), 400
+            try:
+                User.new(email, email, password, request.remote_addr, '1', True)
+            except SetupAlreadyComplete:
+                return redirect(url_for('alogin.login'))
+            except TimeoutError as error:
+                abort(503, description=str(error))
             flash("user added", "success")
             return redirect(url_for('alogin.login'))
+        return redirect(url_for('alogin.login'))
     return render_template("setup.html")

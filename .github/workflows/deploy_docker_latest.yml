@@ -5,36 +5,53 @@ on:
     branches:
       - main
   schedule:
-    - cron: '0 12 * * 2'
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-docker-latest
+  cancel-in-progress: false
 
 jobs:
-  select-runner:
-    name: Select an available runner
-    uses: ./.github/workflows/select-runner.yml
-    permissions:
-      actions: write
-      contents: read
-
   push_to_registry:
     name: Push latest image to Docker Hub
-    needs: select-runner
-    runs-on: ${{ needs.select-runner.outputs.runner }}
+    if: github.ref == 'refs/heads/main'
+    # The smoke scripts reach ports published by the runner's local Docker daemon.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # A rerun of an older deployment must still build the current main.
+          ref: main
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build candidate image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          pull: true
+          # Rerun apk upgrade even when the floating base tag has not changed.
+          no-cache: ${{ github.event_name == 'schedule' }}
+          load: true
+          tags: thorfusion/solderpy:latest
+
+      - name: Smoke test running container
+        run: python3 tests/container_smoke.py thorfusion/solderpy:latest
+
+      - name: Test current and migrated MySQL databases
+        run: python3 tests/database_container_smoke.py thorfusion/solderpy:latest
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
-          username: ${{secrets.DOCKERHUB_USERNAME}}
-          password: ${{secrets.DOCKERHUB_TOKEN}}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: true
-          tags: thorfusion/solderpy:latest
+      - name: Publish tested image
+        run: docker push thorfusion/solderpy:latest

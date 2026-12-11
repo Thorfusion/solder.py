@@ -132,7 +132,7 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
-                    <form method="get" id="export_modpack_form">
+                    <form method="post" id="export_modpack_form">
                         <div class="mb-3">
                             <label for="export_destination" class="form-label">Export to</label>
                             <select class="form-select" id="export_destination" onchange="updateexportdestination(this)">
@@ -162,13 +162,13 @@
                         {%if distribution_settings.solderpy_loader_enabled%}
                         <div class="border-top pt-3" data-export-for="solderpy">
                         <h6>SolderPy Modpack Loader</h6>
-                        <div class="form-text mb-2">Exports this build's Solder API configuration. Install the Loader and Relauncher through Modrinth, CurseForge, or Technic.</div>
+                        <div class="form-text mb-2">Exports a web-hosted configuration or an included local manifest for this build. Install the Loader and Relauncher through Modrinth, CurseForge, or Technic.</div>
                         </div>
 
                         <div class="border-top pt-3" data-export-for="server" hidden>
                         <h6>Dedicated server</h6>
                         {%if server_downloader_error%}<div class="alert alert-warning" role="alert">{{server_downloader_error}}</div>{%endif%}
-                        {{downloader_select('server_downloader', 'server_downloader', 'SolderPy Modpack Loader version', server_downloaders)}}
+                        {{downloader_select('server_downloader', 'server_downloader', 'SolderPy Modpack Loader version', server_downloaders, maven_release)}}
                         <div class="form-text mb-2">Creates a small server archive containing SolderPy Modpack Loader and Relauncher in <code>mods/</code>, plus the build's required server-side <code>LAUNCHER</code> JAR (for example, Crucible) at the archive root.</div>
                         </div>
                         {%endif%}
@@ -177,7 +177,7 @@
                         <div class="border-top pt-3" data-export-for="modrinth" hidden>
                         <h6>Modrinth fallback</h6>
                         {%if modrinth_downloader_error%}<div class="alert alert-warning" role="alert">{{modrinth_downloader_error}}</div>{%endif%}
-                        {{downloader_select('modrinth_downloader', 'modrinth_downloader', 'Fallback downloader', modrinth_downloaders, true)}}
+                        {{downloader_select('modrinth_downloader', 'modrinth_downloader', 'Fallback downloader', modrinth_downloaders, maven_release, true)}}
                         </div>
                         {%endif%}
 
@@ -185,7 +185,7 @@
                         <div class="border-top pt-3" data-export-for="prism" hidden>
                         <h6>Prism delivery</h6>
                         {%if prism_downloader_error%}<div class="alert alert-warning" role="alert">{{prism_downloader_error}}</div>{%endif%}
-                        {{downloader_select('prism_downloader', 'prism_downloader', 'Mod downloader', prism_downloaders, true, 'Self-contained archive (larger, no downloader)')}}
+                        {{downloader_select('prism_downloader', 'prism_downloader', 'Mod downloader', prism_downloaders, maven_release, true, 'Self-contained archive (larger, no downloader)')}}
                         <div class="form-text mb-2">Available downloaders create a small bootstrap archive. Use Self-contained when none supports the build.</div>
                         </div>
                         {%endif%}
@@ -193,8 +193,8 @@
                         {%if distribution_settings.curseforge_export_enabled%}
                         <div class="border-top pt-3" data-export-for="curseforge" hidden>
                         <h6>CurseForge downloader</h6>
-                        {%if curseforge_downloader_error%}<div class="alert alert-warning" role="alert">{{curseforge_downloader_error}}</div>{%endif%}
-                        {{downloader_select('curseforge_downloader', 'curseforge_downloader', 'Mod downloader', curseforge_downloaders)}}
+                        {%if curseforge_downloader_error%}<div class="alert alert-warning" role="alert">Native CurseForge files: {{curseforge_downloader_error}}</div>{%endif%}
+                        {{downloader_select('curseforge_downloader', 'curseforge_downloader', 'Mod downloader', curseforge_downloaders, maven_release, native_source='CurseForge', modrinth_releases=curseforge_modrinth_releases)}}
                         </div>
                         {%endif%}
 
@@ -224,9 +224,9 @@
 
                         <div class="border-top pt-3">
                             {%if distribution_settings.solderpy_loader_enabled%}
-                            <button class="btn btn-primary" id="export_destination_submit" type="submit" formaction="{{url_for('asite.export_solderpy_loader', id=packbuild.id)}}">Export SolderPy Modpack Loader</button>
+                            <button class="btn btn-primary" id="export_destination_submit" type="submit" formmethod="get" formaction="{{url_for('asite.export_solderpy_loader', id=packbuild.id)}}">Export SolderPy Modpack Loader</button>
                             {%else%}
-                            <button class="btn btn-primary" id="export_destination_submit" type="submit" formaction="{{url_for('asite.export_build_csv', id=packbuild.id)}}">Export CSV</button>
+                            <button class="btn btn-primary" id="export_destination_submit" type="submit" formmethod="get" formaction="{{url_for('asite.export_build_csv', id=packbuild.id)}}">Export CSV</button>
                             {%endif%}
                         </div>
                     </form>
@@ -312,6 +312,10 @@
         const destination = option.value;
         const family = option.dataset.family || destination;
         const publishing = option.dataset.publish === "1";
+        const csrf = document.querySelector('#export_modpack_form input[name="_csrf_token"]');
+        if (csrf) {
+            csrf.disabled = !publishing;
+        }
         document.querySelectorAll("#export_modpack_form [data-export-for]").forEach(section => {
             const targets = section.dataset.exportFor.split(" ");
             section.hidden = !(
@@ -326,6 +330,37 @@
             submit.formMethod = option.dataset.method || "get";
             submit.textContent = option.dataset.label || "Export";
         }
+        updateexportdelivery();
+    }
+
+    function updateexportdelivery(userChanged = false) {
+        const destination = document.getElementById("export_destination");
+        if (!destination || !destination.selectedOptions.length) {
+            return;
+        }
+        const family = destination.selectedOptions[0].dataset.family;
+        const downloader = document.getElementById(family + "_downloader");
+        const usesSolderPyLoader = ["solderpy", "server"].includes(family)
+            || Boolean(downloader && downloader.value.startsWith("solderpyloader:"));
+        const hosted = document.getElementById("export_delivery_hosted");
+        const bundled = document.getElementById("export_delivery_bundled");
+        if (userChanged) {
+            hosted.dataset.preference = hosted.checked ? "hosted" : "bundled";
+        }
+        const platformLocal = usesSolderPyLoader && ["modrinth", "curseforge"].includes(family);
+        const localOnly = platformLocal || downloader?.selectedOptions[0]?.hasAttribute("data-file-only");
+        hosted.disabled = localOnly;
+        bundled.checked = localOnly || hosted.dataset.preference === "bundled";
+        hosted.checked = !bundled.checked;
+        const localManifest = usesSolderPyLoader && bundled.checked;
+        document.getElementById("export_platform_manifest_notice").hidden = !platformLocal;
+        document.getElementById("export_local_manifest_notice").hidden = !localManifest;
+        document.getElementById("export_maven_manifest_notice").hidden = !(
+            localManifest && downloader && downloader.value.startsWith("solderpyloader:maven:")
+        );
+        document.getElementById("export_update_notice").hidden = localManifest;
+        document.getElementById("export_hosted_build_settings").hidden = !hosted.checked;
+        document.getElementById("export_selector").disabled = !hosted.checked;
     }
 
     const exportModalElement = document.getElementById("export_modpack_modal");

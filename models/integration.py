@@ -47,6 +47,7 @@ from .maven import (
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
 from .modversion import Modversion
+from .release import USER_AGENT
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,6 @@ MAX_MODRINTH_DEPENDENCY_PROJECTS = 256
 MAX_MODRINTH_DEPENDENCY_DEPTH = 32
 REQUEST_TIMEOUT = (5, 30)
 DOWNLOAD_TIMEOUT = (5, 120)
-USER_AGENT = "solder.py/1.10.2 (+https://github.com/Thorfusion/solder.py)"
 
 
 class IntegrationError(ValueError):
@@ -98,6 +98,22 @@ class ExternalDependency:
 
 
 @dataclass(frozen=True)
+class ModrinthJar:
+    filename: str
+    download_url: str | None
+    hashes: dict[str, str]
+    size: int
+
+    @classmethod
+    def from_file(cls, file):
+        return cls(
+            str(file.get("filename") or "mod.jar"), file.get("url"),
+            {str(k).lower(): str(v).lower() for k, v in (file.get("hashes") or {}).items()},
+            int(file.get("size") or 0),
+        )
+
+
+@dataclass(frozen=True)
 class ExternalVersion:
     provider: str
     project_id: str
@@ -114,6 +130,7 @@ class ExternalVersion:
     size: int
     dependencies: tuple[ExternalDependency, ...] = ()
     integration_label: str | None = None
+    companion_jar: ModrinthJar | None = None
 
     def loader_for_build(self, build_loader):
         normalized_build = normalize_modloader(build_loader)
@@ -454,6 +471,15 @@ class ModrinthProvider(ExternalProvider):
             (candidate for candidate in files if candidate.get("primary")),
             files[0],
         )
+        primary = ModrinthJar.from_file(file_data)
+        filename = primary.filename.lower()
+        companion_name = (
+            filename.removesuffix("-file-only.jar") + ".jar" if filename.endswith("-file-only.jar")
+            else filename.removesuffix(".jar") + "-file-only.jar"
+        )
+        companion = next(
+            (file for file in files if str(file.get("filename")).lower() == companion_name), None
+        )
         return ExternalVersion(
             provider=MODRINTH,
             project_id=str(payload.get("project_id") or ""),
@@ -464,13 +490,11 @@ class ModrinthProvider(ExternalProvider):
             loaders=tuple(str(value).upper() for value in payload.get("loaders", [])),
             release_type=str(payload.get("version_type") or "release"),
             date_published=payload.get("date_published"),
-            filename=str(file_data.get("filename") or "mod.jar"),
-            download_url=file_data.get("url"),
-            hashes={
-                str(key).lower(): str(value).lower()
-                for key, value in (file_data.get("hashes") or {}).items()
-            },
-            size=int(file_data.get("size") or 0),
+            filename=primary.filename,
+            download_url=primary.download_url,
+            hashes=primary.hashes,
+            size=primary.size,
+            companion_jar=ModrinthJar.from_file(companion) if companion else None,
             dependencies=tuple(
                 ExternalDependency(
                     project_id=(

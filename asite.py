@@ -1,13 +1,12 @@
 import os
-from copy import copy
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import boto3
 import requests
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
-from api import solderpy_version
-from flask import Blueprint, app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, app, current_app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from models.build import (
     Build,
     InvalidJavaRuntimeError,
@@ -39,7 +38,7 @@ from models.distribution_settings import (
     DistributionSettings,
     DistributionSettingsError,
 )
-from models.distribution import DistributionExportError
+from models.distribution import DistributionExport, DistributionExportError
 from models.key import Key
 from models.mcinstance import (
     MCInstanceExport,
@@ -99,16 +98,13 @@ from models.session import Session
 from models.user import User
 from mysql import connector
 from werkzeug.utils import secure_filename
-from models.common import api_only, app_url, public_repo_url, debug, host, port, md5_repo_url, R2_URL, db_name, R2_BUCKET, new_user, migratetechnic, solderpy_version, R2_REGION, R2_ENDPOINT, R2_ACCESS_KEY, R2_SECRET_KEY, UPLOAD_FOLDER, common, DB_IS_UP, cache_size, cache_ttl, write_api, curseforge_api_key, legacy_modversion_adding
+from models.common import app_url, public_repo_url, debug, host, port, md5_repo_url, R2_URL, db_name, R2_BUCKET, new_user, migratetechnic, solderpy_version, R2_REGION, R2_ENDPOINT, R2_ACCESS_KEY, R2_SECRET_KEY, UPLOAD_FOLDER, common, cache_size, cache_ttl, curseforge_api_key, legacy_modversion_adding
 from models.user_modpack import User_modpack
 from models.errorPrinter import ErrorPrinter
 
 __version__ = solderpy_version
 
 asite = Blueprint("asite", __name__)
-
-if DB_IS_UP == 1 and not api_only:
-    Session.start_session_loop()
 
 
 def _redirect_back():
@@ -143,8 +139,7 @@ def _enabled_downloader_specs(settings):
     )
 
 
-def _available_downloaders(build, settings, platform):
-    specs = _enabled_downloader_specs(settings)
+def _available_downloaders(build, specs, platform):
     if not specs:
         return (), None
     try:
@@ -257,7 +252,7 @@ def inject_menu():
         markedbuildid2=markedbuildid2,
         solderversion=solderpy_version,
         pinnedmodpacks=pinnedmodpacks,
-        write_api_enabled=write_api,
+        write_api_enabled=current_app.config["WRITE_API"],
         night_mode=bool(getattr(g, "solder_night_mode", False)),
     )
 
@@ -363,7 +358,7 @@ def manage_modversion(mod_id, version_id):
         return render_template("404.html", error="Mod version not found"), 404
 
     if request.method == "POST":
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         if "verify_zip_submit" in request.form:
             try:
@@ -642,7 +637,7 @@ def newmodversion(id):
             request.form.get("notes", request.form.get("internal_note", "")),
             "enforce" in request.form,
         )
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         clear_api_caches()
         flash("updated " + id, "success")
@@ -1108,7 +1103,7 @@ def maven_artifact(artifact_id):
                     artifact_id,
                     request.form.get("solderpy_loader_direct") == "1",
                 )
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
                 flash("updated SolderPy Modpack Loader Maven downloads", "success")
@@ -1311,7 +1306,7 @@ def mainsettings():
                         len(result.failures) - 25,
                     )
             if result.converted_mods:
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
             flash(message, "success")
@@ -1394,7 +1389,7 @@ def mainsettings():
         return redirect(url_for("asite.mainsettings"))
 
     distribution_settings = DistributionSettings.get_all()
-    return render_template("mainsettings.html", nam=__name__, deb=debug, host=host, port=port, app_url=app_url, public_repo_url=public_repo_url, md5_repo_url=md5_repo_url, r2_url=R2_URL, db_name=db_name, versr=__version__, r2_bucket=R2_BUCKET, newuser=new_user, technic=migratetechnic, DB_IS_UP=DB_IS_UP, cache_size=cache_size, cache_ttl=cache_ttl, distribution_settings=distribution_settings, curseforge_api_configured=bool(curseforge_api_key), legacy_modversion_adding=legacy_modversion_adding)
+    return render_template("mainsettings.html", nam=__name__, deb=debug, host=host, port=port, app_url=app_url, public_repo_url=public_repo_url, md5_repo_url=md5_repo_url, r2_url=R2_URL, db_name=db_name, versr=__version__, r2_bucket=R2_BUCKET, newuser=new_user, technic=migratetechnic, DB_IS_UP=1 if current_app.config["DATABASE_READY"] else 2, cache_size=cache_size, cache_ttl=cache_ttl, distribution_settings=distribution_settings, curseforge_api_configured=bool(curseforge_api_key), legacy_modversion_adding=legacy_modversion_adding)
 
 
 @asite.route("/platform-export-overrides", methods=["GET", "POST"])
@@ -1709,7 +1704,7 @@ def apitokens():
         session["token"], request.remote_addr
     ):
         return redirect(url_for("alogin.login"))
-    if not write_api:
+    if not current_app.config["WRITE_API"]:
         return render_template("404.html", error="Not Found"), 404
 
     user_id = Session.get_user_id(session["token"])
@@ -1850,7 +1845,7 @@ def modpackbuild(id):
             except (AdvancedOptionalError, ValueError) as error:
                 flash(str(error), "error")
             else:
-                from api import clear_api_caches
+                from models.api_cache import clear_api_caches
 
                 clear_api_caches()
                 flash(message, "success")
@@ -2045,15 +2040,24 @@ def modpackbuild(id):
     server_downloaders, server_downloader_error = (), None
     prism_downloaders, prism_downloader_error = (), None
     curseforge_downloaders, curseforge_downloader_error = (), None
+    maven_release = None
+    curseforge_modrinth_releases = ()
     publication_targets = ()
     publication_states = {}
+    enabled_specs = _enabled_downloader_specs(distribution_settings)
+    if export_requested and distribution_settings[DistributionSettings.SOLDERPY_LOADER]:
+        maven_options = PlatformPackExport.available_downloaders(
+            editor.packbuild, "maven", specs=enabled_specs
+        )
+        if maven_options:
+            maven_release = maven_options[0].releases[0]
     if export_requested and (
         distribution_settings[DistributionSettings.MRPACK]
         or distribution_settings[DistributionSettings.PRISM]
         or distribution_settings[DistributionSettings.SOLDERPY_LOADER]
     ):
         resolved_downloaders, resolved_error = _available_downloaders(
-            editor.packbuild, distribution_settings, "modrinth"
+            editor.packbuild, enabled_specs, "modrinth"
         )
         if distribution_settings[DistributionSettings.MRPACK]:
             modrinth_downloaders = resolved_downloaders
@@ -2068,7 +2072,7 @@ def modpackbuild(id):
                 if downloader.key == "solderpyloader"
             )
             server_downloader_error = resolved_error
-            if not server_downloaders and server_downloader_error is None:
+            if not server_downloaders and not maven_release and server_downloader_error is None:
                 server_downloader_error = (
                     "No compatible SolderPy Modpack Loader release was found for "
                     "this build."
@@ -2077,9 +2081,13 @@ def modpackbuild(id):
         export_requested
         and distribution_settings[DistributionSettings.CURSEFORGE]
     ):
+        curseforge_modrinth_releases = tuple(
+            release for downloader in server_downloaders
+            for release in downloader.releases if release.has_modrinth_file_only
+        )
         curseforge_downloaders, curseforge_downloader_error = (
             _available_downloaders(
-                editor.packbuild, distribution_settings, "curseforge"
+                editor.packbuild, enabled_specs, "curseforge"
             )
         )
     if export_requested:
@@ -2128,6 +2136,8 @@ def modpackbuild(id):
         prism_downloader_error=prism_downloader_error,
         curseforge_downloaders=curseforge_downloaders,
         curseforge_downloader_error=curseforge_downloader_error,
+        curseforge_modrinth_releases=curseforge_modrinth_releases,
+        maven_release=maven_release,
         publication_targets=publication_targets,
         publication_states=publication_states,
     )
@@ -2165,11 +2175,15 @@ def advanced_optionals(build_id):
                     raise TechnicSolderPyLoaderError(
                         "The build no longer exists."
                     )
+                manifest_delivery = PlatformPackExport.delivery_mode(
+                    request.form.get("manifest_delivery"), default="hosted"
+                )
                 selected = PlatformPackExport.resolve_downloader(
                     "solderpyloader:"
                     + str(request.form.get("solderpy_loader_version") or ""),
                     build,
                     "modrinth",
+                    local_manifest=manifest_delivery == "bundled",
                 )
                 TechnicSolderPyLoader.configure(
                     build,
@@ -2179,6 +2193,7 @@ def advanced_optionals(build_id):
                     public_repo_url,
                     app_url,
                     delivery_mode=request.form.get("technic_delivery_mode"),
+                    manifest_delivery=manifest_delivery,
                     r2_client=R2 if R2_BUCKET else None,
                     r2_bucket=R2_BUCKET,
                 )
@@ -2243,7 +2258,7 @@ def advanced_optionals(build_id):
             )
         # Advanced choices can now change the public Technic manifest. Clear
         # only this process's short-lived read cache after any submitted edit.
-        from api import clear_api_caches
+        from models.api_cache import clear_api_caches
 
         clear_api_caches()
         return redirect(
@@ -2281,6 +2296,9 @@ def advanced_optionals(build_id):
     )
     solderpy_loader_releases = ()
     solderpy_loader_error = None
+    loader_source = request.args.get("loader_source", "modrinth")
+    if loader_source not in {"maven", "modrinth"}:
+        loader_source = "modrinth"
     if request.args.get("solderpy_loader") == "configure":
         if not distribution_settings[DistributionSettings.SOLDERPY_LOADER]:
             solderpy_loader_error = (
@@ -2291,7 +2309,7 @@ def advanced_optionals(build_id):
             try:
                 available = PlatformPackExport.available_downloaders(
                     editor.packbuild,
-                    "modrinth",
+                    loader_source,
                     specs=(spec,),
                 )
                 if available:
@@ -2315,6 +2333,7 @@ def advanced_optionals(build_id):
         technic_solderpy_loader=technic_solderpy_loader,
         technic_solderpy_loader_active=technic_solderpy_loader_active,
         solderpy_loader_releases=solderpy_loader_releases,
+        loader_source=loader_source,
         solderpy_loader_error=solderpy_loader_error,
         configure_solderpy_loader=(
             request.args.get("solderpy_loader") == "configure"
@@ -2410,7 +2429,7 @@ def export_mcinstance(id):
                 id, packages
             ),
         )
-    except (MCInstanceExportError, PlatformExportError) as error:
+    except (MCInstanceExportError, PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpack", id=modpack_id))
 
@@ -2440,10 +2459,10 @@ def _platform_export_build(id):
     try:
         build, packages = MCInstanceExport.load(id)
         build = PlatformPackExport.override_modloader_version(
-            build, request.args.get("forge_version")
+            build, request.values.get("forge_version")
         )
         return (build, packages), None
-    except (MCInstanceExportError, PlatformExportError) as error:
+    except (MCInstanceExportError, PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return None, redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2453,6 +2472,30 @@ def _hosted_export_allowed(build):
         return True
     flash("Hosted configs require a published, non-private build.", "error")
     return False
+
+
+def _hosted_distribution_url(endpoint, **values):
+    """Link hosted exports to the public service when its routes are not local."""
+    if endpoint in current_app.view_functions:
+        return url_for(endpoint, **values)
+
+    try:
+        base = DistributionExport.application_base(app_url)
+    except DistributionExportError as error:
+        raise PlatformExportError(str(error)) from error
+    pack_slug = quote(str(values.pop("pack_slug")), safe="-._~")
+    selector = quote(str(values.pop("selector")), safe="-._~")
+    if endpoint == "distribution_api.packwiz_pack":
+        source = values.pop("source", "solder")
+        source_path = "" if source == "solder" else f"/{quote(source, safe='-._~')}"
+        path = f"/packwiz/{pack_slug}/{selector}{source_path}/pack.toml"
+    elif endpoint == "distribution_api.filedirector_remote":
+        bundle = quote(str(values.pop("bundle_name")), safe="-._~")
+        path = f"/filedirector/{pack_slug}/{selector}/{bundle}.remote.json"
+    else:
+        raise ValueError("Unsupported hosted distribution endpoint")
+    query = urlencode({key: value for key, value in values.items() if value is not None}, doseq=True)
+    return base + path + (f"?{query}" if query else "")
 
 
 def _render_native_platform_archive(
@@ -2465,8 +2508,7 @@ def _render_native_platform_archive(
         # Solder build that a hosted downloader follows.
         if not selector or selector == "build":
             selector = str(build.version)
-        build = copy(build)
-        build.version = str(version_override)
+        build = replace(build, version=str(version_override))
     if provider == PUBLISH_MODRINTH:
         downloader = request.values.get("modrinth_downloader") or request.values.get(
             "downloader"
@@ -2537,14 +2579,18 @@ def export_solderpy_loader(id):
     loaded, failure = _platform_export_build(id)
     if failure is not None:
         return failure
-    build, _packages = loaded
+    build, packages = loaded
     try:
         archive = PlatformPackExport.render_solderpy_loader(
             build,
             app_url,
             selector=request.args.get("selector"),
+            delivery=request.args.get("delivery"),
+            source_mode=request.args.get("source"),
+            public_repo_url=public_repo_url,
+            packages=packages,
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2582,8 +2628,10 @@ def export_server(id):
             UPLOAD_FOLDER,
             app_url,
             selector=request.args.get("selector"),
+            delivery=request.args.get("delivery"),
+            source_mode=request.args.get("source"),
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2625,7 +2673,7 @@ def export_prism(id):
                 id, packages
             ),
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2666,7 +2714,7 @@ def export_packwiz(id):
             if "forge_version" in request.args:
                 route_values["forge_version"] = request.args.get("forge_version")
             return redirect(
-                url_for("distribution_api.packwiz_pack", **route_values)
+                _hosted_distribution_url("distribution_api.packwiz_pack", **route_values)
             )
         archive = PlatformPackExport.render_packwiz(
             build,
@@ -2674,7 +2722,7 @@ def export_packwiz(id):
             public_repo_url,
             source_mode=source_mode,
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2706,7 +2754,7 @@ def export_filedirector(id):
                 build, request.args.get("selector")
             )
             return redirect(
-                url_for(
+                _hosted_distribution_url(
                     "distribution_api.filedirector_remote",
                     pack_slug=build.modpack_slug,
                     selector=selector,
@@ -2723,7 +2771,7 @@ def export_filedirector(id):
                 id, packages
             ),
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
 
@@ -2751,7 +2799,7 @@ def export_mrpack(id):
         rendered = _render_native_platform_archive(
             PUBLISH_MODRINTH, build, packages, id
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
     if rendered is None:
@@ -2779,7 +2827,7 @@ def export_curseforge(id):
         rendered = _render_native_platform_archive(
             PUBLISH_CURSEFORGE, build, packages, id
         )
-    except PlatformExportError as error:
+    except (PlatformExportError, DistributionExportError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id))
     if rendered is None:
@@ -2857,7 +2905,7 @@ def publish_build(id, target_id):
             )
         finally:
             archive.close()
-    except (PlatformExportError, PublishingError) as error:
+    except (PlatformExportError, DistributionExportError, PublishingError) as error:
         flash(str(error), "error")
         return redirect(url_for("asite.modpackbuild", id=id, export=1))
     except Exception as error:
@@ -3171,7 +3219,7 @@ def modpacklibrary_post():
             ModpackBootstrapSettings.save(
                 request.form["modid"], request.form["check"] == "1"
             )
-            from api import clear_api_caches
+            from models.api_cache import clear_api_caches
 
             clear_api_caches()
             flash("updated SolderPy Modpack Loader cleanup policy", "success")
@@ -3179,7 +3227,7 @@ def modpacklibrary_post():
             ModpackBootstrapSettings.save_always_hash_files(
                 request.form["modid"], request.form["check"] == "1"
             )
-            from api import clear_api_caches
+            from models.api_cache import clear_api_caches
 
             clear_api_caches()
             flash("updated SolderPy Modpack Loader hashing policy", "success")

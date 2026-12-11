@@ -1,0 +1,30 @@
+# Save beside the compose.yml from the README installation example.
+# Start with: docker compose -f compose.yml -f compose.split.yml up -d
+services:
+  solderpy:
+    environment:
+      API_ONLY: "false"
+      MANAGEMENT_ONLY: "true"
+
+  solderpy-api:
+    extends:
+      file: compose.yml
+      service: solderpy
+    depends_on:
+      solderpy:
+        condition: service_healthy
+    environment:
+      API_ONLY: "true"
+      MANAGEMENT_ONLY: "false"
+      WRITE_API: "false"
+    networks:
+      solder_frontend:
+        ipv4_address: 172.30.50.4
+      solder_database:
+
+  caddy:
+    depends_on:
+      solderpy-api:
+        condition: service_healthy
+    volumes:
+      - ./Caddyfile.split:/etc/caddy/Caddyfile:ro

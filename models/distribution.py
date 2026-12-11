@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import hashlib
 import json
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
+from .repository_url import artifact_url
 
 from .database import Database
 from .modpack import Modpack
@@ -331,10 +332,7 @@ class DistributionExport:
         filename: str,
     ) -> str:
         base = cls.repository_base(public_repo_url)
-        return (
-            f"{base}/{quote(package.mod_slug, safe='-._~')}/"
-            f"{quote(filename, safe='-._~')}"
-        )
+        return artifact_url(base, package.mod_slug, filename)
 
 
 class PackwizExport:
@@ -441,7 +439,7 @@ class PackwizExport:
             "[versions]",
             f"minecraft = {cls._toml_string(build.minecraft)}",
         ]
-        if build.modloader:
+        if build.modloader and str(build.modloader).upper() != "VANILLA":
             loader_key = _PACKWIZ_LOADERS.get(str(build.modloader).upper())
             if loader_key is None:
                 raise DistributionExportError(

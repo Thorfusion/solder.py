@@ -9,7 +9,6 @@ import re
 import shutil
 import stat
 import tempfile
-from urllib.parse import quote
 import zipfile
 
 import requests
@@ -22,6 +21,7 @@ from .compatibility import (
 from .database import Database
 from .mod import Mod, UploadVerificationError
 from .modversion import Modversion
+from .repository_url import artifact_url
 
 
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -1097,13 +1097,7 @@ class MCInstanceExport:
 
     @staticmethod
     def _artifact_url(base_url, mod_name, filename):
-        return (
-            str(base_url).rstrip("/")
-            + "/"
-            + quote(mod_name, safe="")
-            + "/"
-            + quote(filename, safe="")
-        )
+        return artifact_url(base_url, mod_name, filename)
 
     @classmethod
     @contextmanager

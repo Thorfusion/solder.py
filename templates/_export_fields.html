@@ -17,16 +17,23 @@
 <fieldset class="mb-2">
     <legend class="col-form-label pt-0">Build export delivery</legend>
     <div class="form-check">
-        <input class="form-check-input" type="radio" name="delivery" id="export_delivery_hosted" value="hosted" checked>
+        <input class="form-check-input" type="radio" name="delivery" id="export_delivery_hosted" value="hosted" onchange="updateexportdelivery(true)" checked>
         <label class="form-check-label" for="export_delivery_hosted">Web hosted</label>
         <div class="form-text">The archive contains a small loader pointer; solder.py serves the build metadata and configuration.</div>
     </div>
     <div class="form-check">
-        <input class="form-check-input" type="radio" name="delivery" id="export_delivery_bundled" value="bundled">
+        <input class="form-check-input" type="radio" name="delivery" id="export_delivery_bundled" value="bundled" onchange="updateexportdelivery(true)">
         <label class="form-check-label" for="export_delivery_bundled">Include in archive</label>
         <div class="form-text">The generated configuration and metadata are stored inside the exported archive.</div>
     </div>
 </fieldset>
+<div class="alert alert-info py-2" id="export_local_manifest_notice" role="note" hidden>
+    SolderPy Modpack Loader installs the snapshot included in this archive.
+    Changes need a new export or published patch in both source modes.
+    <span id="export_platform_manifest_notice" hidden>Modrinth and CurseForge packs require this local manifest.</span>
+    <span id="export_maven_manifest_notice" hidden>Maven releases need a file-only JAR to support an included manifest.</span>
+</div>
+<div id="export_hosted_build_settings">
 <label for="export_selector" class="form-label">Hosted build</label>
 <select class="form-select" name="selector" id="export_selector">
     <option value="build">This build ({{packbuild.version}})</option>
@@ -34,27 +41,32 @@
     <option value="recommended">Follow recommended</option>
 </select>
 <div class="form-text mb-3">
-    SolderPy Modpack Loader follows this build, latest, or recommended through the
+    Web-hosted SolderPy Modpack Loader follows this build, latest, or recommended through the
     bootstrap API. FileDirector and Packwiz use the selected
     hosted pointer. MCInstance Loader stores its configuration in the export,
     so it ignores this selector. Prism uses it when a downloader is selected.
 </div>
-<div class="alert alert-info py-2" role="note">
-    Hybrid platform exports are snapshots; publishing a changed live build
-    sends the next numbered patch. Solder API only with web-hosted SolderPy Modpack Loader
-    synchronizes from the selected build channel automatically.
+</div>
+<div class="alert alert-info py-2" id="export_update_notice" role="note">
+    Web-hosted SolderPy Modpack Loader follows the selected build channel automatically.
+    Files installed by Modrinth or CurseForge remain part of the platform snapshot;
+    changing those files requires a new export or published patch.
 </div>
 {%endmacro%}
 
-{%macro downloader_select(id, name, label, downloaders, allow_none=false, none_label='None (hybrid with all files from the platform)')%}
+{%macro downloader_select(id, name, label, downloaders, maven_release, allow_none=false, none_label='None (hybrid with all files from the platform)', native_source='Modrinth', modrinth_releases=())%}
 <label for="{{id}}" class="form-label">{{label}}</label>
-<select class="form-select mb-2" name="{{name}}" id="{{id}}">
-    <option value="" disabled>Select downloader</option>
+<select class="form-select mb-2" name="{{name}}" id="{{id}}" onchange="updateexportdelivery()">
+    <option value="" disabled {%if maven_release and not downloaders and not modrinth_releases and not allow_none%}selected{%endif%}>Select downloader</option>
+    {%for release in modrinth_releases%}
+    <option value="solderpyloader:modrinth:{{release.selector}}" {%if loop.first%}selected{%endif%}>SolderPy Modpack Loader {{release.version}} · Modrinth{%if loop.first%} (recommended){%endif%}</option>
+    {%endfor%}
     {%for downloader in downloaders%}
     {%for release in downloader.releases%}
-    <option value="{{downloader.key}}:{{release.selector}}" {%if downloader.key == 'solderpyloader' and release.default%}selected{%endif%}>{{downloader.label}} {{release.version}}{%if release.default%} (recommended){%endif%}</option>
+    <option value="{{downloader.key}}:{{release.selector}}" {%if downloader.key == 'solderpyloader' and release.default and not modrinth_releases%}selected{%endif%}{%if downloader.key == 'solderpyloader' and release.requires_local_manifest%} data-file-only{%endif%}>{{downloader.label}} {{release.version}}{%if downloader.key == 'solderpyloader'%} · {{native_source}}{%if release.requires_local_manifest%} (file-only){%endif%}{%endif%}{%if release.default%} (recommended){%endif%}</option>
     {%endfor%}
     {%endfor%}
     {%if allow_none%}<option value="none">{{none_label}}</option>{%endif%}
+    {%if maven_release%}<option value="solderpyloader:{{maven_release.selector}}">SolderPy Modpack Loader · Maven (latest release)</option>{%endif%}
 </select>
 {%endmacro%}

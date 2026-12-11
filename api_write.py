@@ -8,7 +8,7 @@ import boto3
 from flask import Blueprint, current_app, g, jsonify, request
 from mysql.connector import IntegrityError
 
-from api import clear_api_caches
+from models.api_cache import clear_api_caches
 from models.api_token import ApiToken
 from models.build import (
     Build,

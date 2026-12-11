@@ -1,6 +1,7 @@
 import hashlib
 import io
 import importlib
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         cls.client = cls.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
-        self.assertEqual(self.app_module.__version__, "1.10.2")
+        self.assertEqual(self.app_module.__version__, "1.11.0")
 
     def test_management_session_cookie_has_safe_defaults(self):
         self.assertTrue(self.app_module.app.config["SESSION_COOKIE_HTTPONLY"])
@@ -144,7 +145,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=True,
             ),
             patch("asite.ModpackBootstrapSettings.save") as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modpacklibrary",
@@ -173,7 +174,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch(
                 "asite.ModpackBootstrapSettings.save_always_hash_files"
             ) as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modpacklibrary",
@@ -462,11 +463,17 @@ class ApplicationSmokeTests(unittest.TestCase):
             expected_version="2.0-Patch-1",
         )
 
-    def test_patch_archive_keeps_hosted_loader_on_the_real_solder_build(self):
+    def test_patch_archive_keeps_other_hosted_downloaders_on_the_real_build(self):
         asite_module = importlib.import_module("asite")
-        build = SimpleNamespace(
+        from models.mcinstance import MCInstanceBuild
+
+        build = MCInstanceBuild(
             id=7,
             version="2.0",
+            minecraft="1.7.10",
+            forge="10.13.4.1614",
+            modpack_id=3,
+            modpack_name="Example Pack",
             modpack_slug="example-pack",
         )
         with (
@@ -477,7 +484,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                     "source": "hybrid",
                     "delivery": "hosted",
                     "selector": "build",
-                    "modrinth_downloader": "solderpyloader:release-id",
+                    "modrinth_downloader": "filedirector:release-id",
                 },
             ),
             patch(
@@ -501,6 +508,34 @@ class ApplicationSmokeTests(unittest.TestCase):
 
         self.assertEqual(render.call_args.args[0].version, "2.0-Patch-1")
         self.assertEqual(render.call_args.kwargs["selector"], "2.0")
+        self.assertEqual(build.version, "2.0")
+
+    def test_export_build_accepts_modloader_override_from_publish_form(self):
+        from flask import session
+        from models.mcinstance import MCInstanceBuild
+
+        asite_module = importlib.import_module("asite")
+        build = MCInstanceBuild(
+            id=7, version="2.0", minecraft="1.7.10", forge="10.13.4.1614",
+            modpack_id=3, modpack_name="Example Pack", modpack_slug="example-pack",
+        )
+        with (
+            self.client.application.test_request_context(
+                "/modpackbuild/7/publish/12", method="POST",
+                data={"forge_version": "10.13.4.1558"},
+            ),
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Build.get_modpackid_by_id", return_value=3),
+            patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
+            patch("asite.MCInstanceExport.load", return_value=(build, [])),
+        ):
+            session["token"] = "valid-test-token"
+            loaded, failure = asite_module._platform_export_build(7)
+
+        self.assertIsNone(failure)
+        self.assertEqual(loaded[0].forge, "10.13.4.1558")
+        self.assertEqual(build.forge, "10.13.4.1614")
 
     def test_help_pages_render_bundled_documentation(self):
         with self.client.session_transaction() as flask_session:
@@ -688,7 +723,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             "created_at": None,
         }
         with (
-            patch("asite.write_api", True),
+            patch.dict(self.app_module.app.config, {"WRITE_API": True}),
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.Session.get_user_id", return_value=4),
             patch("asite.ApiToken.create", return_value=created) as create,
@@ -1073,6 +1108,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             flask_session["token"] = "valid-test-token"
 
         build = SimpleNamespace(modpack_slug="example-pack", version="2.0")
+        packages = [SimpleNamespace(id=11, membership_id=45)]
         with (
             patch("asite.DistributionSettings.is_enabled", return_value=True),
             patch("asite.Session.verify_session", return_value=True),
@@ -1082,14 +1118,14 @@ class ApplicationSmokeTests(unittest.TestCase):
                 "asite.User_modpack.get_user_modpackpermission",
                 return_value=True,
             ),
-            patch("asite.MCInstanceExport.load", return_value=(build, [])),
+            patch("asite.MCInstanceExport.load", return_value=(build, packages)),
             patch(
                 "asite.PlatformPackExport.render_solderpy_loader",
                 return_value=io.BytesIO(b"solderpy loader archive"),
             ) as render,
         ):
             response = self.client.get(
-                "/modpackbuild/7/solderpy-loader?selector=recommended"
+                "/modpackbuild/7/solderpy-loader?selector=recommended&delivery=bundled&source=solder"
             )
 
         self.assertEqual(response.status_code, 200)
@@ -1100,6 +1136,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             response.headers["Content-Disposition"],
         )
         self.assertEqual(render.call_args.kwargs["selector"], "recommended")
+        self.assertEqual(render.call_args.kwargs["delivery"], "bundled")
+        self.assertEqual(render.call_args.kwargs["source_mode"], "solder")
+        self.assertEqual(render.call_args.kwargs["public_repo_url"], "https://cdn.example.test/mods/")
+        self.assertEqual(render.call_args.kwargs["packages"], packages)
 
     def test_authenticated_user_can_download_server_export(self):
         with self.client.session_transaction() as flask_session:
@@ -1128,7 +1168,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             response = self.client.get(
                 "/modpackbuild/7/server?"
                 "server_downloader=solderpyloader:loader-version&"
-                "selector=latest"
+                "selector=latest&delivery=bundled&source=solder"
             )
 
         self.assertEqual(response.status_code, 200)
@@ -1143,6 +1183,33 @@ class ApplicationSmokeTests(unittest.TestCase):
             render.call_args.args[2], "solderpyloader:loader-version"
         )
         self.assertEqual(render.call_args.kwargs["selector"], "latest")
+        self.assertEqual(render.call_args.kwargs["delivery"], "bundled")
+        self.assertEqual(render.call_args.kwargs["source_mode"], "solder")
+
+    def test_export_configuration_errors_return_to_build_with_a_message(self):
+        from models.mcinstance import MCInstanceBuild
+
+        build = MCInstanceBuild(
+            id=7, version="2.0", minecraft="1.7.10", forge=None,
+            modpack_id=3, modpack_name="Example Pack", modpack_slug="example-pack",
+            modloader="FORGE", is_published=True,
+        )
+        for destination, options, message in (
+            ("solderpy-loader", "delivery=hosted", "APP_URL must be configured"),
+            ("packwiz", "delivery=bundled", "Set the build's modloader version"),
+        ):
+            with (
+                self.subTest(destination=destination),
+                patch("asite.DistributionSettings.is_enabled", return_value=True),
+                patch("asite._platform_export_build", return_value=((build, []), None)),
+                patch("asite.app_url", None),
+            ):
+                response = self.client.get(f"/modpackbuild/7/{destination}?{options}")
+
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(response.headers["Location"].endswith("/modpackbuild/7"))
+            with self.client.session_transaction() as flask_session:
+                self.assertTrue(any(message in text for _category, text in flask_session["_flashes"]))
 
     def test_authenticated_user_can_download_prism_instance_export(self):
         with self.client.session_transaction() as flask_session:
@@ -1363,6 +1430,68 @@ class ApplicationSmokeTests(unittest.TestCase):
             "/filedirector/example-pack/latest/mods.remote.json?source=hybrid",
         )
 
+    def test_management_only_hosted_exports_use_public_app_url(self):
+        from models.runtime import RuntimeSettings
+
+        application = self.app_module.create_app(RuntimeSettings.from_environment({
+            "MANAGEMENT_ONLY": "true",
+        }))
+        application.testing = True
+        self.assertNotIn("distribution_api", application.blueprints)
+        client = application.test_client()
+        build = SimpleNamespace(
+            modpack_slug="example-pack", version="2.0 beta+1",
+            is_published=True, private=False,
+        )
+        cases = (
+            ("filedirector", {"source": "hybrid", "selector": "latest"},
+             "filedirector/example-pack/latest/mods.remote.json?source=hybrid"),
+            ("packwiz", {"source": "hybrid", "selector": "build",
+                         "forge_version": "10.13.4.1614+custom"},
+             "packwiz/example-pack/2.0%20beta%2B1/hybrid/pack.toml?forge_version=10.13.4.1614%2Bcustom"),
+            ("packwiz", {"source": "solder", "selector": "recommended"},
+             "packwiz/example-pack/recommended/pack.toml"),
+        )
+        with (
+            patch("asite.DistributionSettings.is_enabled", return_value=True),
+            patch("asite._platform_export_build", return_value=((build, []), None)),
+            patch("asite.app_url", "https://public.example.test/solder/"),
+        ):
+            for format_name, query, expected in cases:
+                with self.subTest(format=format_name, query=query):
+                    response = client.get(
+                        f"/modpackbuild/7/{format_name}",
+                        query_string={"delivery": "hosted", **query},
+                    )
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.headers["Location"],
+                                     "https://public.example.test/solder/" + expected)
+
+    def test_management_only_hosted_exports_require_valid_public_app_url(self):
+        from models.runtime import RuntimeSettings
+
+        application = self.app_module.create_app(RuntimeSettings.from_environment({
+            "MANAGEMENT_ONLY": "true",
+        }))
+        application.testing = True
+        client = application.test_client()
+        build = SimpleNamespace(
+            modpack_slug="example-pack", version="2.0",
+            is_published=True, private=False,
+        )
+        with (
+            patch("asite.DistributionSettings.is_enabled", return_value=True),
+            patch("asite._platform_export_build", return_value=((build, []), None)),
+            patch("asite.app_url", ""),
+        ):
+            for format_name in ("packwiz", "filedirector"):
+                with self.subTest(format=format_name):
+                    response = client.get(f"/modpackbuild/7/{format_name}?delivery=hosted")
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.headers["Location"], "/modpackbuild/7")
+                    with client.session_transaction() as browser_session:
+                        self.assertIn("APP_URL must be configured", browser_session["_flashes"][-1][1])
+
     def test_management_permission_redirects_do_not_trust_referer(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
@@ -1487,7 +1616,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
             patch("asite.Modversion.update_jar_url_override") as update,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -1522,7 +1651,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=mapping,
             ),
             patch("asite.ModversionProviderId.save") as save,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -1662,7 +1791,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
             patch("asite.MCInstanceJar.create", return_value=jar_md5) as create,
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
@@ -2102,12 +2231,15 @@ class ApplicationSmokeTests(unittest.TestCase):
         settings = dict(DistributionSettings.DEFAULTS)
         settings.update(
             {
+                DistributionSettings.SOLDERPY_LOADER: True,
                 DistributionSettings.MCIL: True,
                 DistributionSettings.FILEDIRECTOR: True,
                 DistributionSettings.MRPACK: True,
                 DistributionSettings.CURSEFORGE: True,
             }
         )
+        loader = SimpleNamespace(key="solderpyloader", releases=())
+        maven = SimpleNamespace(releases=(SimpleNamespace(selector="maven:latest"),))
         with (
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.User.get_permission_token", return_value=1),
@@ -2123,7 +2255,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.DistributionSettings.get_all", return_value=settings),
             patch(
                 "asite.PlatformPackExport.available_downloaders",
-                side_effect=[("modrinth-release",), ("curseforge-file",)],
+                side_effect=[(maven,), (loader,), ("curseforge-file",)],
             ) as available,
             patch("asite.render_template", return_value="build") as render,
         ):
@@ -2142,11 +2274,12 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             [item.args[1] for item in available.call_args_list],
-            ["modrinth", "curseforge"],
+            ["maven", "modrinth", "curseforge"],
         )
         context = render.call_args.kwargs
         self.assertTrue(context["export_requested"])
-        self.assertEqual(context["modrinth_downloaders"], ("modrinth-release",))
+        self.assertEqual(context["modrinth_downloaders"], (loader,))
+        self.assertEqual(context["maven_release"].selector, "maven:latest")
         self.assertEqual(context["prism_downloaders"], ())
         self.assertEqual(
             context["curseforge_downloaders"], ("curseforge-file",)
@@ -2176,7 +2309,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             buildlist=[],
         )
         release = SimpleNamespace(
-            selector="release-id", version="1.0", default=True
+            selector="release-id", version="1.0", default=True, has_modrinth_file_only=True
         )
         downloader = SimpleNamespace(
             key="mcil",
@@ -2189,6 +2322,11 @@ class ApplicationSmokeTests(unittest.TestCase):
             label="SolderPy Modpack Loader",
             supports_remote_config=True,
             releases=(release,),
+        )
+        maven_downloader = SimpleNamespace(
+            key="solderpyloader",
+            label="SolderPy Modpack Loader",
+            releases=(SimpleNamespace(selector="maven:latest"),),
         )
         publication_target = SimpleNamespace(
             id=12,
@@ -2204,6 +2342,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         )
         settings = {name: True for name in DistributionSettings.DEFAULTS}
         with (
+            patch.dict(self.client.application.config, TESTING=False),
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.Session.get_user_id", return_value=4),
             patch("asite.User.get_permission_token", return_value=1),
@@ -2222,6 +2361,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch(
                 "asite.PlatformPackExport.available_downloaders",
                 side_effect=[
+                    (maven_downloader,),
                     (solderpy_downloader, downloader),
                     (downloader,),
                 ],
@@ -2249,6 +2389,38 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertIn(b'name="prism_downloader"', response.data)
         self.assertIn(b'name="curseforge_downloader"', response.data)
         self.assertIn(b'value="solderpy"', response.data)
+        for family in ("server", "prism", "modrinth", "curseforge"):
+            select = response.text.split(f'id="{family}_downloader"', 1)[1].split("</select>", 1)[0]
+            self.assertEqual(select.count('value="solderpyloader:maven:'), 1)
+            self.assertIn('value="solderpyloader:maven:latest">', select)
+            if family == "curseforge":
+                self.assertIn('value="solderpyloader:modrinth:release-id" selected', select)
+            else:
+                self.assertIn('value="solderpyloader:release-id" selected', select)
+
+        # Production CSRF injection must include the form whose submit button
+        # changes from GET downloads to POST publication in the browser.
+        export_form = response.data.split(b'id="export_modpack_form"', 1)[1].split(b"</form>", 1)[0]
+        tokens = re.findall(rb'name="_csrf_token" value="([^"]+)"', export_form)
+        self.assertEqual(len(tokens), 1)
+        with (
+            patch.dict(self.client.application.config, TESTING=False),
+            patch("asite._platform_export_build", return_value=((packbuild, []), None)) as load_build,
+            patch("asite.Session.get_user_id", return_value=4),
+            patch("asite.Build.get_marked_build", return_value=0),
+            patch("asite.Modpack.get_by_pinned", return_value=[]),
+            patch("asite.PlatformPublishing.get_targets", return_value=[]),
+            patch("models.cache_revision.CacheRevision.bump"),
+        ):
+            packbuild.modpack_id = 3
+            rejected = self.client.post("/modpackbuild/7/publish/12")
+            self.assertEqual(rejected.status_code, 400)
+            load_build.assert_not_called()
+            accepted = self.client.post(
+                "/modpackbuild/7/publish/12", data={"_csrf_token": tokens[0].decode()},
+            )
+            self.assertEqual(accepted.status_code, 302)
+            load_build.assert_called_once_with(7)
 
     def test_build_update_accepts_arbitrary_minimum_java_text(self):
         with self.client.session_transaction() as flask_session:
@@ -2767,7 +2939,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.User.get_permission_token", return_value=1),
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.Modversion.get_by_id", return_value=version),
-            patch("api.clear_api_caches") as clear_caches,
+            patch("models.api_cache.clear_api_caches") as clear_caches,
         ):
             response = self.client.post(
                 "/modversion/9/manage/12",
