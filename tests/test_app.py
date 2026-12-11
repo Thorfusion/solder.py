@@ -47,7 +47,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         cls.client = cls.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
-        self.assertEqual(self.app_module.__version__, "1.10.3")
+        self.assertEqual(self.app_module.__version__, "1.11.0")
 
     def test_management_session_cookie_has_safe_defaults(self):
         self.assertTrue(self.app_module.app.config["SESSION_COOKIE_HTTPONLY"])
@@ -2309,7 +2309,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             buildlist=[],
         )
         release = SimpleNamespace(
-            selector="release-id", version="1.0", default=True, is_modrinth_file_only=True
+            selector="release-id", version="1.0", default=True, has_modrinth_file_only=True
         )
         downloader = SimpleNamespace(
             key="mcil",

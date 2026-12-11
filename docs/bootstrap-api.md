@@ -483,9 +483,9 @@ trust, so this configuration omits `api`, `clientId`, and
 `manifestVerification`. Package integrity checks still use the declared hashes
 and sizes.
 
-When **Include in archive** is selected, the dedicated Loader export uses `target=auto` and
+The local MRPack and dedicated Loader exports use `target=auto` and
 `manifestFile: "config/solderpy-loader/{target}.json"`, with both `client.json`
-and `server.json` included. Modrinth, CurseForge, Prism and Technic use a
+and `server.json` included. CurseForge, Prism and Technic use a
 client manifest. The dedicated server export uses a server manifest.
 
 Modrinth and CurseForge exports and direct publishing always use a local Loader

@@ -3,9 +3,7 @@ import os
 from dotenv import load_dotenv
 
 from models.database import Database
-
-## Solderpy version
-solderpy_version = "1.10.3"
+from models.release import solderpy_version
 
 load_dotenv(".env")
 

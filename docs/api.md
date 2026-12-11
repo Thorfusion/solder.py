@@ -76,7 +76,7 @@ Example response:
 ```json
 {
   "api": "solder.py",
-  "version": "v1.10.3",
+  "version": "v1.11.0",
   "stream": "STABLE",
   "capabilities": {
     "advanced_optionals": true,

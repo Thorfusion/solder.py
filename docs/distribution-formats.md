@@ -319,7 +319,10 @@ and verifies the downloaded JAR against its SHA-512 checksum. Browse artifacts
 at [Thorfusion Maven](https://maven.thorfusion.com/). Downloads use
 [the Maven file host](https://mavenfiles.thorfusion.com/). Modrinth and
 CurseForge archives require the `file-only` classifier for that release.
-Technic, Prism and dedicated servers use its universal JAR.
+Technic, Prism and dedicated servers use its universal JAR. For a Modrinth
+Loader release that offers both JARs, solder.py selects the universal JAR for
+web hosted delivery and the file-only JAR for included manifests. A release
+with only a file-only JAR requires an included manifest.
 
 When SolderPy Modpack Loader, MCInstance Loader, or FileDirector changes from
 disabled to enabled, solder.py attempts to import the corresponding Modrinth
@@ -597,7 +600,7 @@ export. Selecting a Maven Loader embeds its verified file-only JAR under
 `overrides/mods/` and leaves Relauncher as a native Modrinth download.
 
 SolderPy Modpack Loader always includes
-`config/solderpy-loader/manifest.json` under `overrides/`, in both source modes
+`config/solderpy-loader/client.json` and `server.json` under `overrides/`, in both source modes
 and when publishing directly. Its configuration uses `manifestFile`, and
 changes require a new MRPack or published patch. In hybrid mode, the local
 manifest records the files installed natively by the

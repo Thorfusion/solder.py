@@ -89,7 +89,7 @@ class MavenLoaderExportTests(unittest.TestCase):
                     self.assertEqual(result.read("overrides/mods/!solderpy-loader.jar"), body)
                     config = json.loads(result.read("overrides/config/solderpy-loader.json"))
                     self.assertNotIn("api", config)
-                    self.assertIn("overrides/" + config["manifestFile"], result.namelist())
+                    self.assertIn("overrides/" + config["manifestFile"].replace("{target}", "client"), result.namelist())
                     if platform == "modrinth":
                         files = json.loads(result.read("modrinth.index.json"))["files"]
                         self.assertEqual([f["path"] for f in files], ["mods/relauncher-universal-1.1.1.jar"])

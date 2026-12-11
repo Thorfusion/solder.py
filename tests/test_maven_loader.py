@@ -44,7 +44,7 @@ class MavenLoaderTests(unittest.TestCase):
         build = SimpleNamespace(minecraft="1.7.10", modloader="FORGE")
         with patch.object(PlatformPackExport, "_modrinth_downloader_dependencies", return_value=("Relauncher",)):
             selected = PlatformPackExport.resolve_downloader(
-                "solderpyloader:maven:latest", build, "modrinth", http=http, maven_file_only=True,
+                "solderpyloader:maven:latest", build, "modrinth", http=http, platform_archive=True,
             )
         self.assertEqual(selected.modrinth_dependencies, ("Relauncher",))
         self.assertEqual((selected.release.selector, selected.release.version), ("maven:latest", self.version))

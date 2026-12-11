@@ -105,7 +105,7 @@
             {%if solderpy_loader_releases%}
             <label class="form-label" for="solderpy_loader_version">Loader version ({{'Thorfusion Maven' if loader_source == 'maven' else 'Modrinth'}})</label>
             <select class="form-select mb-2" id="solderpy_loader_version" name="solderpy_loader_version" required>
-                {%for release in solderpy_loader_releases%}<option value="{{release.selector}}">{{release.version}}</option>{%endfor%}
+                {%for release in solderpy_loader_releases%}<option value="{{release.selector}}" {%if release.requires_local_manifest%}data-file-only{%endif%}>{{release.version}}{%if release.requires_local_manifest%} (file-only){%endif%}</option>{%endfor%}
             </select>
             {%else%}
             <input type="hidden" name="solderpy_loader_version" value="{{technic_solderpy_loader.version_id}}">
@@ -115,6 +115,21 @@
                 <option value="hosted">Web hosted (API)</option>
                 <option value="bundled" {%if technic_solderpy_loader and technic_solderpy_loader.manifest_delivery == 'bundled'%}selected{%endif%}>Include in Technic bootstrap ZIP</option>
             </select>
+            {%if solderpy_loader_releases%}
+            <script>
+                const loaderRelease = document.getElementById("solderpy_loader_version");
+                const manifestDelivery = document.getElementById("manifest_delivery");
+                let preferredDelivery = manifestDelivery.value;
+                function syncManifestDelivery() {
+                    const localOnly = loaderRelease.selectedOptions[0].hasAttribute("data-file-only");
+                    manifestDelivery.options[0].disabled = localOnly;
+                    manifestDelivery.value = localOnly ? "bundled" : preferredDelivery;
+                }
+                manifestDelivery.addEventListener("change", () => { preferredDelivery = manifestDelivery.value; });
+                loaderRelease.addEventListener("change", syncManifestDelivery);
+                syncManifestDelivery();
+            </script>
+            {%endif%}
             <div class="form-text mb-2">Save delivery again after editing a build to refresh an included manifest.</div>
             <label class="form-label" for="technic_delivery_mode">Required file delivery</label>
             <select class="form-select mb-2" id="technic_delivery_mode" name="technic_delivery_mode">

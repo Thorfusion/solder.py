@@ -101,6 +101,10 @@ class DownloaderRelease:
     def has_modrinth_file_only(self):
         return any(file and file.file_only for file in (self.modrinth, self.companion_jar))
 
+    @property
+    def requires_local_manifest(self):
+        return bool(self.modrinth and self.modrinth.file_only and not self.companion_jar)
+
     def for_manifest_delivery(self, local, *, require_file_only=False):
         if self.modrinth is None:
             return self

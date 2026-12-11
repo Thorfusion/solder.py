@@ -2083,7 +2083,7 @@ def modpackbuild(id):
     ):
         curseforge_modrinth_releases = tuple(
             release for downloader in server_downloaders
-            for release in downloader.releases if release.is_modrinth_file_only
+            for release in downloader.releases if release.has_modrinth_file_only
         )
         curseforge_downloaders, curseforge_downloader_error = (
             _available_downloaders(
@@ -2183,7 +2183,7 @@ def advanced_optionals(build_id):
                     + str(request.form.get("solderpy_loader_version") or ""),
                     build,
                     "modrinth",
-                    maven_local_manifest=manifest_delivery == "bundled",
+                    local_manifest=manifest_delivery == "bundled",
                 )
                 TechnicSolderPyLoader.configure(
                     build,

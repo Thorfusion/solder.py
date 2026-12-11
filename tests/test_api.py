@@ -66,7 +66,7 @@ class ApiTests(unittest.TestCase):
             response.get_json(),
             {
                 "api": "solder.py",
-                "version": "v1.10.3",
+                "version": "v1.11.0",
                 "stream": "STABLE",
                 "capabilities": {
                     "advanced_optionals": True,

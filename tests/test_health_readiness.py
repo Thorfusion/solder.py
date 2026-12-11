@@ -89,10 +89,11 @@ class HealthReadinessTests(unittest.TestCase):
         cursor.close.assert_called_once()
         connection.close.assert_called_once()
 
-    def test_regular_database_connections_keep_existing_timeout_defaults(self):
+    def test_regular_connections_bound_the_handshake_but_allow_long_repairs(self):
         from models.database import Database
 
         with patch("models.database.connector.connect") as connect:
             Database.get_connection()
-        for name in ("connection_timeout", "read_timeout", "write_timeout"):
+        self.assertEqual(connect.call_args.kwargs["connection_timeout"], 5)
+        for name in ("read_timeout", "write_timeout"):
             self.assertNotIn(name, connect.call_args.kwargs)

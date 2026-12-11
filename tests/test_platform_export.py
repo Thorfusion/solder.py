@@ -14,7 +14,7 @@ from tests.environment import configure_test_environment
 
 configure_test_environment()
 
-from models.integration import ExternalVersion, IntegrationError  # noqa: E402
+from models.integration import ExternalVersion, IntegrationError, ModrinthProvider  # noqa: E402
 from models.advanced_optional import AdvancedOptionalGroup, AdvancedOptionalItem  # noqa: E402
 from models.mcinstance import MCInstanceBuild, MCInstancePackage  # noqa: E402
 from models.platform_export import (  # noqa: E402
@@ -650,11 +650,11 @@ class PlatformPackExportTests(unittest.TestCase):
                 )
                 with archive, zipfile.ZipFile(archive) as result:
                     config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-                    bootstrap = json.loads(result.read("overrides/" + config["manifestFile"]))
+                    bootstrap = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
                 self.assertEqual(config["build"], "2.0-Patch-1")
                 self.assertEqual(bootstrap["build"]["version"], "2.0-Patch-1")
                 self.assertEqual(config["platform"], provider)
-                self.assertEqual(config["target"], "client")
+                self.assertEqual(config["target"], "auto" if provider == "modrinth" else "client")
                 self.assertNotIn("api", config)
                 self.assertNotIn("manifestVerification", config)
                 self.assertNotIn("clientId", config)
@@ -678,7 +678,7 @@ class PlatformPackExportTests(unittest.TestCase):
                     )
                     with archive, zipfile.ZipFile(archive) as result:
                         config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-                        manifest = json.loads(result.read("overrides/" + config["manifestFile"]))
+                        manifest = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
                     self.assertNotIn("api", config)
                     self.assertNotIn("manifestVerification", config)
                     self.assertEqual(manifest["build"]["version"], "2.0-Patch-1")
@@ -700,9 +700,9 @@ class PlatformPackExportTests(unittest.TestCase):
         with archive, zipfile.ZipFile(archive) as result:
             index = json.loads(result.read("modrinth.index.json"))
             config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-            manifest = json.loads(result.read("overrides/" + config["manifestFile"]))
+            manifest = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
         self.assertNotIn("mods/native-mod.jar", [entry["path"] for entry in index["files"]])
-        self.assertEqual(config["launcherOwnedMemberships"], [])
+        self.assertFalse(config.get("launcherOwnedMemberships"))
         selected_manifest = next(item for item in manifest["packages"] if item["membership_id"] == 44)
         self.assertEqual(selected_manifest["install_owner"], "loader")
         self.assertEqual(selected_manifest["selection"]["state"], 1)
@@ -741,9 +741,9 @@ class PlatformPackExportTests(unittest.TestCase):
                     )
                     with archive, zipfile.ZipFile(archive) as result:
                         config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-                        snapshot = json.loads(result.read("overrides/" + config["manifestFile"]))
+                        snapshot = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
                         native = json.loads(result.read("modrinth.index.json" if platform == "modrinth" else "manifest.json"))
-                    self.assertEqual(config["launcherOwnedMemberships"], [])
+                    self.assertFalse(config.get("launcherOwnedMemberships"))
                     self.assertEqual(snapshot["packages"][0]["install_owner"], "loader")
                     self.assertEqual(snapshot["packages"][0]["selection"]["state"], 1)
                     self.assertNotIn(selected.membership_id, snapshot["selection_policy"]["default_memberships"])
@@ -833,9 +833,9 @@ class PlatformPackExportTests(unittest.TestCase):
                 )
                 with archive, zipfile.ZipFile(archive) as result:
                     config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-                    snapshot = json.loads(result.read("overrides/" + config["manifestFile"]))
+                    snapshot = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
                     native = json.loads(result.read("modrinth.index.json" if platform == "modrinth" else "manifest.json"))
-                self.assertEqual(config["launcherOwnedMemberships"], [])
+                self.assertFalse(config.get("launcherOwnedMemberships"))
                 self.assertEqual(snapshot["packages"][0]["install_owner"], "loader")
                 self.assertEqual(snapshot["groups"][0]["choices"][0]["membership_id"], selected.membership_id)
                 if platform == "modrinth":
@@ -1164,7 +1164,7 @@ class PlatformPackExportTests(unittest.TestCase):
             relauncher = result.read(
                 "overrides/config/relauncher/config.cfg"
             ).decode("utf-8")
-            bootstrap = json.loads(result.read("overrides/" + config["manifestFile"]))
+            bootstrap = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
 
         self.assertEqual(
             [entry["path"] for entry in index["files"]],
@@ -1177,13 +1177,12 @@ class PlatformPackExportTests(unittest.TestCase):
             config,
             {
                 "enabled": True,
-                "manifestFile": "config/solderpy-loader/manifest.json",
+                "manifestFile": "config/solderpy-loader/{target}.json",
                 "modpack": "example-pack",
                 "build": "2.0",
-                "target": "client",
+                "target": "auto",
                 "source": "solder",
                 "platform": "modrinth",
-                "launcherOwnedMemberships": [],
             },
         )
         self.assertIn("java.versions = 8\n", relauncher)
@@ -1218,7 +1217,7 @@ class PlatformPackExportTests(unittest.TestCase):
             )
         self.assertEqual(config["source"], "hybrid")
         self.assertEqual(config["platform"], "modrinth")
-        self.assertEqual(config["launcherOwnedMemberships"], [])
+        self.assertFalse(config.get("launcherOwnedMemberships"))
 
     def test_solderpy_loader_config_records_only_files_native_export_owns(self):
         selected = replace(modrinth_package(), membership_id=44)
@@ -1248,9 +1247,9 @@ class PlatformPackExportTests(unittest.TestCase):
             config = json.loads(
                 result.read("overrides/config/solderpy-loader.json")
             )
-            bootstrap = json.loads(result.read("overrides/" + config["manifestFile"]))
+            bootstrap = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
 
-        self.assertEqual(config["launcherOwnedMemberships"], [44])
+        self.assertNotIn("launcherOwnedMemberships", config)
         entries = {entry["membership_id"]: entry for entry in bootstrap["packages"]}
         self.assertEqual(entries[44]["install_owner"], "launcher")
         self.assertFalse(entries[44]["bootstrap_managed"])
@@ -1286,9 +1285,9 @@ class PlatformPackExportTests(unittest.TestCase):
                 result.read("overrides/config/solderpy-loader.json")
             )
 
-        self.assertEqual(config["launcherOwnedMemberships"], [])
+        self.assertFalse(config.get("launcherOwnedMemberships"))
 
-    def test_local_client_manifest_omits_server_only_launcher_memberships(self):
+    def test_mrpack_uses_separate_client_and_server_native_ownership(self):
         selected = replace(modrinth_package(), membership_id=44, side="SERVER")
         self.manifest_packages[0].side = "SERVER"
         with (
@@ -1301,11 +1300,43 @@ class PlatformPackExportTests(unittest.TestCase):
             )
         with archive, zipfile.ZipFile(archive) as result:
             config = json.loads(result.read("overrides/config/solderpy-loader.json"))
-            manifest = json.loads(result.read("overrides/" + config["manifestFile"]))
+            manifest = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "client")))
+            server = json.loads(result.read("overrides/" + config["manifestFile"].replace("{target}", "server")))
             index = json.loads(result.read("modrinth.index.json"))
         self.assertIn("mods/native-mod.jar", [item["path"] for item in index["files"]])
-        self.assertEqual(config["launcherOwnedMemberships"], [])
+        self.assertFalse(config.get("launcherOwnedMemberships"))
         self.assertEqual({item["membership_id"] for item in manifest["packages"]}, {45})
+        self.assertEqual(server["target"], "server")
+        self.assertEqual({item["membership_id"]: item["install_owner"] for item in server["packages"]},
+                         {44: "launcher", 45: "loader"})
+
+    def test_modrinth_loader_file_selection_respects_manifest_delivery(self):
+        universal = "solderpy-loader-1.jar"
+        file_only = "solderpy-loader-1-file-only.jar"
+
+        def version(files):
+            return ModrinthProvider._version({
+                "id": "loader-version", "project_id": "5LpwENAj", "version_number": "1",
+                "files": [
+                    {"filename": name, "url": "https://cdn.modrinth.com/" + name,
+                     "hashes": {"sha1": SHA1, "sha512": SHA512}, "size": 100, "primary": i == 0}
+                    for i, name in enumerate(files)
+                ],
+            })
+
+        self.get_downloader_version.side_effect = None
+        with patch.object(PlatformPackExport, "_modrinth_downloader_dependencies", return_value=()):
+            for primary, alternate in ((universal, file_only), (file_only, universal)):
+                self.get_downloader_version.return_value = version((primary, alternate))
+                for local, expected in ((False, universal), (True, file_only)):
+                    with self.subTest(primary=primary, local=local):
+                        selected = PlatformPackExport.resolve_downloader(
+                            "solderpyloader:loader-version", build(), "modrinth", local_manifest=local,
+                        )
+                        self.assertEqual(selected.modrinth.filename, expected)
+            self.get_downloader_version.return_value = version((file_only,))
+            with self.assertRaisesRegex(PlatformExportError, "only supports included manifests"):
+                PlatformPackExport.resolve_downloader("solderpyloader:loader-version", build(), "modrinth")
 
     def test_curseforge_manifest_contains_only_the_downloader(self):
         archive = PlatformPackExport.render_curseforge(

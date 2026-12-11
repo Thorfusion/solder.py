@@ -897,7 +897,9 @@ class Database:
 
     @staticmethod
     def get_connection(*, notify=True, timeout=None) -> connector.connection:
-        options = {}
+        # Bound the initial handshake even when MySQL accepts TCP but is not
+        # ready to speak its protocol. Schema repairs may take much longer.
+        options = {"connection_timeout": 5}
         if timeout is not None:
             options.update(
                 connection_timeout=int(timeout),

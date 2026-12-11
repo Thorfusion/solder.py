@@ -63,7 +63,7 @@
     {%endfor%}
     {%for downloader in downloaders%}
     {%for release in downloader.releases%}
-    <option value="{{downloader.key}}:{{release.selector}}" {%if downloader.key == 'solderpyloader' and release.default and not modrinth_releases%}selected{%endif%}>{{downloader.label}} {{release.version}}{%if downloader.key == 'solderpyloader'%} · {{native_source}}{%endif%}{%if release.default%} (recommended){%endif%}</option>
+    <option value="{{downloader.key}}:{{release.selector}}" {%if downloader.key == 'solderpyloader' and release.default and not modrinth_releases%}selected{%endif%}{%if downloader.key == 'solderpyloader' and release.requires_local_manifest%} data-file-only{%endif%}>{{downloader.label}} {{release.version}}{%if downloader.key == 'solderpyloader'%} · {{native_source}}{%if release.requires_local_manifest%} (file-only){%endif%}{%endif%}{%if release.default%} (recommended){%endif%}</option>
     {%endfor%}
     {%endfor%}
     {%if allow_none%}<option value="none">{{none_label}}</option>{%endif%}

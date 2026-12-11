@@ -347,12 +347,13 @@
         if (userChanged) {
             hosted.dataset.preference = hosted.checked ? "hosted" : "bundled";
         }
-        const localOnly = usesSolderPyLoader && ["modrinth", "curseforge"].includes(family);
+        const platformLocal = usesSolderPyLoader && ["modrinth", "curseforge"].includes(family);
+        const localOnly = platformLocal || downloader?.selectedOptions[0]?.hasAttribute("data-file-only");
         hosted.disabled = localOnly;
         bundled.checked = localOnly || hosted.dataset.preference === "bundled";
         hosted.checked = !bundled.checked;
         const localManifest = usesSolderPyLoader && bundled.checked;
-        document.getElementById("export_platform_manifest_notice").hidden = !localOnly;
+        document.getElementById("export_platform_manifest_notice").hidden = !platformLocal;
         document.getElementById("export_local_manifest_notice").hidden = !localManifest;
         document.getElementById("export_maven_manifest_notice").hidden = !(
             localManifest && downloader && downloader.value.startsWith("solderpyloader:maven:")
