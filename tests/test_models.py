@@ -1170,13 +1170,15 @@ class ModelBehaviorTests(unittest.TestCase):
         connection.close.assert_called_once_with()
 
     def test_failed_database_probe_logs_details_but_flashes_a_generic_error(self):
+        from flask import Flask
+
         error = ConnectionError(
             "database unavailable at secret-host for secret-user using secret-password"
         )
         output = io.StringIO()
         with (
             patch("models.database.connector.connect", side_effect=error),
-            patch("models.database.has_request_context", return_value=True),
+            Flask(__name__).test_request_context("/login"),
             patch("models.database.flash") as flash,
             redirect_stdout(output),
         ):

@@ -391,7 +391,7 @@ Create a Compose `.env` file beside `compose.yml`. Use different, randomly
 generated values in production and do not commit this file:
 
 ```dotenv
-SOLDER_IMAGE=thorfusion/solderpy:1.10.3
+SOLDER_IMAGE=thorfusion/solderpy:1.10.2
 SOLDER_DB_PASSWORD=replace-with-a-long-random-password
 MYSQL_ROOT_PASSWORD=replace-with-another-long-random-password
 SOLDER_SECRET_KEY=replace-with-a-long-random-application-secret
@@ -839,13 +839,10 @@ Check `docker compose logs solderpy mysql`, correct the database connection,
 and restart the services. On an existing database, `/setup` is closed when a
 user already exists unless `NEW_USER=True` was deliberately enabled.
 
-If `/` or `/login` returns solder.py's 404 page, check the container logs before
-assuming that the URL is wrong. Management and login routes are deliberately
-not registered when the database cannot be verified during startup. Container
-logs include the underlying connector exception for administrators, while the
-web response remains generic and does not expose those details. Keep container
-logs private. Confirm the `DB_*` settings, MySQL network access, and MySQL
-readiness, then restart solder.py.
+On dev builds with worker support, `/health` and management routes return
+HTTP 503 while startup waits for MySQL. solder.py retries automatically.
+If the error persists, check `docker compose logs solderpy mysql` and the
+`DB_*` settings. Recreate the application container after changing its environment.
 
 After the first login:
 

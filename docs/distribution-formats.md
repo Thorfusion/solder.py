@@ -11,7 +11,7 @@ format receives.
 | Output | Use it for | Delivery |
 | --- | --- | --- |
 | CSV | Auditing a build or moving a simple mod list into another tool | Downloaded CSV |
-| SolderPy Modpack Loader | Runtime installation from the dedicated bootstrap API, including interactive basic and advanced optionals | Dedicated configuration ZIP, or Loader delivery through Modrinth, CurseForge, Prism, or Technic |
+| SolderPy Modpack Loader | Runtime installation from a local manifest or the bootstrap API, including basic and advanced optionals | Dedicated configuration ZIP, or Loader delivery through Modrinth, CurseForge, Prism, or Technic |
 | Dedicated server | A small, updateable server installation backed by SolderPy Modpack Loader | Downloaded ZIP containing the bootstrap JARs and the build's server launcher JAR |
 | MCInstance Loader (MCIL) | A self-contained MCIL pack with downloadable mods and bundled overrides | Downloaded `.mcinstance` archive |
 | FileDirector | Installing individual files or Solder ZIPs with optional and side metadata | Downloaded config ZIP or hosted config |
@@ -75,6 +75,8 @@ An enabled mapping adds a **Publish** action to that modpack's Export window.
 Choose the normal source, delivery, downloader, and Forge-version options,
 then select a release type and enter a changelog. Publishing uses exactly the
 same `.mrpack` or CurseForge ZIP renderer as the corresponding download button.
+Both platforms always receive an included local manifest when SolderPy Modpack
+Loader is selected. Publishing a patch regenerates the manifest from the build.
 Successful and failed attempts are recorded. Because a Solder build can remain
 live after publication, another upload of the same build becomes **Send patch**.
 The generated archive and remote release use the next version in sequence, for
@@ -120,6 +122,11 @@ An enabled mapping is native in hybrid Modrinth and CurseForge archives:
 - an existing Modrinth-integrated build package with the same project ID is
   removed from the fallback downloader list so it is not installed twice.
 
+Packages in advanced optional groups stay with the selected downloader instead
+of being installed by a native sync mapping. SolderPy Modpack Loader also keeps
+basic optional packages under its control so users can decline them. Standalone
+mappings that are not build packages remain native.
+
 TX Loader is included as a built-in, client-only mapping between Modrinth
 project `eh8us8FY` and CurseForge project `706505`. It is disabled by default.
 Enable it only for packs that use TX Loader's early resource and asset loading
@@ -151,8 +158,8 @@ returned to Technic, Packwiz, or the native MRPack file list. It remains
 available to SolderPy Modpack Loader, FileDirector, or MCIL only when
 assigned to an active group.
 
-SolderPy Modpack Loader obtains all optional definitions and defaults from the
-bootstrap API and presents them interactively before mod discovery.
+SolderPy Modpack Loader obtains all optional definitions and defaults from its
+local manifest or the bootstrap API and presents them before mod discovery.
 FileDirector renders independent choices as checkboxes and
 exact-one named groups as radio choices. MCIL renders every named group as a separate menu,
 using the saved group name, order, default selections, and min/max choice
@@ -164,22 +171,25 @@ entries (`optional = 1`), regardless of the saved advanced work list.
 ### SolderPy Modpack Loader in Technic Launcher
 
 For a public, published build, the optionals page can enable SolderPy Modpack Loader
-inside Technic Launcher. Select a compatible SolderPy Modpack Loader release from
-Modrinth. solder.py verifies both its JAR and required Relauncher JAR, then
+inside Technic Launcher. Select a compatible Modrinth version (the default)
+or **Maven (latest release)**. solder.py verifies both its JAR and required Relauncher JAR, then
 writes one internal Solder ZIP containing both JARs and
 `config/solderpy-loader.json`. This is a virtual API entry, not a mod in the
-management library.
+management library. **Web hosted (API)** is the default and follows edits to
+the configured build. **Include in Technic bootstrap ZIP** freezes the client
+manifest in that ZIP. After editing the build, save the Technic configuration
+again to regenerate the snapshot.
 
 Choose **Technic Solder API** when configuring the build to let Technic install
 the normal state `0` required packages, its `LAUNCHER` package such as the
-legacy `bin/modpack.jar`, and the `BOOTSTRAP` entry. SolderPy Modpack Loader then obtains
-only state `1` optional and state `2` excluded content from the bootstrap API.
+legacy `bin/modpack.jar`, and the `BOOTSTRAP` entry. SolderPy Modpack Loader uses
+the selected manifest to handle optional content and advanced groups.
 This is the smaller Loader workload and keeps most file delivery on Technic's
 native Solder path.
 
 Choose **SolderPy Modpack Loader** to retain the alternative behavior: Technic installs
 only the `LAUNCHER` and `BOOTSTRAP` entries, while Loader obtains all other
-packages from the bootstrap API. Both choices avoid duplicate installs and use
+packages from the selected manifest. Both choices avoid duplicate installs and use
 the same advanced optional rules. Existing configured builds keep this Loader
 mode until changed. Disabling SolderPy Modpack Loader exports, or making the build or
 modpack private, automatically restores normal Technic Solder delivery.
@@ -200,10 +210,10 @@ Before exporting:
    `FORGE` automatically.
 3. Check each mod's side and optional status. These values are carried into
    formats that support them.
-4. Publish the build and make it non-private if clients will use SolderPy
-   Loader or hosted Packwiz or FileDirector files. Other
-   downloaded management-side exports may still be generated according to the
-   user's normal modpack permissions.
+4. Publish the build and make it non-private for Technic delivery, web-hosted
+   SolderPy Modpack Loader manifests, or hosted Packwiz and FileDirector files.
+   A user with modpack access can also export a local Loader snapshot of an
+   unpublished build for testing.
 
 Raw JARs give the best result. New JAR uploads store both the Solder ZIP MD5 and
 the raw JAR MD5. For a legacy or imported Technic version, open its management
@@ -222,14 +232,14 @@ instead be at the archive root or under `bin/`; the package remains a
 From a modpack's build list, select **Export** for the required build. From the
 build editor, select **Export** beside **Update all mods**. Both open the same
 export window. The external downloader version lists are loaded only when this
-window is requested, so normal build management does not wait for Modrinth or
-CurseForge.
+window is requested, so normal build management does not wait for provider
+version lists.
 
 The window contains a shared group of settings:
 
 - **Download source — Solder API only** keeps ordinary build packages out of
-  the platform's native file list. With SolderPy Modpack Loader, its bootstrap API owns
-  those packages and can offer a verified HTTPS override, saved Modrinth or
+  the platform's native file list. SolderPy Modpack Loader owns those packages
+  and can offer a verified HTTPS override, saved Modrinth or
   direct Maven URL, then the Solder-hosted JAR as fallback. "API only" describes
   who manages the download, not a requirement to download every byte from
   `PUBLIC_REPO_LOCATION`.
@@ -241,17 +251,23 @@ The window contains a shared group of settings:
   other loader version. It
   does not change the saved build.
 - **Build export delivery — Include configuration and metadata in the archive**
-  puts generated files in the downloaded ZIP.
+  puts generated files in the downloaded ZIP. SolderPy Modpack Loader receives
+  a local manifest containing the build snapshot and download choices.
 - **Build export delivery — Use web-hosted configuration and metadata**
-  produces a hosted Packwiz entry point or Director remote pointer.
+  produces a hosted Packwiz entry point, Director remote pointer, or SolderPy
+  Modpack Loader bootstrap API configuration.
 - **Hosted build** can pin the configuration to this build or follow the
   modpack's `latest` or `recommended` channel.
 
 Formats use only the controls they support. CSV ignores the shared controls,
 and MCInstance Loader always includes its configuration in the archive.
-SolderPy Modpack Loader always uses its bootstrap API, includes its API configuration, and honors
-the selected build channel. Prism uses source and delivery when MCIL or
-FileDirector is selected, and still uses a temporary modloader-version
+For SolderPy Modpack Loader, Modrinth and CurseForge archives and publications
+always use **Include in archive**. The dedicated configuration ZIP, dedicated
+server, Prism and Technic default to **Web hosted** and can also include a
+local manifest. FileDirector and Packwiz default to Web hosted.
+Local manifests pin the exported build; **Hosted build** only applies to
+web-hosted configurations. Prism uses source and delivery when a
+downloader supports them, and still uses a temporary modloader-version
 override when one is entered. Modrinth and CurseForge also show a compatible
 fallback downloader selector.
 
@@ -265,8 +281,11 @@ Hybrid generation resolves exact platform mappings when the export is made.
 The upstream filename, URL, hashes, and file size are validated at that time
 and are not duplicated in `modversions`. If a native platform build was already
 published and the Solder build changes, publishing sends the next numbered
-patch. A Solder API only, web-hosted SolderPy Modpack Loader export follows the selected
-build channel automatically instead.
+patch. Local SolderPy Modpack Loader manifests require a new export or platform
+patch after build changes, in both Hybrid and Solder API only modes. Its
+web-hosted configuration follows the selected build channel automatically for
+Loader-owned packages. Native Modrinth or CurseForge files remain tied to the
+platform release and require a new export or patch when changed.
 
 ## CSV
 
@@ -288,6 +307,20 @@ Loader and Relauncher themselves. The registered projects are Modrinth
 `5LpwENAj` and CurseForge `1702825`; its required Relauncher dependency is
 Modrinth `zCFNaupz` or CurseForge `1491728`.
 
+The Loader version list defaults to Modrinth when a compatible release is
+available. Select **Maven (latest release)** to embed the verified Maven
+JAR instead. CurseForge packs can also use a native CurseForge file. With a
+Modrinth or Maven Loader in a CurseForge pack, Relauncher still needs a
+compatible CurseForge file from its API or a manual file ID.
+
+The Maven coordinate is `com.thorfusion:solderpy-loader`. When you export or
+save the Technic configuration, solder.py resolves the latest stable release
+and verifies the downloaded JAR against its SHA-512 checksum. Browse artifacts
+at [Thorfusion Maven](https://maven.thorfusion.com/). Downloads use
+[the Maven file host](https://mavenfiles.thorfusion.com/). Modrinth and
+CurseForge archives require the `file-only` classifier for that release.
+Technic, Prism and dedicated servers use its universal JAR.
+
 When SolderPy Modpack Loader, MCInstance Loader, or FileDirector changes from
 disabled to enabled, solder.py attempts to import the corresponding Modrinth
 projects into the mod library. SolderPy Modpack Loader also attempts to import
@@ -300,27 +333,40 @@ does not discard the settings change. Unrelated settings saves do not retry
 projects belonging to downloaders that were already enabled. Disable and
 re-enable an affected downloader to retry its automatic import.
 
-SolderPy Modpack Loader uses the dedicated bootstrap API, so it supports basic
-optionals and advanced independent or exact-one groups without generating a
-FileDirector-style package list. Select **Export SolderPy Modpack Loader** to download:
+SolderPy Modpack Loader supports basic optionals and advanced independent or
+exact-one groups from either a local manifest or the bootstrap API. Select
+**Export SolderPy Modpack Loader** to download:
 
 ```text
 config/solderpy-loader.json
+config/solderpy-loader/client.json  (Include in archive)
+config/solderpy-loader/server.json  (Include in archive)
 config/relauncher/config.cfg  (when Minimum Java Version is set)
 ```
 
-The configuration contains the public `APP_URL`, modpack slug, selected exact
-build, `latest`, or `recommended` channel, and the installation's public
+With **Web hosted**, the configuration contains the public `APP_URL`, modpack
+slug, selected exact build, `latest`, or `recommended` channel, and the installation's public
 manifest-verification key. The private key is generated once by writable
 database repair, stored only in `solder_settings`, and never included in an
 export or API response. Its target is `auto`, so
 Relauncher selects the client or dedicated-server manifest at launch. Extract
 the ZIP into an instance where SolderPy Modpack Loader and Relauncher are already
-installed. The build must be published and non-private. The bootstrap API owns
-the complete package plan for this dedicated export: there is no outer native
-platform file list. It requests `source=solder`, but each raw JAR can still
-try its verified override or saved Modrinth/Maven URL before the Solder-hosted
-fallback.
+installed. A web-hosted build must be published and non-private. The bootstrap
+API owns the complete package plan for this dedicated export: there is no outer
+native platform file list. It honors the selected download source, defaulting
+to Hybrid. Each raw JAR can try its verified override or saved Modrinth/Maven
+URL before the Solder-hosted fallback in either mode.
+
+With **Include in archive**, `manifestFile` points to
+`config/solderpy-loader/{target}.json` inside the instance. The export includes
+both `client.json` and `server.json`; `target=auto` selects the matching file
+at launch. Each manifest keeps
+the exported package versions, optional groups, dependencies, replacement
+policy, and verified download URLs. The Loader does not contact the bootstrap
+API. Trust comes from the installed archive, so the local configuration has no
+API credentials or manifest-verification key. Package MD5 and size checks still
+apply. Updating a live Solder build does not change an already exported local
+manifest.
 
 When the build has a **Minimum Java Version**, solder.py also writes a
 Relauncher Java-major rule. For example, `1.8.0_422` produces
@@ -344,13 +390,14 @@ the export window. The resulting archive contains:
 mods/!solderpy-loader.jar
 mods/!relauncher.jar
 config/solderpy-loader.json
+config/solderpy-loader/manifest.json  (Include in archive)
 config/relauncher/config.cfg  (when Minimum Java Version is set)
 <launcher-slug>-<launcher-version>.jar
 ```
 
 The loader configuration pins `target` to `server`, so it installs only the
-build's `SERVER` and `BOTH` packages from the bootstrap API and never opens the
-client optional-selection screen. The root JAR is the server software that is
+build's `SERVER` and `BOTH` packages from the chosen local manifest or bootstrap
+API and never opens the client optional-selection screen. The root JAR is the server software that is
 started normally, such as Crucible; it is not downloaded again by SolderPy
 Loader.
 
@@ -455,6 +502,12 @@ them alongside `mods.bundle.json`. `modrinth-fallback.bundle.json` is reserved
 for generated MRPack archives and omits packages already installed natively by
 Modrinth.
 
+When a Modrinth or CurseForge export uses hosted FileDirector, keep the
+generated pointer URL intact. It records the native projects the launcher
+installs so FileDirector can skip them, including when `latest` or
+`recommended` moves to a cloned build. Large lists use a short
+`ownership_id` backed by the solder.py database.
+
 Raw-JAR-ready mods are downloaded as JARs and checked with their stored JAR
 MD5. Other ordinary Solder packages are downloaded as ZIPs, checked with their
 ZIP MD5, extracted at the instance root, and deleted after extraction. Client
@@ -526,14 +579,13 @@ downloader configuration under `overrides/`.
 
 In hybrid mode, exact Modrinth versions become native MRPack entries using the
 original CDN URL, filename, size, SHA-1, and SHA-512. Manual, Maven, legacy,
-configuration, and resource packages are delivered through the selected MCIL
-or FileDirector fallback. Maven repository URLs are never placed directly in
-the pack. A no-downloader export is allowed only when every actual package is
+configuration, and resource packages are delivered through the selected
+downloader. A no-downloader export is allowed only when every actual package is
 an exact compatible Modrinth version.
 
 In Solder API only mode, the MRPack bootstraps the selected downloader without
 putting ordinary build packages in its native Modrinth file list. With
-SolderPy Modpack Loader, the bootstrap API owns all those packages and can provide
+SolderPy Modpack Loader, its local manifest assigns it all those packages and provides
 override, saved Modrinth/Maven, and Solder fallback URLs. MCIL and
 FileDirector instead use Solder repository URLs in their generated configs.
 
@@ -541,13 +593,15 @@ The downloader selector queries Modrinth for SolderPy Modpack Loader, MCInstance
 Loader, and FileDirector releases compatible with the build's Minecraft
 version and modloader. The newest
 result is marked recommended, and the selected ID is resolved again during
-export. The downloader is not created as a Solder mod and its JAR is not stored
-in the Solder repository. Its corresponding distribution switch must be
-enabled before it appears as a choice.
+export. Selecting a Maven Loader embeds its verified file-only JAR under
+`overrides/mods/` and leaves Relauncher as a native Modrinth download.
 
-SolderPy Modpack Loader always uses its API pointer and supports both source modes. In
-hybrid mode the bootstrap API omits files already owned by the MRPack, so they
-are not installed twice.
+SolderPy Modpack Loader always includes
+`config/solderpy-loader/manifest.json` under `overrides/`, in both source modes
+and when publishing directly. Its configuration uses `manifestFile`, and
+changes require a new MRPack or published patch. In hybrid mode, the local
+manifest records the files installed natively by the
+MRPack so the Loader does not install them twice.
 FileDirector may use a bundled config or a hosted pointer. Hosted delivery
 requires a published, non-private build and can follow this build, `latest`, or
 `recommended`. MCIL configuration is always bundled.
@@ -556,9 +610,11 @@ requires a published, non-private build and can follow this build, `latest`, or
 
 Enable **CurseForge exports** and select **Export CurseForge** from a compatible
 Forge build. The ZIP contains
-`manifest.json` and `overrides/`. Its native `files` array contains the selected
-SolderPy Modpack Loader, MCInstance Loader, or FileDirector release,
-its required dependencies, and any enabled Modrinth-CurseForge sync overrides.
+`manifest.json` and `overrides/`. A Modrinth or Maven SolderPy Modpack Loader
+release is included as a verified file-only JAR under `overrides/mods/`.
+Selecting a native CurseForge downloader adds it to the manifest's `files`
+array. The array also contains its native dependencies and matching sync
+overrides.
 
 With `CURSEFORGE_API_KEY`, the selector loads compatible files from the official
 CurseForge API. During export, solder.py verifies that the selected file still
@@ -577,7 +633,7 @@ that each ID belongs to the mapped CurseForge project and exact local version.
 
 In Solder API only mode, no ordinary build package is native to the CurseForge
 manifest; the selected downloader handles them. SolderPy Modpack Loader obtains their
-download choices from the bootstrap API, including verified overrides, saved
+download choices from its local manifest, including verified overrides, saved
 Modrinth/Maven URLs, and Solder fallbacks. MCIL and FileDirector direct configs
 use Solder repository URLs in this mode. In hybrid mode, exact
 Modrinth-mapped versions use their validated Modrinth CDN URLs inside the
@@ -588,9 +644,11 @@ Ordinary Modrinth project mappings are not guessed or translated into
 CurseForge IDs. Only explicit mappings under **Settings > Modrinth-CurseForge sync**
 are installed natively on both platforms.
 
-SolderPy Modpack Loader always uses its API pointer and supports both source modes. In
-hybrid mode the bootstrap API omits enabled native CurseForge sync mappings,
-so they are not installed twice.
+SolderPy Modpack Loader always uses a local manifest under `overrides/`,
+including when publishing directly. Local snapshots support both source modes
+without a bootstrap API request and require a new export or published patch
+after build changes. The manifest records native CurseForge files so the
+Loader can skip files already installed by the launcher.
 FileDirector configuration can be included in the archive or hosted by
 solder.py and pinned to this build, `latest`, or `recommended`. MCIL
 configuration is always included.
@@ -617,15 +675,14 @@ packages are omitted because Prism installs the declared loader itself.
 
 ### SolderPy Modpack Loader, MCIL, or FileDirector bootstrap
 
-Compatible releases are loaded from Modrinth only when the export window is
-opened. The chosen downloader JAR is downloaded by solder.py, checked against
-Modrinth's declared size, SHA-1, and SHA-512, and included under
-`.minecraft/mods/`. The archive therefore does not depend on Modrinth to
-install the bootstrap after it has been generated. Required bootstrap
-dependencies such as Relauncher are resolved, verified, and included too.
+When the export window opens, solder.py lists compatible Modrinth releases
+and offers **Maven (latest release)** for SolderPy Modpack Loader. During export it
+verifies the chosen downloader JAR against its provider metadata and includes
+it and required bootstrap dependencies under `.minecraft/mods/`.
 
-SolderPy Modpack Loader receives `config/solderpy-loader.json`, uses the dedicated
-bootstrap API, and supports Solder API only or hybrid delivery. Prism itself
+SolderPy Modpack Loader receives `config/solderpy-loader.json` and either a local
+manifest or bootstrap API configuration, according to **Build export delivery**.
+It supports Solder API only or hybrid delivery. Prism itself
 does not own the mod files, so SolderPy Modpack Loader manages the complete selected
 build in either mode. MCIL receives its normal
 `pack.mcinstance` beneath
@@ -642,7 +699,8 @@ because package ZIPs and JARs are downloaded after the instance starts.
 MCIL and FileDirector support **Solder API only** and **Hybrid**. Hybrid uses validated
 Modrinth CDN URLs for exact mapped versions and Solder URLs for everything
 else; Solder API only uses Solder URLs in their direct configs. SolderPy Modpack Loader
-instead uses its bootstrap API's ordered URL choices in both modes. The
+instead uses the same ordered URL choices in its local manifest or bootstrap
+API response. The
 selectors only offer downloader families enabled in Settings and
 versions compatible with the build. The built-in MCIL and FileDirector
 projects currently provide Forge releases; use Self-contained for other

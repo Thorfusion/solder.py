@@ -10,6 +10,40 @@ configure_test_environment()
 
 
 class HealthReadinessTests(unittest.TestCase):
+    def test_api_only_modpacks_during_live_connection_failure(self):
+        from models.runtime import RuntimeSettings
+        from app import create_app
+
+        application = create_app(RuntimeSettings.from_environment({"API_ONLY": "true"}))
+        with (
+            patch("models.database.connector.connect", side_effect=ConnectionError("offline")),
+            patch("models.database.ErrorPrinter.message"),
+            patch("models.database.flash") as flash,
+        ):
+            response = application.test_client().get("/api/modpack")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json, {"error": "Database unavailable"})
+        self.assertNotIn("Set-Cookie", response.headers)
+        flash.assert_not_called()
+
+    def test_write_capability_becomes_available_only_after_schema_recovery(self):
+        from models.runtime import RuntimeSettings
+        from models.startup import DatabaseState
+        from app import create_app
+
+        with (
+            patch("app.initialize_database", side_effect=(DatabaseState(False), DatabaseState(True))),
+            patch("app.threading.Thread") as thread,
+            patch("time.sleep"),
+        ):
+            app = create_app(RuntimeSettings.from_environment({"API_ONLY": "true", "WRITE_API": "true"}))
+            client = app.test_client()
+            self.assertFalse(client.get("/api/").json["capabilities"]["write_api"])
+            self.assertEqual(client.get("/api/token").status_code, 503)
+            thread.call_args.kwargs["target"]()
+            self.assertTrue(client.get("/api/").json["capabilities"]["write_api"])
+            self.assertEqual(client.get("/api/token").status_code, 401)
+
     def test_api_only_database_loss_returns_503_without_creating_a_session(self):
         from models.runtime import RuntimeSettings
 

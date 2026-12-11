@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.cookiejar
+import csv
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1980,6 +1982,8 @@ def exercise_synthetic_user_login(
         if "name = CI Hidden Pack" not in metadata:
             raise AssertionError("The MCInstance metadata did not identify the pack")
 
+    exercise_export_archives(opener, base_url, database_container)
+
     duplicate_request = urllib.request.Request(
         f"{base_url}/newmod",
         data=form_data(
@@ -2006,6 +2010,68 @@ def exercise_synthetic_user_login(
             ) from error
     else:
         raise AssertionError("Duplicate mod submission unexpectedly succeeded")
+
+
+def exercise_export_archives(opener, base_url, database_container):
+    """Inspect actual management downloads against the disposable fixture DB."""
+    def download(format_name, query=""):
+        with opener.open(
+            f"{base_url}/modpackbuild/20/{format_name}{query}", timeout=10
+        ) as response:
+            if response.status != 200:
+                raise AssertionError(f"{format_name} export did not return HTTP 200")
+            return response.read()
+
+    rows = list(csv.reader(io.StringIO(download("csv").decode("utf-8"))))
+    if rows[0] != ["mod_name", "mod_slug", "version", "md5", "filesize"]:
+        raise AssertionError("CSV export changed its Technic-compatible header")
+    if not any(row[1] == "ci-mcil-optional" for row in rows[1:]):
+        raise AssertionError("CSV omitted a basic optional mod")
+
+    with zipfile.ZipFile(io.BytesIO(download("packwiz", "?delivery=bundled"))) as archive:
+        pack = tomllib.loads(archive.read("pack.toml").decode())
+        index_bytes = archive.read("index.toml")
+        if pack["index"]["hash"] != hashlib.sha256(index_bytes).hexdigest():
+            raise AssertionError("Packwiz pack points to an incorrect index hash")
+        for item in tomllib.loads(index_bytes.decode())["files"]:
+            content = archive.read(item["file"])
+            if item["hash"] != hashlib.sha256(content).hexdigest():
+                raise AssertionError("Packwiz index points to an incorrect metadata hash")
+            metadata = tomllib.loads(content.decode())
+            if metadata["download"]["hash-format"] != "md5":
+                raise AssertionError("Packwiz did not retain JAR MD5 verification")
+
+    with zipfile.ZipFile(io.BytesIO(download("filedirector", "?delivery=bundled"))) as archive:
+        bundle = json.loads(archive.read("config/mod-director/solder.bundle.json"))
+        if not bundle["url"] or not any(
+            "ci-mcil-optional" in item["url"] for item in bundle["url"]
+        ):
+            raise AssertionError("FileDirector omitted the fixture's optional JAR")
+
+    # Enable only after the export-window check, which otherwise queries live
+    # upstream downloader releases. This fixture never publishes or downloads them.
+    mysql(database_container, "INSERT INTO solder_settings (name, value) VALUES "
+          "('solderpy_loader_enabled', '1') ON DUPLICATE KEY UPDATE value = '1';")
+    with zipfile.ZipFile(io.BytesIO(download("solderpy-loader", "?delivery=bundled"))) as archive:
+        config = json.loads(archive.read("config/solderpy-loader.json"))
+        if "api" in config or "manifestVerification" in config:
+            raise AssertionError("Bundled Loader export was not local")
+        for side in ("client", "server"):
+            manifest = json.loads(archive.read(config["manifestFile"].replace("{target}", side)))
+            if manifest["target"] != side or manifest["build"]["version"] != "1.0":
+                raise AssertionError("Local Loader manifest has the wrong build or side")
+            for item in manifest["packages"]:
+                extension = "jar" if item["download"]["format"] == "jar" else "zip"
+                slug = urllib.parse.quote(item["name"], safe="-._~")
+                filename = urllib.parse.quote(f'{item["name"]}-{item["version"]}.{extension}', safe="-._~")
+                if not item["download"]["url"].endswith(f"/mods/{slug}/{filename}"):
+                    raise AssertionError("Local Loader produced a malformed repository URL")
+    with zipfile.ZipFile(io.BytesIO(download("solderpy-loader", "?selector=latest"))) as archive:
+        config = json.loads(archive.read("config/solderpy-loader.json"))
+        if config.get("build") != "latest" or "manifestVerification" not in config:
+            raise AssertionError("Hosted Loader export lost its channel or verification key")
+        if "manifestFile" in config:
+            raise AssertionError("Hosted Loader export incorrectly selected a local manifest")
 
 
 def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:

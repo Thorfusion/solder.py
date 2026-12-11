@@ -120,7 +120,7 @@ class SetupReadinessTests(unittest.TestCase):
         with patch("boto3.client"):
             from app import create_app
 
-        with patch("app.initialize_database", return_value=DatabaseState(False)):
+        with patch("app.initialize_database", return_value=DatabaseState(False)), patch("app.threading.Thread"):
             app = create_app(RuntimeSettings.from_environment({"MANAGEMENT_ONLY": "true"}))
         app.testing = True
         client = app.test_client()

@@ -1,6 +1,7 @@
 """Create Modrinth and CurseForge packs backed by Solder artifacts."""
 
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -19,7 +20,12 @@ from .compatibility import (
     version_is_compatible,
 )
 from .bootstrap_signing import BootstrapSigning, BootstrapSigningError
-from .distribution import DistributionExport, FileDirectorExport, PackwizExport
+from .bootstrap_manifest import BootstrapManifest, BootstrapManifestError
+from .build import Build
+from .distribution import (
+    DistributionExport, DistributionExportError, FileDirectorExport, PackwizExport,
+)
+from .export_ownership import ExportOwnership
 from .integration import (
     IntegrationError,
     ModrinthProvider,
@@ -27,7 +33,10 @@ from .integration import (
     USER_AGENT,
 )
 from .mcinstance import MCInstanceExport, MCInstanceExportError
+from .maven import MavenError
+from .maven_loader import MavenLoaderFile, resolve_loader_file
 from .modversion_provider_id import ModversionProviderId
+from .modpack import Modpack
 
 
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -71,6 +80,10 @@ class NativeModrinthFile:
     size: int
     version_number: str | None = None
 
+    @property
+    def file_only(self):
+        return self.filename.lower().endswith("-file-only.jar")
+
 
 @dataclass(frozen=True)
 class DownloaderRelease:
@@ -81,6 +94,27 @@ class DownloaderRelease:
     curseforge_file_id: int | None = None
     modrinth_dependencies: tuple[NativeModrinthFile, ...] = ()
     curseforge_dependencies: tuple["CurseForgeFile", ...] = ()
+    maven: MavenLoaderFile | None = None
+    companion_jar: NativeModrinthFile | None = None
+
+    @property
+    def has_modrinth_file_only(self):
+        return any(file and file.file_only for file in (self.modrinth, self.companion_jar))
+
+    def for_manifest_delivery(self, local, *, require_file_only=False):
+        if self.modrinth is None:
+            return self
+        for file in (self.modrinth, self.companion_jar):
+            if file and file.file_only == local:
+                return replace(self, modrinth=file)
+        if require_file_only:
+            raise PlatformExportError("Select a file-only Modrinth Loader release for CurseForge.")
+        if not local:
+            raise PlatformExportError(
+                "This Modrinth Loader release only supports included manifests. "
+                "Choose Include in archive or use a universal Loader from Maven for web hosted delivery."
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -134,6 +168,10 @@ class SelectedDownloader:
         return self.release.modrinth
 
     @property
+    def maven(self):
+        return self.release.maven
+
+    @property
     def curseforge_project_id(self):
         return self.downloader.curseforge_project_id
 
@@ -157,6 +195,7 @@ class ExportPackagePlan:
     native_entries: tuple
     native_files: dict
     launcher_memberships: tuple
+    launcher_projects: tuple
 
 
 @dataclass(frozen=True)
@@ -485,22 +524,25 @@ class PlatformPackExport:
     def _modrinth_release(
         cls, version, *, default=False, dependencies=()
     ):
-        native_file = NativeModrinthFile(
-            project_id=version.project_id,
-            version_id=version.version_id,
-            filename=version.filename,
-            download_url=version.download_url,
-            sha1=version.hashes.get("sha1"),
-            sha512=version.hashes.get("sha512"),
-            size=version.size,
-            version_number=version.version_number,
-        )
-        cls._validate_native_file(native_file)
+        def native_file(jar):
+            file = NativeModrinthFile(
+                project_id=version.project_id,
+                version_id=version.version_id,
+                filename=jar.filename,
+                download_url=jar.download_url,
+                sha1=jar.hashes.get("sha1"),
+                sha512=jar.hashes.get("sha512"),
+                size=jar.size,
+                version_number=version.version_number,
+            )
+            cls._validate_native_file(file)
+            return file
         return DownloaderRelease(
             selector=version.version_id,
             version=version.version_number,
             default=default,
-            modrinth=native_file,
+            modrinth=native_file(version),
+            companion_jar=native_file(version.companion_jar) if version.companion_jar else None,
             modrinth_dependencies=tuple(dependencies),
         )
 
@@ -650,7 +692,7 @@ class PlatformPackExport:
     ):
         """Resolve compatible releases from the selected launcher's API."""
         platform = str(platform or "").strip().lower()
-        if platform not in {"modrinth", "curseforge"}:
+        if platform not in {"modrinth", "curseforge", "maven"}:
             raise PlatformExportError("Unknown downloader platform.")
         build_loader = normalize_modloader(build.modloader)
 
@@ -662,7 +704,11 @@ class PlatformPackExport:
             if build_loader not in spec.supported_loaders:
                 continue
             try:
-                if platform == "modrinth":
+                if platform == "maven":
+                    if spec.key != "solderpyloader":
+                        continue
+                    releases = (DownloaderRelease("maven:latest", "Latest release", True),)
+                elif platform == "modrinth":
                     if not spec.modrinth_project_id:
                         continue
                     if provider is None:
@@ -719,7 +765,7 @@ class PlatformPackExport:
                         releases = cls._manual_curseforge_releases(
                             spec, build
                         )
-            except (IntegrationError, PlatformExportError) as error:
+            except (IntegrationError, MavenError, PlatformExportError) as error:
                 # One unpublished or temporarily unavailable downloader must
                 # not hide compatible releases from the other families.
                 failures.append((spec, error))
@@ -775,7 +821,9 @@ class PlatformPackExport:
         return mode
 
     @classmethod
-    def config_delivery(cls, downloader, value):
+    def config_delivery(cls, downloader, value, platform=None):
+        if downloader.key == "solderpyloader" and platform in {"modrinth", "curseforge"}:
+            return "bundled"
         default = "hosted" if downloader.supports_remote_config else "bundled"
         mode = cls.delivery_mode(value, default=default)
         if mode == "hosted" and not downloader.supports_remote_config:
@@ -788,8 +836,32 @@ class PlatformPackExport:
         if selector == "build":
             return str(build.version)
         if selector not in {"latest", "recommended"}:
-            raise PlatformExportError("Unknown hosted build selector.")
+            # Publication patches keep the real Solder version here while
+            # the native archive receives a new -Patch-N version number.
+            try:
+                DistributionExport._validate_component(selector, "build selector")
+            except DistributionExportError as error:
+                raise PlatformExportError(str(error)) from error
         return selector
+
+    @staticmethod
+    def _requested_modrinth_version(downloader, version_id, build, provider):
+        if not downloader.modrinth_project_id:
+            raise PlatformExportError(f"{downloader.label} is not distributed on Modrinth.")
+        try:
+            return provider.get_version(
+                downloader.modrinth_project_id, version_id, build.minecraft, build.modloader
+            )
+        except IntegrationError as error:
+            raise PlatformExportError("The selected Modrinth downloader is unavailable.") from error
+
+    @classmethod
+    def _curseforge_dependencies_for_archive(cls, downloader, build, http, api_key):
+        if api_key:
+            return cls._curseforge_downloader_dependencies(
+                downloader, build, CurseForgeDownloaderAPI(api_key, http=http)
+            )
+        return cls._manual_curseforge_downloader_dependencies(downloader, build)
 
     @classmethod
     def resolve_downloader(
@@ -801,6 +873,8 @@ class PlatformPackExport:
         required=True,
         http=None,
         curseforge_api_key=None,
+        platform_archive=False,
+        local_manifest=False,
     ):
         selection = str(key or "").strip()
         if selection.lower() in {"", "none"}:
@@ -810,6 +884,7 @@ class PlatformPackExport:
                 )
             return None
         downloader_key, separator, requested_version = selection.partition(":")
+        local_manifest = local_manifest or platform_archive
         downloader = cls.downloader_spec(downloader_key)
         if downloader is None:
             raise PlatformExportError("Unknown mod downloader or version.")
@@ -817,24 +892,46 @@ class PlatformPackExport:
             raise PlatformExportError(
                 "That mod downloader version does not support this build."
             )
-        if separator:
+        if requested_version.startswith("maven:"):
+            if downloader.key != "solderpyloader" or platform not in {"modrinth", "curseforge"}:
+                raise PlatformExportError("Maven downloads are available only for SolderPy Modpack Loader.")
+            try:
+                file = resolve_loader_file(
+                    requested_version, file_only=platform_archive,
+                    local_manifest=local_manifest, http=http,
+                )
+            except MavenError as error:
+                raise PlatformExportError(str(error)) from error
+            modrinth_dependencies = curseforge_dependencies = ()
             if platform == "modrinth":
-                if not downloader.modrinth_project_id:
-                    raise PlatformExportError(
-                        f"{downloader.label} is not distributed on Modrinth."
-                    )
-                try:
-                    provider = ModrinthProvider(http=http)
-                    version = provider.get_version(
-                        downloader.modrinth_project_id,
-                        requested_version,
-                        build.minecraft,
-                        build.modloader,
-                    )
-                except IntegrationError as error:
-                    raise PlatformExportError(
-                        "The selected Modrinth downloader is unavailable."
-                    ) from error
+                modrinth_dependencies = cls._modrinth_downloader_dependencies(
+                    downloader, build, ModrinthProvider(http=http)
+                )
+            else:
+                curseforge_dependencies = cls._curseforge_dependencies_for_archive(
+                    downloader, build, http, curseforge_api_key
+                )
+            release = DownloaderRelease(
+                requested_version, file.version, False, maven=file,
+                modrinth_dependencies=modrinth_dependencies, curseforge_dependencies=curseforge_dependencies,
+            )
+        elif requested_version.startswith("modrinth:"):
+            if downloader.key != "solderpyloader" or platform != "curseforge":
+                raise PlatformExportError("Unknown mod downloader or version.")
+            version = cls._requested_modrinth_version(
+                downloader, requested_version.removeprefix("modrinth:"), build, ModrinthProvider(http=http)
+            )
+            release = cls._modrinth_release(version).for_manifest_delivery(True, require_file_only=True)
+            release = replace(
+                release, selector=requested_version,
+                curseforge_dependencies=cls._curseforge_dependencies_for_archive(
+                    downloader, build, http, curseforge_api_key
+                ),
+            )
+        elif separator:
+            if platform == "modrinth":
+                provider = ModrinthProvider(http=http)
+                version = cls._requested_modrinth_version(downloader, requested_version, build, provider)
                 dependencies = cls._modrinth_downloader_dependencies(
                     downloader, build, provider
                 )
@@ -888,6 +985,8 @@ class PlatformPackExport:
             raise PlatformExportError(
                 "That mod downloader version does not support this build."
             )
+        if downloader.key == "solderpyloader" and platform == "modrinth":
+            release = release.for_manifest_delivery(local_manifest)
         return SelectedDownloader(downloader, release)
 
     @staticmethod
@@ -1019,6 +1118,7 @@ class PlatformPackExport:
         selector="build",
         source_mode="solder",
         route_prefix="filedirector",
+        launcher_projects=(),
     ):
         base = DistributionExport.application_base(application_url)
         DistributionExport._validate_slug(build.modpack_slug, "modpack slug")
@@ -1030,8 +1130,22 @@ class PlatformPackExport:
             f"{quote(selector, safe='-._~')}/"
             f"{bundle_name}.bundle.json"
         )
+        query = {}
         if source_mode == "hybrid" and bundle_name != "modrinth-fallback":
-            url += "?" + urlencode({"source": "hybrid"})
+            query["source"] = "hybrid"
+        projects = sorted({str(project) for project in launcher_projects if project})
+        if projects or bundle_name == "modrinth-fallback":
+            # An empty value distinguishes exact export ownership from older
+            # pointers that infer every mapped Modrinth mod is native.
+            query["launcher_project"] = projects or [""]
+        if query:
+            encoded = urlencode(query, doseq=True)
+            # Leave room for the HTTP method, protocol and reverse proxy prefix.
+            if projects and len(f"{url}?{encoded}".encode()) > 3500:
+                del query["launcher_project"]
+                query["ownership_id"] = ExportOwnership.save(build.modpack_slug, projects)
+                encoded = urlencode(query)
+            url += "?" + encoded
         return FileDirectorExport.remote(url)
 
     @staticmethod
@@ -1045,16 +1159,19 @@ class PlatformPackExport:
         source_mode="hybrid",
         platform=None,
         launcher_memberships=None,
+        manifest_file=None,
     ):
-        """Create the launch-time bootstrap API pointer for SolderPy Modpack Loader."""
-        if not build.is_published or build.private:
+        """Configure either the signed API or an archive's local snapshot."""
+        if manifest_file is None and (not build.is_published or build.private):
             raise PlatformExportError(
                 "SolderPy Modpack Loader requires a published, non-private build."
             )
-        base = DistributionExport.application_base(application_url)
         slug = modpack_slug or getattr(build, "modpack_slug", None)
         DistributionExport._validate_slug(slug, "modpack slug")
-        selector = PlatformPackExport.hosted_selector(build, selector)
+        selector = (
+            str(build.version) if manifest_file is not None
+            else PlatformPackExport.hosted_selector(build, selector)
+        )
         DistributionExport._validate_component(selector, "build selector")
         target = str(target or "auto").strip().lower()
         if target not in {"auto", "client", "server"}:
@@ -1073,19 +1190,26 @@ class PlatformPackExport:
             raise PlatformExportError("Unknown SolderPy Modpack Loader platform.")
         config = {
             "enabled": True,
-            "api": f"{base}/api/",
             "modpack": str(slug),
             "build": selector,
             "target": target,
             "source": source_mode,
         }
-        try:
-            config["manifestVerification"] = BootstrapSigning.public_config()
-        except BootstrapSigningError as error:
-            raise PlatformExportError(
-                "The installation bootstrap signing key is unavailable. "
-                "Run database repair from the management instance."
-            ) from error
+        if manifest_file is not None:
+            # The platform file-only Loader accepts local manifests without
+            # API or signature-verification configuration. The downloaded
+            # platform archive supplies the manifest's trust boundary.
+            config["manifestFile"] = manifest_file
+        else:
+            base = DistributionExport.application_base(application_url)
+            config["api"] = f"{base}/api/"
+            try:
+                config["manifestVerification"] = BootstrapSigning.public_config()
+            except BootstrapSigningError as error:
+                raise PlatformExportError(
+                    "The installation bootstrap signing key is unavailable. "
+                    "Run database repair from the management instance."
+                ) from error
         if platform is not None:
             config["platform"] = platform
         if launcher_memberships is not None:
@@ -1098,11 +1222,84 @@ class PlatformPackExport:
             )
         return (json.dumps(config, indent=2) + "\n").encode("utf-8")
 
+    @classmethod
+    def _write_solderpy_loader_config(
+        cls, archive, build, application_url, public_repo_url, *,
+        archive_root="", delivery=None, selector="build", target="auto",
+        source_mode="hybrid", platform=None, launcher_memberships=None,
+        snapshot_packages=None, snapshot_groups=None,
+    ):
+        """Share configuration and snapshot generation across every export."""
+        delivery = cls.delivery_mode(delivery, default="hosted")
+        manifests = {}
+        manifest_file = None
+        if delivery == "bundled":
+            try:
+                public_repo_url = DistributionExport.repository_base(public_repo_url)
+            except DistributionExportError as error:
+                raise PlatformExportError(str(error)) from error
+            stored_build = Build.get_by_id(build.id)
+            modpack = Modpack.get_by_id(build.modpack_id)
+            if (
+                stored_build is None or modpack is None
+                or stored_build.modpack_id != modpack.id
+            ):
+                raise PlatformExportError("The exported build no longer exists.")
+            stored_build = copy(stored_build)
+            # Preserve the selected loader override and publication patch
+            # version while keeping all other stored bootstrap metadata.
+            for field in ("version", "minecraft", "forge", "modloader", "min_java"):
+                setattr(stored_build, field, getattr(build, field))
+            manifest_file = (
+                "config/solderpy-loader/{target}.json" if target == "auto"
+                else "config/solderpy-loader/manifest.json"
+            )
+            try:
+                for side in (("client", "server") if target == "auto" else (target,)):
+                    manifest = BootstrapManifest.for_build(
+                        modpack, stored_build, public_repo_url, target=side,
+                        source_mode=source_mode, platform=platform,
+                        launcher_memberships=launcher_memberships or (),
+                        expected_packages=snapshot_packages,
+                        expected_groups=snapshot_groups,
+                    )
+                    manifests[manifest_file.replace("{target}", side)] = BootstrapManifest.local_bytes(manifest)
+                if target == "auto":
+                    # Each side already has exact ownership in its manifest;
+                    # one shared override list cannot describe both sides.
+                    launcher_memberships = None
+                elif launcher_memberships is not None:
+                    # Native formats may also contain server-only packages;
+                    # a client manifest must not claim absent memberships.
+                    present = {
+                        package["membership_id"]
+                        for package in manifest["packages"]
+                        if package["install_owner"] == "launcher"
+                    }
+                    launcher_memberships = set(launcher_memberships) & present
+            except BootstrapManifestError as error:
+                raise PlatformExportError(str(error)) from error
+
+        config = cls.solderpy_loader_config(
+            build, application_url, selector, target=target,
+            source_mode=source_mode, platform=platform,
+            launcher_memberships=launcher_memberships,
+            manifest_file=manifest_file,
+        )
+        root = str(archive_root or "").strip("/")
+        prefix = root + "/" if root else ""
+        archive.writestr(prefix + "config/solderpy-loader.json", config)
+        for path, data in manifests.items():
+            archive.writestr(prefix + path, data)
+        relauncher_config = cls.relauncher_java_config(build)
+        if relauncher_config is not None:
+            archive.writestr(prefix + "config/relauncher/config.cfg", relauncher_config)
+
     @staticmethod
     def relauncher_java_config(build):
         """Create Relauncher's supported Java-major selection policy."""
         minimum = str(getattr(build, "min_java", None) or "").strip()
-        if not minimum:
+        if not minimum or minimum.casefold() == "none":
             return None
 
         match = _JAVA_VERSION_RE.fullmatch(minimum)
@@ -1133,12 +1330,12 @@ class PlatformPackExport:
         if getattr(selected, "key", None) != "solderpyloader":
             raise PlatformExportError("Select a SolderPy Modpack Loader release.")
         native_files = (
-            selected.modrinth,
+            getattr(selected, "maven", None) or selected.modrinth,
             *selected.modrinth_dependencies,
         )
         if native_files[0] is None:
             raise PlatformExportError(
-                "The selected SolderPy Modpack Loader release has no Modrinth file."
+                "The selected SolderPy Modpack Loader release has no JAR."
             )
         if len(native_files) < 2 or native_files[1] is None:
             raise PlatformExportError(
@@ -1166,7 +1363,7 @@ class PlatformPackExport:
 
     @classmethod
     def render_solderpy_loader_archive(
-        cls, selected, config, *, relauncher_config=None, http=None
+        cls, selected, config, *, relauncher_config=None, local_manifest=None, http=None
     ):
         """Bundle one verified SolderPy Modpack Loader release and its runtime."""
         with cls._zip_archive() as (archive, target):
@@ -1174,6 +1371,8 @@ class PlatformPackExport:
                 target, selected, http=http
             )
             target.writestr("config/solderpy-loader.json", config)
+            if local_manifest is not None:
+                target.writestr("config/solderpy-loader/manifest.json", local_manifest)
             if relauncher_config is not None:
                 target.writestr(
                     "config/relauncher/config.cfg", relauncher_config
@@ -1277,6 +1476,8 @@ class PlatformPackExport:
         application_url,
         *,
         selector="build",
+        delivery=None,
+        source_mode="hybrid",
         http=None,
     ):
         """Create a small dedicated-server bootstrap archive."""
@@ -1287,28 +1488,22 @@ class PlatformPackExport:
             "modrinth",
             required=True,
             http=http,
+            local_manifest=cls.delivery_mode(delivery, default="hosted") == "bundled",
         )
         if selected.key != "solderpyloader":
             raise PlatformExportError(
                 "Server export requires a SolderPy Modpack Loader release."
             )
-        config = cls.solderpy_loader_config(
-            build,
-            application_url,
-            selector,
-            target="server",
-        )
-        relauncher_config = cls.relauncher_java_config(build)
-
         with cls._zip_archive() as (archive, target):
             cls._write_solderpy_loader_jars(
                 target, selected, http=http
             )
-            target.writestr("config/solderpy-loader.json", config)
-            if relauncher_config is not None:
-                target.writestr(
-                    "config/relauncher/config.cfg", relauncher_config
-                )
+            cls._write_solderpy_loader_config(
+                target, build, application_url, public_repo_url,
+                delivery=delivery, selector=selector, target="server",
+                source_mode=source_mode,
+                snapshot_packages=packages,
+            )
             cls._write_server_launcher(
                 target,
                 launcher,
@@ -1325,18 +1520,18 @@ class PlatformPackExport:
         application_url,
         *,
         selector="build",
+        delivery=None,
+        source_mode="hybrid",
+        public_repo_url=None,
+        packages=None,
     ):
         """Create the configuration archive for an installed Loader."""
-        config = cls.solderpy_loader_config(
-            build, application_url, selector
-        )
         with cls._zip_archive() as (archive, target):
-            target.writestr("config/solderpy-loader.json", config)
-            relauncher_config = cls.relauncher_java_config(build)
-            if relauncher_config is not None:
-                target.writestr(
-                    "config/relauncher/config.cfg", relauncher_config
-                )
+            cls._write_solderpy_loader_config(
+                target, build, application_url, public_repo_url,
+                delivery=delivery, selector=selector, source_mode=source_mode,
+                snapshot_packages=packages,
+            )
         return archive
 
     @staticmethod
@@ -1347,12 +1542,13 @@ class PlatformPackExport:
 
     @classmethod
     def _write_native_file(cls, target, file, destination, *, http=None):
-        """Download one validated Modrinth file directly into an export ZIP."""
-        _filename, expected_sha1, expected_sha512 = cls._validate_native_file(
-            file
-        )
-        expected_size = int(file.size)
-        if expected_size > _MAX_DOWNLOADER_SIZE:
+        """Download and verify a Modrinth file or a fixed-coordinate Maven Loader JAR."""
+        if isinstance(file, MavenLoaderFile):
+            expected_sha1, expected_sha512, expected_size = None, file.sha512, None
+        else:
+            _filename, expected_sha1, expected_sha512 = cls._validate_native_file(file)
+            expected_size = int(file.size)
+        if expected_size is not None and expected_size > _MAX_DOWNLOADER_SIZE:
             raise PlatformExportError(
                 "The selected mod downloader exceeds the export size limit."
             )
@@ -1371,7 +1567,11 @@ class PlatformPackExport:
                 )
             response.raise_for_status()
             content_length = int(response.headers.get("content-length", 0))
-            if content_length and content_length != expected_size:
+            if content_length > _MAX_DOWNLOADER_SIZE:
+                raise PlatformExportError("The selected mod downloader exceeds the export size limit.")
+            if expected_size is None:
+                expected_size = content_length or None
+            elif content_length and content_length != expected_size:
                 raise PlatformExportError(
                     "The mod downloader size does not match Modrinth metadata."
                 )
@@ -1385,7 +1585,7 @@ class PlatformPackExport:
                         continue
                     downloaded += len(chunk)
                     if (
-                        downloaded > expected_size
+                        (expected_size is not None and downloaded > expected_size)
                         or downloaded > _MAX_DOWNLOADER_SIZE
                     ):
                         raise PlatformExportError(
@@ -1396,12 +1596,12 @@ class PlatformPackExport:
                     output.write(chunk)
 
             if (
-                downloaded != expected_size
-                or sha1.hexdigest() != expected_sha1
+                not downloaded or (expected_size is not None and downloaded != expected_size)
+                or (expected_sha1 is not None and sha1.hexdigest() != expected_sha1)
                 or sha512.hexdigest() != expected_sha512
             ):
                 raise PlatformExportError(
-                    "The mod downloader does not match Modrinth metadata."
+                    "The mod downloader does not match its published metadata."
                 )
         except PlatformExportError:
             raise
@@ -1438,9 +1638,12 @@ class PlatformPackExport:
         archive_root="overrides",
         platform=None,
         launcher_memberships=(),
+        snapshot_packages=None,
+        snapshot_groups=None,
+        launcher_projects=(),
     ):
         source_mode = cls.source_mode(source_mode)
-        delivery = cls.config_delivery(spec, delivery)
+        delivery = cls.config_delivery(spec, delivery, platform)
         native_files = native_files or {}
         archive_root = str(archive_root or "").strip("/")
 
@@ -1452,23 +1655,15 @@ class PlatformPackExport:
             )
 
         if spec.key == "solderpyloader":
-            target.writestr(
-                archive_path("config/solderpy-loader.json"),
-                cls.solderpy_loader_config(
-                    build,
-                    application_url,
-                    selector,
-                    source_mode=source_mode,
-                    platform=platform,
-                    launcher_memberships=launcher_memberships,
-                ),
+            cls._write_solderpy_loader_config(
+                target, build, application_url, public_repo_url,
+                archive_root=archive_root, delivery=delivery, selector=selector,
+                target="client" if delivery == "bundled" and platform != "modrinth" else "auto",
+                source_mode=source_mode, platform=platform,
+                launcher_memberships=launcher_memberships,
+                snapshot_packages=snapshot_packages,
+                snapshot_groups=snapshot_groups,
             )
-            relauncher_config = cls.relauncher_java_config(build)
-            if relauncher_config is not None:
-                target.writestr(
-                    archive_path("config/relauncher/config.cfg"),
-                    relauncher_config,
-                )
             return
 
         if spec.key == "mcil":
@@ -1501,27 +1696,6 @@ class PlatformPackExport:
                 raise PlatformExportError(
                     "Hosted FileDirector configs require a published, non-private build."
                 )
-            if source_mode == "hybrid" and bundle_name == "modrinth-fallback":
-                grouped_memberships = {
-                    item.build_modversion_id
-                    for group in optional_groups or ()
-                    for item in group.items
-                }
-                if any(
-                    package.is_native_modrinth
-                    and cls._optional_state(package) != 2
-                    and package.membership_id not in grouped_memberships
-                    for package in packages
-                ):
-                    # These packages remained after native MRPack selection
-                    # because their exact upstream release was unavailable.
-                    # The hosted endpoint cannot recover that export decision.
-                    raise PlatformExportError(
-                        "A Modrinth file could not be resolved for native "
-                        "installation. Select 'Include in archive' for "
-                        "FileDirector configuration so it downloads every "
-                        "fallback package."
-                    )
             DistributionExport.repository_base(public_repo_url)
             hosted_bundle_name = (
                 "mods"
@@ -1537,6 +1711,7 @@ class PlatformPackExport:
                     selector,
                     source_mode,
                     route_prefix="filedirector",
+                    launcher_projects=launcher_projects,
                 ),
             )
             return
@@ -1559,6 +1734,7 @@ class PlatformPackExport:
         source_mode,
         *,
         launcher_handles_modrinth=False,
+        launcher_handles_optional=True,
         excluded_modrinth_projects=(),
         optional_groups=(),
         http=None,
@@ -1587,8 +1763,10 @@ class PlatformPackExport:
             if package.is_native_modrinth
             and not (
                 launcher_handles_modrinth
-                and getattr(package, "membership_id", None)
-                in grouped_memberships
+                and (
+                    getattr(package, "membership_id", None) in grouped_memberships
+                    or (not launcher_handles_optional and cls._optional_state(package) == 1)
+                )
             )
         )
         native_files = (
@@ -1600,6 +1778,7 @@ class PlatformPackExport:
         native_entries = []
         handled_ids = set()
         launcher_memberships = set()
+        launcher_projects = set()
         if launcher_handles_modrinth:
             paths = set()
             for package in native_packages:
@@ -1615,6 +1794,7 @@ class PlatformPackExport:
                     )
                 paths.add(entry["path"])
                 handled_ids.add(id(package))
+                launcher_projects.add(str(package.integration_project_id))
                 if getattr(package, "membership_id", None) is not None:
                     launcher_memberships.add(int(package.membership_id))
                 native_entries.append(entry)
@@ -1627,6 +1807,7 @@ class PlatformPackExport:
             native_entries=tuple(native_entries),
             native_files=native_files,
             launcher_memberships=tuple(sorted(launcher_memberships)),
+            launcher_projects=tuple(sorted(launcher_projects)),
         )
 
     @classmethod
@@ -1653,8 +1834,32 @@ class PlatformPackExport:
             )
         )
 
-    @staticmethod
-    def _active_export_overrides(overrides, source_mode):
+    @classmethod
+    def _active_export_overrides(
+        cls, overrides, source_mode, packages=(), optional_groups=(), *,
+        launcher_handles_optional=True, downloader=None,
+    ):
+        grouped_memberships = {
+            item.build_modversion_id
+            for group in optional_groups or () for item in group.items
+        }
+        loader_projects = {
+            str(package.integration_project_id)
+            for package in packages
+            if (
+                package.membership_id in grouped_memberships
+                or (not launcher_handles_optional and cls._optional_state(package) == 1)
+            )
+            and str(package.integration_provider or "").upper() == "MODRINTH"
+        }
+        if str(downloader or "").strip().lower().startswith(("solderpyloader:maven:", "solderpyloader:modrinth:")):
+            # The bundled Loader JAR and its Relauncher dependency already have an
+            # install source. A sync mapping must not add a second copy.
+            loader_projects.update(cls.bootstrap_project_ids(("solderpyloader",)))
+        overrides = tuple(
+            override for override in overrides
+            if str(getattr(override, "modrinth_project_id", "")) not in loader_projects
+        )
         if source_mode != "solder":
             return tuple(overrides)
         return tuple(
@@ -2183,6 +2388,7 @@ class PlatformPackExport:
                 "modrinth",
                 required=True,
                 http=http,
+                local_manifest=cls.delivery_mode(delivery, default="hosted") == "bundled",
             )
             delivery = cls.config_delivery(spec, delivery)
 
@@ -2214,12 +2420,10 @@ class PlatformPackExport:
                         )
                 else:
                     for downloader_file in (
-                        spec.modrinth,
+                        spec.maven or spec.modrinth,
                         *spec.modrinth_dependencies,
                     ):
-                        downloader_filename, _sha1, _sha512 = (
-                            cls._validate_native_file(downloader_file)
-                        )
+                        downloader_filename = cls._safe_filename(downloader_file.filename)
                         destination = (
                             f".minecraft/mods/{downloader_filename}"
                         )
@@ -2250,6 +2454,8 @@ class PlatformPackExport:
                         optional_groups=optional_groups,
                         archive_root=".minecraft",
                         platform="prism",
+                        snapshot_packages=packages,
+                        snapshot_groups=optional_groups,
                         launcher_memberships=plan.launcher_memberships,
                     )
         except MCInstanceExportError as error:
@@ -2349,8 +2555,14 @@ class PlatformPackExport:
         optional_groups=(),
     ):
         source_mode = cls.source_mode(source_mode, default="hybrid")
+        launcher_handles_optional = (
+            str(downloader or "").strip().partition(":")[0].lower()
+            != "solderpyloader"
+        )
         export_overrides = cls._active_export_overrides(
-            export_overrides, source_mode
+            export_overrides, source_mode, packages, optional_groups,
+            launcher_handles_optional=launcher_handles_optional,
+            downloader=downloader,
         )
         override_versions = cls._override_modrinth_versions(
             build, export_overrides, packages, http=http
@@ -2363,6 +2575,10 @@ class PlatformPackExport:
             packages,
             source_mode,
             launcher_handles_modrinth=True,
+            # Loader ownership means the native launcher must install the
+            # file. Let the Loader handle optional choices so declining a
+            # native optional does not fail its launcher-file verification.
+            launcher_handles_optional=launcher_handles_optional,
             excluded_modrinth_projects=(
                 override.modrinth_project_id
                 for override, _native_file in override_files
@@ -2386,24 +2602,26 @@ class PlatformPackExport:
             "modrinth",
             required=bool(plan.downloader_packages),
             http=http,
+            platform_archive=True,
         )
         if spec is not None:
-            delivery = cls.config_delivery(spec, delivery)
-            downloader_entry = cls._mrpack_file_entry(spec.modrinth)
-            if downloader_entry["path"] in existing_paths:
-                raise PlatformExportError(
-                    "The downloader conflicts with another Modrinth file."
-                )
-            existing_paths.add(downloader_entry["path"])
-            files.append(downloader_entry)
-            for dependency in spec.modrinth_dependencies:
-                dependency_entry = cls._mrpack_file_entry(dependency)
-                if dependency_entry["path"] in existing_paths:
+            delivery = cls.config_delivery(spec, delivery, "modrinth")
+            if spec.maven is not None:
+                if "mods/!solderpy-loader.jar" in existing_paths:
                     raise PlatformExportError(
-                        "A downloader dependency conflicts with another Modrinth file."
+                        "The downloader conflicts with another Modrinth file."
                     )
-                existing_paths.add(dependency_entry["path"])
-                files.append(dependency_entry)
+                existing_paths.add("mods/!solderpy-loader.jar")
+            for native_file in (spec.modrinth, *spec.modrinth_dependencies):
+                if native_file is None:
+                    continue
+                entry = cls._mrpack_file_entry(native_file)
+                if entry["path"] in existing_paths:
+                    raise PlatformExportError(
+                        "The downloader or a dependency conflicts with another Modrinth file."
+                    )
+                existing_paths.add(entry["path"])
+                files.append(entry)
 
         index = {
             "formatVersion": 1,
@@ -2420,6 +2638,10 @@ class PlatformPackExport:
                 (json.dumps(index, indent=2) + "\n").encode("utf-8"),
             )
             if spec is not None:
+                if spec.maven is not None:
+                    cls._write_native_file(
+                        target, spec.maven, "overrides/mods/!solderpy-loader.jar", http=http
+                    )
                 cls._write_downloader_config(
                     target,
                     spec,
@@ -2435,6 +2657,12 @@ class PlatformPackExport:
                     native_files=plan.native_files,
                     optional_groups=optional_groups,
                     platform="modrinth",
+                    snapshot_packages=packages,
+                    snapshot_groups=optional_groups,
+                    launcher_projects=(
+                        *plan.launcher_projects,
+                        *(override.modrinth_project_id for override, _file in override_files),
+                    ),
                     launcher_memberships=(
                         *plan.launcher_memberships,
                         *cls._override_launcher_memberships(
@@ -2464,7 +2692,12 @@ class PlatformPackExport:
     ):
         source_mode = cls.source_mode(source_mode, default="hybrid")
         export_overrides = cls._active_export_overrides(
-            export_overrides, source_mode
+            export_overrides, source_mode, packages, optional_groups,
+            downloader=downloader,
+            launcher_handles_optional=(
+                str(downloader or "").strip().partition(":")[0].lower()
+                != "solderpyloader"
+            ),
         )
         override_versions = cls._override_modrinth_versions(
             build,
@@ -2486,8 +2719,9 @@ class PlatformPackExport:
             required=True,
             http=http,
             curseforge_api_key=curseforge_api_key,
+            platform_archive=True,
         )
-        delivery = cls.config_delivery(spec, delivery)
+        delivery = cls.config_delivery(spec, delivery, "curseforge")
         plan = cls._package_plan(
             build,
             packages,
@@ -2512,14 +2746,16 @@ class PlatformPackExport:
                 "This build's modloader is not supported by CurseForge export."
             )
 
-        manifest_files = [
-            {
+        manifest_files = []
+        selected_projects = {}
+        bundled_loader = spec.maven or spec.modrinth
+        if bundled_loader is None:
+            manifest_files.append({
                 "projectID": spec.curseforge_project_id,
                 "fileID": spec.curseforge_file_id,
                 "required": True,
-            }
-        ]
-        selected_projects = {spec.curseforge_project_id: spec.curseforge_file_id}
+            })
+            selected_projects[spec.curseforge_project_id] = spec.curseforge_file_id
         for dependency in spec.curseforge_dependencies:
             previous_file = selected_projects.get(dependency.project_id)
             if previous_file is not None:
@@ -2578,6 +2814,10 @@ class PlatformPackExport:
                 (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
             )
             target.writestr("overrides/", b"")
+            if bundled_loader is not None:
+                cls._write_native_file(
+                    target, bundled_loader, "overrides/mods/!solderpy-loader.jar", http=http
+                )
             cls._write_downloader_config(
                 target,
                 spec,
@@ -2593,6 +2833,12 @@ class PlatformPackExport:
                 native_files=plan.native_files,
                 optional_groups=optional_groups,
                 platform="curseforge",
+                snapshot_packages=packages,
+                snapshot_groups=optional_groups,
+                launcher_projects=(
+                    *plan.launcher_projects,
+                    *(override.modrinth_project_id for override, _file in override_files),
+                ),
                 launcher_memberships=(
                     *plan.launcher_memberships,
                     *cls._override_launcher_memberships(

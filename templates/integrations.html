@@ -54,6 +54,7 @@
     {%elif query%}
     <p>No matching mods were found.</p>
     {%endif%}
+</div>
 {% endblock %}
 {%block aside%}
     <h4>Import integration manifest</h4>
@@ -76,5 +77,4 @@
             <a class="btn btn-link" href="{{url_for('static', filename='examples/integration-manifest.json')}}" download>Detailed manifest example</a>
         </div>
     </form>
-</div>
 {%endblock%}

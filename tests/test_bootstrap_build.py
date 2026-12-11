@@ -1,0 +1,135 @@
+"""Shared bootstrap assembly used by API responses and local pack exports."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from tests.environment import configure_test_environment
+
+configure_test_environment()
+
+from models.bootstrap_manifest import BootstrapManifest
+from tests.test_bootstrap_manifest import build, group, modpack, package
+
+
+class BootstrapBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.groups = patch(
+            "models.advanced_optional.AdvancedOptional.get_active_groups",
+            return_value=[],
+        ).start()
+        self.dependencies = patch(
+            "models.mod_dependency.ModDependency.get_for_build_api",
+            return_value={},
+        ).start()
+        self.overrides = patch(
+            "models.platform_export_override.PlatformExportOverride.get_enabled",
+            return_value=[],
+        ).start()
+        self.technic = patch(
+            "models.technic_solderpy_loader.TechnicSolderPyLoader.get_active",
+            return_value=None,
+        ).start()
+        patch(
+            "models.database.Database.get_connection",
+            side_effect=AssertionError("Unexpected database access"),
+        ).start()
+        self.addCleanup(patch.stopall)
+
+    def render(self, packages, **options):
+        selected_build = build(5, "2.0")
+        selected_build.get_modversions_api = Mock(return_value=packages)
+        manifest = BootstrapManifest.for_build(
+            modpack(), selected_build, "https://cdn.example.test/mods/",
+            **options,
+        )
+        selected_build.get_modversions_api.assert_called_once_with(
+            target=options.get("target", "client"),
+            include_optional=True,
+            include_excluded=True,
+            include_download_overrides=True,
+            include_download_sources=True,
+        )
+        self.groups.assert_called_once_with(5)
+        self.dependencies.assert_called_once_with(5)
+        return manifest
+
+    @staticmethod
+    def native(identifier, membership_id, slug, state=0):
+        result = package(identifier, membership_id, slug, state)
+        result.integration_provider = "MODRINTH"
+        result.integration_project_id = "project-" + slug
+        result.integration_version_id = "version-" + slug
+        return result
+
+    def test_exact_export_ownership_keeps_complete_graph_and_group_rules(self):
+        dependent = package(1, 11, "dependent")
+        native = self.native(2, 12, "native")
+        grouped = self.native(3, 13, "graphics", state=2)
+        loader = package(4, 14, "loader")
+        loader.modtype = "BOOTSTRAP"
+        forge = package(5, 15, "forge")
+        forge.modtype = "LAUNCHER"
+        self.groups.return_value = [group(6, 13)]
+        self.dependencies.return_value = {1: [{"id": 2, "name": "native"}]}
+
+        manifest = self.render(
+            [dependent, native, grouped, loader, forge],
+            platform="curseforge", target="server",
+            launcher_memberships=[12, 13, 14, 15],
+        )
+
+        entries = {item["name"]: item for item in manifest["packages"]}
+        self.assertEqual(
+            {name: item["install_owner"] for name, item in entries.items()},
+            {"dependent": "loader", "native": "launcher", "graphics": "loader",
+             "loader": "ignored", "forge": "ignored"},
+        )
+        dependency = entries["dependent"]["dependencies"][0]
+        self.assertTrue(dependency["present"])
+        self.assertEqual(dependency["membership_id"], 12)
+        self.assertEqual(manifest["target"], "server")
+        self.assertEqual(manifest["groups"][0]["key"], "Graphics")
+        self.assertNotIn("signature", manifest)
+        self.overrides.assert_not_called()
+        self.technic.assert_not_called()
+
+    def test_empty_export_ownership_does_not_infer_native_modrinth_files(self):
+        manifest = self.render(
+            [self.native(1, 11, "missing-native")],
+            platform="modrinth", launcher_memberships=[],
+        )
+
+        self.assertEqual(manifest["packages"][0]["install_owner"], "loader")
+        self.assertEqual(manifest["selection_policy"]["required_memberships"], [11])
+
+    def test_api_keeps_existing_modrinth_ownership_inference(self):
+        manifest = self.render(
+            [self.native(1, 11, "required"), self.native(2, 12, "optional", 1),
+             self.native(3, 13, "excluded", 2)],
+            platform="modrinth",
+        )
+
+        self.assertEqual(
+            [item["install_owner"] for item in manifest["packages"]],
+            ["launcher", "launcher", "loader"],
+        )
+
+    def test_api_keeps_existing_curseforge_mapping_inference(self):
+        self.overrides.return_value = [
+            SimpleNamespace(modrinth_project_id="project-mapped")
+        ]
+        manifest = self.render(
+            [self.native(1, 11, "mapped", 2), self.native(2, 12, "unmapped")],
+            platform="curseforge",
+        )
+
+        self.assertEqual(
+            [item["install_owner"] for item in manifest["packages"]],
+            ["launcher", "loader"],
+        )
+        self.overrides.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

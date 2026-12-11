@@ -24,8 +24,7 @@ from models.mod import Mod
 from models.modversion import Modversion
 from models.mod_dependency import ModDependency
 from models.modpack import Modpack
-from models.advanced_optional import AdvancedOptional
-from models.platform_export_override import PlatformExportOverride
+from models.repository_url import artifact_url
 from models.technic_solderpy_loader import TechnicSolderPyLoader
 
 api = Blueprint("api", __name__)
@@ -162,7 +161,7 @@ def _manifest_options(legacy_variant):
 
 
 def _mod_download_url(mod_name, version):
-    return f"{public_repo_url}{mod_name}/{mod_name}-{version}.zip"
+    return artifact_url(public_repo_url, mod_name, f"{mod_name}-{version}.zip")
 
 
 def _optional_string_attribute(value):
@@ -568,93 +567,14 @@ def modpack_bootstrap(slugstring: str, buildstring: str):
         return jsonify({"error": "Server manifests are not enabled"}), 404
 
     def render_manifest(selected_build):
-        packages = selected_build.get_modversions_api(
-            target=target,
-            include_optional=True,
-            include_excluded=True,
-            include_download_overrides=True,
-            include_download_sources=True,
-        )
-        groups = AdvancedOptional.get_active_groups(selected_build.id)
-        grouped_memberships = {
-            item.build_modversion_id
-            for group in groups
-            for item in group.items
-        }
-        install_owners = {}
-        technic_configuration = (
-            TechnicSolderPyLoader.get_active(selected_build.id)
-            if platform == "technic"
-            else None
-        )
-        technic_native = bool(
-            technic_configuration
-            and technic_configuration.delivery_mode
-            == TechnicSolderPyLoader.TECHNIC_DELIVERY
-        )
-        native_projects = (
-            {
-                str(override.modrinth_project_id)
-                for override in PlatformExportOverride.get_enabled()
-            }
-            if source_mode == "hybrid" and platform == "curseforge"
-            else set()
-        )
-        for package in packages:
-            membership_id = getattr(package, "membership_id", None)
-            modtype = str(
-                getattr(package, "modtype", "MOD") or "MOD"
-            ).upper()
-            owner = "loader"
-            if modtype in {"BOOTSTRAP", "MCIL", "LAUNCHER"}:
-                owner = "ignored"
-            elif membership_id not in grouped_memberships:
-                provider = str(
-                    getattr(package, "integration_provider", "") or ""
-                ).upper()
-                project_id = str(
-                    getattr(package, "integration_project_id", "") or ""
-                )
-                version_id = getattr(package, "integration_version_id", None)
-                optional_state = int(
-                    getattr(package, "optional", 0) or 0
-                )
-                if technic_native and optional_state == 0:
-                    owner = "launcher"
-                elif (
-                    ownership_mode != "explicit"
-                    and
-                    source_mode == "hybrid"
-                    and platform == "modrinth"
-                    and provider == "MODRINTH"
-                    and project_id
-                    and version_id
-                    and optional_state != 2
-                ):
-                    owner = "launcher"
-                elif (
-                    ownership_mode != "explicit"
-                    and
-                    source_mode == "hybrid"
-                    and platform == "curseforge"
-                    and provider == "MODRINTH"
-                    and project_id in native_projects
-                ):
-                    owner = "launcher"
-            install_owners[membership_id] = owner
-
-        # Bootstrap reads never contact upstream providers or mutate storage.
-        # Native URLs and hashes are persisted during management-side imports.
-        return BootstrapManifest.render(
+        return BootstrapManifest.for_build(
             current_modpack,
             selected_build,
-            packages,
-            groups,
             public_repo_url,
-            ModDependency.get_for_build_api(selected_build.id),
             target=target,
             source_mode=source_mode,
-            install_owners=install_owners,
+            platform=platform,
+            ownership_mode=ownership_mode,
         )
 
     try:

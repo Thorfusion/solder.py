@@ -10,6 +10,7 @@ from tests.environment import configure_test_environment
 configure_test_environment()
 
 import api as api_module  # noqa: E402 - settings must exist before this import
+from models.advanced_optional import AdvancedOptional
 
 
 class ApiTests(unittest.TestCase):
@@ -539,7 +540,7 @@ class ApiTests(unittest.TestCase):
     @patch.object(api_module.BootstrapManifest, "render")
     @patch.object(api_module.TechnicSolderPyLoader, "get_active")
     @patch.object(
-        api_module.AdvancedOptional, "get_active_groups", return_value=[]
+        AdvancedOptional, "get_active_groups", return_value=[]
     )
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
@@ -579,7 +580,7 @@ class ApiTests(unittest.TestCase):
 
     @patch.object(api_module.BootstrapManifest, "render")
     @patch.object(
-        api_module.AdvancedOptional, "get_active_groups", return_value=[]
+        AdvancedOptional, "get_active_groups", return_value=[]
     )
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
@@ -907,7 +908,7 @@ class ApiTests(unittest.TestCase):
             optional_response.get_json(), {"error": "Invalid manifest options"}
         )
 
-    @patch.object(api_module.AdvancedOptional, "get_active_groups")
+    @patch.object(AdvancedOptional, "get_active_groups")
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
     def test_bootstrap_manifest_exposes_complete_advanced_selection_model(
@@ -1157,7 +1158,7 @@ class ApiTests(unittest.TestCase):
         )
         self.assertFalse(hasattr(api_module, "_bootstrap_maven_downloads"))
 
-    @patch.object(api_module.AdvancedOptional, "get_active_groups", return_value=[])
+    @patch.object(AdvancedOptional, "get_active_groups", return_value=[])
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
     def test_bootstrap_manifest_fails_closed_without_signing_key(
@@ -1309,6 +1310,22 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.get_json()["dependencies"][0]["id"], 4)
         self.get_mod_dependencies.assert_called_once_with(1)
         version.get_builds_api.assert_called_once_with(cid=None, api_key=False)
+
+    @patch.object(api_module.Mod, "get_by_name_api")
+    def test_technic_zip_url_escapes_the_filename_with_or_without_a_trailing_slash(self, get_mod):
+        mod = Mock(id=1, side="BOTH", modtype="MOD")
+        version = Mock(id=4, modname="example", version="1.0#hot fix", modloader="FORGE")
+        version.to_json.return_value = {"mod_id": 1, "version": version.version}
+        version.get_builds_api.return_value = []
+        mod.get_version_api.return_value = version
+        get_mod.return_value = mod
+        expected = "https://cdn.example.test/mods/example/example-1.0%23hot%20fix.zip"
+        for base in ("https://cdn.example.test/mods", "https://cdn.example.test/mods/"):
+            with self.subTest(base=base), patch.object(api_module, "public_repo_url", base):
+                api_module.clear_api_caches()
+                result = self.client.get("/api/mod/example/1.0%23hot%20fix")
+                self.assertEqual(result.json["url"], expected)
+                self.assertEqual(api_module._mod_manifest_entry(version)["url"], expected)
 
 
 if __name__ == "__main__":

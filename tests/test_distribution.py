@@ -223,6 +223,13 @@ class DistributionRendererTests(unittest.TestCase):
         ):
             PackwizExport.pack_toml(selected_build, b' hash-format = "sha256"')
 
+    def test_packwiz_vanilla_has_only_a_minecraft_version(self):
+        selected_build = DistributionBuild(
+            **{**build().__dict__, "modloader": "VANILLA", "modloader_version": None}
+        )
+        content = PackwizExport.pack_toml(selected_build, b'hash-format = "sha256"\n')
+        self.assertEqual(tomllib.loads(content.decode())["versions"], {"minecraft": "1.20.1"})
+
     def test_packwiz_removes_minecraft_prefix_from_loader_version(self):
         selected_build = DistributionBuild(
             **{
@@ -574,6 +581,85 @@ class DistributionRouteTests(unittest.TestCase):
         self.application.config.update(TESTING=True)
         self.application.register_blueprint(routes.distribution_api)
         self.client = self.application.test_client()
+
+    def test_filedirector_exact_empty_ownership_keeps_unresolved_native_file(self):
+        selected = package(integration_provider="MODRINTH", integration_project_id="missing-project",
+                           integration_version_id="missing-version", membership_id=44)
+        with (
+            patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+            patch.object(routes.DistributionExport, "load_build", return_value=build()),
+            patch.object(routes.DistributionExport, "load_packages", return_value=[selected]),
+            patch.object(routes.AdvancedOptional, "get_active_groups_for_packages", return_value=[]),
+        ):
+            response = self.client.get('/filedirector/example-pack/1.0/modrinth-fallback.bundle.json?launcher_project=')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.get_json()["url"]), 1)
+        self.assertIn("example-mod-2.0.jar", response.get_json()["url"][0]["url"])
+
+    def test_filedirector_remote_preserves_exact_native_project_selection(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        for query, expected in (
+            ("launcher_project=", [""]),
+            ("launcher_project=first&launcher_project=second", ["first", "second"]),
+        ):
+            with (
+                self.subTest(query=query),
+                patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+                patch.object(routes.DistributionExport, "load_build", return_value=build("latest")),
+            ):
+                response = self.client.get('/filedirector/example-pack/latest/mods.remote.json?' + query)
+            self.assertEqual(response.status_code, 200)
+            url = urlsplit(response.get_json()["url"])
+            self.assertIn("/latest/mods.bundle.json", url.path)
+            self.assertEqual(parse_qs(url.query, keep_blank_values=True)["launcher_project"], expected)
+
+    def test_large_filedirector_export_preserves_exact_ownership_on_a_new_channel_build(self):
+        from urllib.parse import urlsplit
+
+        projects = [f"{n:08d}" for n in range(200)]
+        digest = "b" * 64
+        with patch.object(routes.ExportOwnership, "save", return_value=digest) as save:
+            remote = routes.PlatformPackExport._remote_config(
+                SimpleNamespace(modpack_slug="example-pack", version="0.9"),
+                "https://example.test", "mods", "latest", launcher_projects=projects,
+            )
+        save.assert_called_once_with("example-pack", projects)
+        url = urlsplit(json.loads(remote)["url"])
+        self.assertLess(len(url.path + "?" + url.query), 200)
+        self.assertEqual(url.query, "ownership_id=" + digest)
+        mods = [
+            package("native", integration_provider="MODRINTH", integration_project_id=projects[-1]),
+            package("manual"),
+        ]
+        with (
+            patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+            patch.object(routes.DistributionExport, "load_build", return_value=build("latest")),
+            patch.object(routes.DistributionExport, "load_packages", return_value=mods),
+            patch.object(routes.AdvancedOptional, "get_active_groups_for_packages", return_value=[]),
+            patch.object(routes.ExportOwnership, "load", return_value=projects) as load,
+        ):
+            pointer = self.client.get(url.path.replace(".bundle.", ".remote.") + "?" + url.query)
+            bundle = urlsplit(pointer.get_json()["url"])
+            self.assertEqual(bundle.query, url.query)
+            result = self.client.get(bundle.path + "?" + bundle.query)
+            self.assertEqual(result.status_code, 200)
+            remaining = result.get_json()["url"]
+            self.assertEqual(len(remaining), 1)
+            self.assertIn("manual-2.0.jar", remaining[0]["url"])
+            load.assert_called_with("example-pack", digest)
+            load.return_value = None
+            self.assertEqual(self.client.get(bundle.path + "?" + bundle.query).status_code, 404)
+
+    def test_filedirector_rejects_invalid_native_project_identifiers(self):
+        with (
+            patch.object(routes.DistributionSettings, "is_enabled", return_value=True),
+            patch.object(routes.DistributionExport, "load_build", return_value=build()),
+            patch.object(routes.DistributionExport, "load_packages", return_value=[]),
+        ):
+            for suffix in ("bundle", "remote"):
+                response = self.client.get(f'/filedirector/example-pack/1.0/mods.{suffix}.json?launcher_project=../bad')
+                self.assertEqual(response.status_code, 404)
 
     def test_formats_are_not_public_until_enabled(self):
         with patch.object(

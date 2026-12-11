@@ -2,7 +2,8 @@ from os import getenv
 import os
 
 from dotenv import load_dotenv
-from flask import flash, has_request_context
+from flask import flash, has_request_context, request
+from werkzeug.exceptions import ServiceUnavailable
 from mysql import connector
 
 from .errorPrinter import ErrorPrinter
@@ -35,6 +36,10 @@ CORE_TABLES = {
 }
 
 
+class DatabaseUnavailable(ServiceUnavailable):
+    description = "Database unavailable"
+
+
 class Database:
     TABLE_OPTIONS = (
         " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
@@ -47,6 +52,7 @@ class Database:
         "build_optional_groups",
         "build_optional_group_items",
         "technic_solderpy_loader_builds",
+        "export_ownership",
         "personal_access_tokens",
         "mod_dependencies",
         "modversion_download_overrides",
@@ -136,11 +142,18 @@ class Database:
         )""" + TABLE_OPTIONS,
     )
 
+    EXPORT_OWNERSHIP_TABLE_SQL = """CREATE TABLE IF NOT EXISTS export_ownership (
+        digest CHAR(64) CHARACTER SET ascii PRIMARY KEY,
+        pack_slug VARCHAR(255) NOT NULL,
+        project_ids MEDIUMTEXT NOT NULL
+    )""" + TABLE_OPTIONS
+
     TECHNIC_SOLDERPY_LOADER_TABLE_SQL = """CREATE TABLE IF NOT EXISTS technic_solderpy_loader_builds (
         build_id INT NOT NULL PRIMARY KEY,
         version_id VARCHAR(64) NOT NULL,
         version VARCHAR(255) NOT NULL,
         delivery_mode VARCHAR(16) NOT NULL DEFAULT 'LOADER',
+        manifest_delivery VARCHAR(16) NOT NULL DEFAULT 'hosted',
         bootstrap_path VARCHAR(512) NOT NULL,
         bootstrap_md5 CHAR(32) NOT NULL,
         bootstrap_filesize BIGINT UNSIGNED NOT NULL,
@@ -380,6 +393,7 @@ class Database:
         PLATFORM_EXPORT_OVERRIDES_TABLE_SQL,
         *ADVANCED_OPTIONAL_TABLES_SQL,
         TECHNIC_SOLDERPY_LOADER_TABLE_SQL,
+        EXPORT_OWNERSHIP_TABLE_SQL,
         *MAVEN_TABLES_SQL,
     )
 
@@ -467,6 +481,11 @@ class Database:
             "ALTER TABLE technic_solderpy_loader_builds "
             "ADD COLUMN delivery_mode VARCHAR(16) NOT NULL DEFAULT 'LOADER' "
             "AFTER version",
+        ),
+        (
+            "technic_solderpy_loader_builds", "manifest_delivery",
+            "ALTER TABLE technic_solderpy_loader_builds ADD COLUMN manifest_delivery "
+            "VARCHAR(16) NOT NULL DEFAULT 'hosted'",
         ),
     )
 
@@ -899,6 +918,8 @@ class Database:
             # Connections are also checked while the application is importing,
             # before Flask has established a request context.
             if notify and has_request_context():
+                if request.blueprint in {"api", "write_api", "distribution_api"}:
+                    raise DatabaseUnavailable() from error
                 flash("Error connecting to database", "error")
             return None
         return conn

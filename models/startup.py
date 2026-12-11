@@ -33,7 +33,8 @@ def prepare_database(*, writable, migrate_technic=False):
     by initialize_database before forking. Direct Python starts initialize normally.
     """
     state = initialize_database(writable=writable, migrate_technic=migrate_technic)
-    _prepared[(writable, migrate_technic)] = state
+    if state.ready:
+        _prepared[(writable, migrate_technic)] = state
     return state
 
 

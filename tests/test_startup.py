@@ -117,6 +117,11 @@ class DatabaseStartupTests(unittest.TestCase):
         self.assertFalse(startup.initialize_database(writable=True).ready)
         self.assert_no_mutations()
 
+    def test_failed_master_preparation_allows_retry(self):
+        self.connect.side_effect = (None, self.connection)
+        self.assertFalse(startup.prepare_database(writable=False).ready)
+        self.assertTrue(startup.initialize_database(writable=False).ready)
+
     def test_prefork_preparation_closes_connections_and_workers_reuse_only_state(self):
         state = startup.prepare_database(writable=True)
         self.assertTrue(state.ready)

@@ -22,6 +22,8 @@ from models.distribution import (
     PackwizExport,
 )
 from models.distribution_settings import DistributionSettings
+from models.export_ownership import ExportOwnership
+from models.integration import IntegrationError, external_id
 from models.platform_export import PlatformExportError, PlatformPackExport
 
 
@@ -61,6 +63,26 @@ def _source_mode(value):
     try:
         return PlatformPackExport.source_mode(value)
     except PlatformExportError:
+        abort(404)
+
+
+def _launcher_projects(pack_slug):
+    if "ownership_id" in request.args:
+        digests = request.args.getlist("ownership_id")
+        if len(digests) != 1 or "launcher_project" in request.args:
+            abort(404)
+        projects = ExportOwnership.load(pack_slug, digests[0])
+        if projects is None:
+            abort(404)
+        return projects
+    if "launcher_project" not in request.args:
+        return None
+    try:
+        return tuple(dict.fromkeys(
+            external_id(value)
+            for value in request.args.getlist("launcher_project") if value
+        ))
+    except IntegrationError:
         abort(404)
 
 
@@ -235,7 +257,20 @@ def _director_bundle(pack_slug, selector, bundle_name, setting):
         optional_groups = AdvancedOptional.get_active_groups_for_packages(
             build.id, packages
         )
-        if bundle_name == "modrinth-fallback":
+        launcher_projects = _launcher_projects(pack_slug)
+        if launcher_projects is not None:
+            # The archive records exactly which native projects it installs.
+            # Project IDs remain stable when a hosted selector follows a
+            # cloned build whose membership row IDs have changed.
+            launcher_projects = set(launcher_projects)
+            packages = [
+                package for package in packages
+                if not (
+                    str(package.integration_provider or "").upper() == "MODRINTH"
+                    and str(package.integration_project_id or "") in launcher_projects
+                )
+            ]
+        elif bundle_name == "modrinth-fallback":
             # MRPack leaves advanced choices to the downloader, including
             # members whose basic/Technic state is required or optional.
             grouped_memberships = {
@@ -294,6 +329,7 @@ def _director_remote(pack_slug, selector, bundle_name, setting, bundle_endpoint)
     try:
         source = _source_mode(request.args.get("source"))
         base_url = DistributionExport.application_base(app_url)
+        launcher_projects = _launcher_projects(pack_slug)
     except DistributionExportError:
         return _export_error_response()
     route_values = {
@@ -303,6 +339,10 @@ def _director_remote(pack_slug, selector, bundle_name, setting, bundle_endpoint)
     }
     if source == "hybrid":
         route_values["source"] = source
+    if "ownership_id" in request.args:
+        route_values["ownership_id"] = request.args["ownership_id"]
+    elif launcher_projects is not None:
+        route_values["launcher_project"] = launcher_projects or [""]
     bundle_path = url_for(
         bundle_endpoint,
         **route_values,

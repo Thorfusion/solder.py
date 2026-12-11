@@ -925,7 +925,7 @@ class MavenMetadataClient:
                     response.close()
         raise MavenError("The Maven repository returned too many redirects.")
 
-    def versions(self, group_id, artifact_id):
+    def _artifact_metadata(self, group_id, artifact_id):
         group_id, artifact_id, _classifier, _extension = validate_coordinates(
             group_id, artifact_id
         )
@@ -937,9 +937,24 @@ class MavenMetadataClient:
         if b"<!DOCTYPE" in content.upper() or b"<!ENTITY" in content.upper():
             raise MavenError("The Maven repository returned unsafe XML metadata.")
         try:
-            root = ElementTree.fromstring(content)
+            return ElementTree.fromstring(content)
         except ElementTree.ParseError as error:
             raise MavenError("The Maven repository returned invalid metadata XML.") from error
+
+    def latest_release(self, group_id, artifact_id):
+        root = self._artifact_metadata(group_id, artifact_id)
+        for tag in ("release", "latest"):
+            version = (root.findtext(f"./versioning/{tag}") or "").strip()
+            if version and not version.upper().endswith("-SNAPSHOT"):
+                return version
+        for element in reversed(root.findall("./versioning/versions/version")):
+            version = (element.text or "").strip()
+            if version and not version.upper().endswith("-SNAPSHOT"):
+                return version
+        raise MavenError("No published release was found in Maven metadata.")
+
+    def versions(self, group_id, artifact_id):
+        root = self._artifact_metadata(group_id, artifact_id)
         versions = []
         seen = set()
         for element in root.findall("./versioning/versions/version"):
@@ -974,6 +989,16 @@ class MavenMetadataClient:
                 checksums[algorithm] = value
                 break
         return checksums
+
+    def sha512(self, artifact_url):
+        """Read a required-strength sidecar; distinguish 404 from a corrupt checksum."""
+        content = self._get_bytes(f"{artifact_url}.sha512", 1024, missing_ok=True)
+        if content is None:
+            return None
+        fields = content.split()
+        if not fields or re.fullmatch(rb"[A-Fa-f0-9]{128}", fields[0]) is None:
+            raise MavenError("The Maven repository returned an invalid SHA-512 checksum.")
+        return fields[0].decode("ascii").lower()
 
     def snapshot_value(self, artifact, upstream_version):
         """Resolve the standard timestamped filename for a SNAPSHOT version."""

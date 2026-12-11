@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from .repository_url import artifact_url
 
 from .compatibility import compatibility_values
 
@@ -21,13 +22,186 @@ class BootstrapManifestError(ValueError):
 class BootstrapManifest:
     """Serialize build packages and advanced choices without Technic flattening."""
 
+    @classmethod
+    def for_build(
+        cls,
+        modpack,
+        build,
+        repository_url,
+        *,
+        target="client",
+        source_mode="hybrid",
+        platform=None,
+        ownership_mode="server",
+        launcher_memberships=None,
+        expected_packages=None,
+        expected_groups=None,
+        technic_native=None,
+    ):
+        """Load the complete stored manifest for API responses and local exports.
+
+        Exported native files supply exact membership IDs. API clients without
+        that list retain the existing platform ownership inference. Neither
+        path contacts upstream providers or writes to the database.
+        """
+        from .advanced_optional import AdvancedOptional
+        from .mod_dependency import ModDependency
+        from .platform_export_override import PlatformExportOverride
+        from .technic_solderpy_loader import TechnicSolderPyLoader
+
+        packages = build.get_modversions_api(
+            target=target,
+            include_optional=True,
+            include_excluded=True,
+            include_download_overrides=True,
+            include_download_sources=True,
+        )
+        groups = AdvancedOptional.get_active_groups(build.id)
+        if expected_packages is not None:
+            cls._verify_export_snapshot(packages, groups, expected_packages, expected_groups, target)
+        grouped_memberships = {
+            item.build_modversion_id
+            for group in groups
+            for item in group.items
+        }
+        explicit_memberships = (
+            set(launcher_memberships)
+            if launcher_memberships is not None
+            else None
+        )
+        technic_configuration = (
+            TechnicSolderPyLoader.get_active(build.id)
+            if platform == "technic" and explicit_memberships is None and technic_native is None
+            else None
+        )
+        if technic_native is None:
+            technic_native = bool(
+                technic_configuration and technic_configuration.delivery_mode
+                == TechnicSolderPyLoader.TECHNIC_DELIVERY
+            )
+        native_projects = (
+            {
+                str(override.modrinth_project_id)
+                for override in PlatformExportOverride.get_enabled()
+            }
+            if source_mode == "hybrid"
+            and platform == "curseforge"
+            and explicit_memberships is None
+            else set()
+        )
+        install_owners = {}
+        for package in packages:
+            membership_id = getattr(package, "membership_id", None)
+            modtype = str(
+                getattr(package, "modtype", "MOD") or "MOD"
+            ).upper()
+            owner = "loader"
+            if modtype in IGNORED_MODTYPES:
+                owner = "ignored"
+            elif membership_id not in grouped_memberships:
+                if explicit_memberships is not None:
+                    owner = (
+                        "launcher"
+                        if membership_id in explicit_memberships
+                        else "loader"
+                    )
+                else:
+                    provider = str(
+                        getattr(package, "integration_provider", "") or ""
+                    ).upper()
+                    project_id = str(
+                        getattr(package, "integration_project_id", "") or ""
+                    )
+                    version_id = getattr(package, "integration_version_id", None)
+                    optional_state = int(getattr(package, "optional", 0) or 0)
+                    if technic_native and optional_state == 0:
+                        owner = "launcher"
+                    elif (
+                        ownership_mode != "explicit"
+                        and source_mode == "hybrid"
+                        and platform == "modrinth"
+                        and provider == "MODRINTH"
+                        and project_id
+                        and version_id
+                        and optional_state != 2
+                    ):
+                        owner = "launcher"
+                    elif (
+                        ownership_mode != "explicit"
+                        and source_mode == "hybrid"
+                        and platform == "curseforge"
+                        and provider == "MODRINTH"
+                        and project_id in native_projects
+                    ):
+                        owner = "launcher"
+            install_owners[membership_id] = owner
+
+        return cls.render(
+            modpack,
+            build,
+            packages,
+            groups,
+            repository_url,
+            ModDependency.get_for_build_api(build.id),
+            target=target,
+            source_mode=source_mode,
+            install_owners=install_owners,
+        )
+
+    @classmethod
+    def _verify_export_snapshot(cls, packages, groups, expected_packages, expected_groups, target):
+        """Reject a build changed while its native platform files were resolved."""
+        def package_key(item, exported):
+            return (
+                item.membership_id, item.id, item.version,
+                getattr(item, "name" if exported else "modname"),
+                str(item.md5 or "").strip().lower(),
+                str(item.jarmd5 or "").strip().lower(),
+                str(item.modtype or "MOD").upper(), str(item.side or "BOTH").upper(),
+                int(getattr(item, "optional_state" if exported else "optional") or 0),
+            )
+
+        expected = [
+            item for item in expected_packages
+            if str(item.side or "BOTH").upper() in {"BOTH", target.upper()}
+        ]
+        changed = (
+            {package_key(item, True) for item in expected}
+            != {package_key(item, False) for item in packages}
+        )
+        if expected_groups is not None:
+            memberships = {item.membership_id for item in expected}
+
+            def group_keys(selected):
+                _items, rendered = cls._group_maps(selected, memberships)
+                return {
+                    (group["id"], group["key"], group["selection_type_id"], group["sort_order"],
+                     tuple(sorted((choice["membership_id"], choice["state"],
+                                   choice["selected_by_default"], choice["sort_order"])
+                                  for choice in group["choices"])))
+                    for group in rendered
+                }
+
+            changed = changed or group_keys(groups) != group_keys(expected_groups)
+        if changed:
+            raise BootstrapManifestError(
+                "The build changed while the export was being prepared. Try exporting again."
+            )
+
     @staticmethod
     def _optional_string(value):
         return value if isinstance(value, str) else None
 
     @staticmethod
     def _download_url(repository_url, slug, version, extension):
-        return f"{repository_url}{slug}/{slug}-{version}.{extension}"
+        return artifact_url(repository_url, slug, f"{slug}-{version}.{extension}")
+
+    @staticmethod
+    def local_bytes(manifest):
+        data = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        if len(data) > 16 * 1024 * 1024:
+            raise BootstrapManifestError("The local manifest exceeds the Loader's 16 MiB limit.")
+        return data
 
     @classmethod
     def _download(
@@ -96,7 +270,7 @@ class BootstrapManifest:
                 repository_url, slug, version, "zip"
             ),
             "md5": package.md5,
-            "filesize": package.filesize,
+            "filesize": package.filesize if package.filesize is not None and package.filesize >= 0 else None,
             "format": "solder_zip",
             "extract_to": ".",
         }

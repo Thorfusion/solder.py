@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import http.cookiejar
+import json
 import re
 import subprocess
 import time
@@ -53,6 +54,26 @@ def assert_status(url, expected):
         status = error.code
     if status != expected:
         raise AssertionError(f"{url}: expected {expected}, received {status}")
+
+
+def wait_for_unavailable(url, expected_payload):
+    """Wait for Gunicorn to answer, then check the outage response itself."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                raise AssertionError(f"{url} unexpectedly returned HTTP {response.status}")
+        except urllib.error.HTTPError as error:
+            with error:
+                if (error.code != 503 or error.headers.get_content_type() != "application/json"
+                        or json.load(error) != expected_payload):
+                    raise AssertionError(f"{url} did not report database unavailability") from error
+                if "Set-Cookie" in error.headers:
+                    raise AssertionError(f"{url} created a session during the database outage")
+            return
+        except (OSError, urllib.error.URLError):
+            time.sleep(0.5)
+    raise TimeoutError(f"{url} did not respond during the simulated database outage")
 
 
 def login(base_url):
@@ -137,25 +158,47 @@ assert app.test_client().get('/health').status_code == 200
         raise AssertionError("Concurrent startup did not restore the missing column")
 
 
+def check_large_export_ownership(management, public, public_url):
+    fixture = (
+        "from models.export_ownership import ExportOwnership; "
+        "pack = 'ci-hidden-pack'; "
+        "projects = tuple(f'mod{i:05d}' for i in range(200)); "
+    )
+    saved = docker("exec", management, "python", "-c", fixture + (
+        "digest = ExportOwnership.save(pack, projects); "
+        "assert digest == ExportOwnership.save(pack, list(reversed(projects)) + [projects[0]]); "
+        "print(digest)"
+    ), capture_output=True).stdout.splitlines()[-1]
+    if not re.fullmatch("[a-f0-9]{64}", saved):
+        raise AssertionError("Invalid ownership digest returned by management")
+    docker("exec", public, "python", "-c", fixture + (
+        "import sys; "
+        "assert ExportOwnership.load(pack, sys.argv[1]) == projects; "
+        "assert ExportOwnership.load('other-pack', sys.argv[1]) is None"
+    ), saved, capture_output=True)
+    request_json(f"{public_url}/filedirector/ci-hidden-pack/latest/mods.bundle.json?ownership_id={saved}")
+
+
 def exercise_split_deployment(image, network, database_container, token):
     suffix = uuid.uuid4().hex
+    cold_network = f"solderpy-cold-db-{suffix}"
     containers = []
     failed = True
 
     def start(role, extra_environment=(), **mode):
         name = f"solderpy-split-{role}-{suffix}"
         docker(
-            "run", "--detach", "--name", name, "--network", network,
+            "run", "--detach", "--name", name, "--network", cold_network,
             "--publish", "127.0.0.1:0:5000", "--health-interval=1s",
-            *database_environment("mysql", **mode), *extra_environment,
+            *database_environment("db.smoke.invalid", **mode), *extra_environment,
             image, capture_output=True,
         )
         containers.append(name)
         mapping = docker("port", name, "5000/tcp", capture_output=True).stdout.strip()
         url = f"http://127.0.0.1:{mapping.rsplit(':', 1)[1]}"
-        wait_for_application(name, f"{url}/health")
         return name, url
 
+    docker("network", "create", cold_network, capture_output=True)
     try:
         simultaneous_schema_repair(image, network, database_container)
         # Reject accidental imports of management routes on the public service,
@@ -177,11 +220,21 @@ def exercise_split_deployment(image, network, database_container, token):
         public, public_url = start(
             "api", api_only=True, user="solder-readonly", password="readonly-password"
         )
+        for url in (management_url, public_url):
+            wait_for_unavailable(f"{url}/health", {"status": "unavailable"})
+        wait_for_unavailable(f"{management_url}/login", {"error": "Database unavailable"})
+        wait_for_unavailable(f"{public_url}/api/modpack", {"error": "Database unavailable"})
+        # Make the already seeded fixture reachable without restarting either service.
+        docker("network", "connect", "--alias", "db.smoke.invalid", cold_network, database_container)
+        wait_for_application(management, f"{management_url}/health")
         if len(worker_pids(management)) != 1:
             raise AssertionError("Management-only default must be one worker")
         public_workers = worker_pids(public)
         if len(public_workers) != 2:
             raise AssertionError(f"API-only default must be two workers: {public_workers}")
+        for selected in public_workers:
+            with single_active_worker(public, public_workers, selected):
+                wait_for_application(public, f"{public_url}/health")
 
         assert_status(f"{management_url}/api/", 404)
         assert_status(f"{management_url}/packwiz/ci-hidden-pack/latest/pack.toml", 404)
@@ -190,6 +243,7 @@ def exercise_split_deployment(image, network, database_container, token):
         assert_status(f"{public_url}/setup", 404)
         assert_status(f"{public_url}/packwiz/ci-hidden-pack/latest/pack.toml", 200)
         assert_status(f"{public_url}/filedirector/ci-hidden-pack/latest/version.txt", 200)
+        check_large_export_ownership(management, public, public_url)
         # Distribution and signed bootstrap manifests remain usable with SELECT only.
         request_json(f"{public_url}/api/modpack/ci-hidden-pack/latest/bootstrap")
         status, _ = write_request_json(f"{public_url}/api/mod", token,
@@ -254,6 +308,7 @@ def exercise_split_deployment(image, network, database_container, token):
             "sessions", management_only=True,
             extra_environment=("--env", "GUNICORN_WORKERS=2", "--env", "SECRET_KEY="),
         )
+        wait_for_application(sessions, f"{sessions_url}/health")
         session_workers = worker_pids(sessions)
         if len(session_workers) != 2:
             raise AssertionError("Session regression requires two management workers")
@@ -265,7 +320,7 @@ def exercise_split_deployment(image, network, database_container, token):
                     if response.status != 200:
                         raise AssertionError("Another worker rejected the management session")
         failed = False
-        print("Split deployment passed: isolated modes, read-only two-worker API, shared cache invalidation")
+        print("Split deployment passed: MySQL cold-start recovery, management login, read-only two-worker API, shared cache invalidation")
     finally:
         for container in containers:
             if failed:
@@ -273,3 +328,7 @@ def exercise_split_deployment(image, network, database_container, token):
                 print(logs.stdout, logs.stderr)
             subprocess.run(["docker", "rm", "--force", container], check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["docker", "network", "disconnect", cold_network, database_container],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["docker", "network", "rm", cold_network], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

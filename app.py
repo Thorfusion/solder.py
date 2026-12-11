@@ -2,11 +2,14 @@
 
 import os
 import secrets
+import threading
+import time
 
 from flask import Flask, jsonify, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from models import common as settings
+from models.database import DatabaseUnavailable
 from models.runtime import RuntimeSettings
 from models.startup import database_available, initialize_database
 
@@ -60,18 +63,32 @@ def create_app(runtime=None):
     runtime = runtime or RuntimeSettings.from_environment()
     app = Flask(__name__)
     app.json.sort_keys = False
-    app.config["WRITE_API"] = runtime.write_api
     app.config["RUNTIME"] = runtime
 
     if settings.reverse_proxy:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
-    state = initialize_database(
-        writable=runtime.management_enabled or runtime.write_api,
-        migrate_technic=settings.migratetechnic,
-    )
+    database_options = {
+        "writable": runtime.management_enabled or runtime.write_api,
+        "migrate_technic": settings.migratetechnic,
+    }
+    state = initialize_database(**database_options)
     app.config["DATABASE_READY"] = state.ready
     app.config["DATABASE_NEEDS_SETUP"] = state.needs_setup
+    app.config["WRITE_API"] = runtime.write_api and state.ready
+
+    @app.errorhandler(DatabaseUnavailable)
+    def unavailable(error=None):
+        response = jsonify(error="Database unavailable")
+        response.status_code = 503
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Retry-After"] = "5"
+        return response
+
+    @app.before_request
+    def require_initialized_database():
+        if not app.config["DATABASE_READY"] and request.blueprint and request.endpoint != "api.api_info":
+            return unavailable()
 
     if runtime.read_api_enabled:
         from api import api
@@ -79,7 +96,7 @@ def create_app(runtime=None):
 
         app.register_blueprint(api)
         app.register_blueprint(distribution_api)
-    if runtime.write_api and state.ready:
+    if runtime.write_api:
         from api_write import write_api_blueprint
 
         app.register_blueprint(write_api_blueprint)
@@ -87,29 +104,40 @@ def create_app(runtime=None):
         _configure_management(app)
         from asetup import asetup
 
-        # Every worker exposes setup; its handler checks whether a user exists.
-        app.register_blueprint(asetup)
-        if state.ready:
-            from alogin import alogin
-            from asite import asite
-            from models.session import Session
-            from models.database import DISABLE_is_setup
+        from alogin import alogin
+        from asite import asite
+        from models.session import Session
+        from models.database import DISABLE_is_setup
 
-            app.register_blueprint(alogin)
-            app.register_blueprint(asite)
-            if not DISABLE_is_setup:
-                Session.start_session_loop()
+        app.register_blueprint(asetup)
+        app.register_blueprint(alogin)
+        app.register_blueprint(asite)
+        if state.ready and not DISABLE_is_setup:
+            Session.start_session_loop()
 
     if not state.ready:
-        app.logger.error(
-            "Database initialization did not complete. /health will return 503; "
-            "management and write routes are unavailable. Check the database "
-            "settings and startup logs, then restart after initialization."
-        )
+        app.logger.error("Database initialization failed. Retrying while /health returns 503.")
+        # Recovery may need to repair the schema. Keep this work outside HTTP
+        # threads so probes can still return promptly while MySQL starts.
+        def recover():
+            delay = 5
+            while not app.config["DATABASE_READY"]:
+                time.sleep(delay)
+                recovered = initialize_database(**database_options)
+                if recovered.ready:
+                    if runtime.management_enabled and not DISABLE_is_setup:
+                        Session.start_session_loop()
+                    app.config.update(DATABASE_NEEDS_SETUP=recovered.needs_setup,
+                                      WRITE_API=runtime.write_api, DATABASE_READY=True)
+                    app.logger.info("Database initialization recovered.")
+                    return
+                delay = min(delay * 2, 30)
+
+        threading.Thread(target=recover, name="database-recovery", daemon=True).start()
 
     @app.get("/health")
     def health():
-        ready = state.ready and database_available()
+        ready = app.config["DATABASE_READY"] and database_available()
         response = jsonify(status="ok" if ready else "unavailable")
         response.status_code = 200 if ready else 503
         response.headers["Cache-Control"] = "no-store"
