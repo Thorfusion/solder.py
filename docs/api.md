@@ -154,8 +154,9 @@ The default response maps each accessible modpack slug to its display name:
 }
 ```
 
-`include=full` replaces each display-name value with the complete modpack
-object documented in the next section.
+The Technic website can use `include=full` to retrieve the complete modpack
+object for each pack in the catalog. For a build's mod list, use
+[`include=mods`](#expanded-mod-metadata) on the build endpoint.
 
 ## Get a modpack
 
@@ -215,8 +216,8 @@ Boolean arguments accept `true`, `false`, `1`, `0`, `yes`, `no`, `on`, and
 
 ### Standard Technic manifest
 
-With no solder.py extension arguments, the route returns the ordinary Technic
-manifest shape:
+The Technic Launcher uses the standard build manifest to download and verify
+the ZIPs for a build.
 
 ```json
 {
@@ -243,14 +244,13 @@ The default target is the client and optional packages are excluded. The mods
 are returned in deterministic natural-name order. `java` is a free-form string,
 so complete Java versions such as `1.8.0_51` are preserved unchanged.
 
-When a public build explicitly enables SolderPy Modpack Loader for Technic, solder.py
-adds one internal `solderpy-loader-bootstrap` entry containing SolderPy Modpack Loader,
-Relauncher, and the build configuration. `LAUNCHER` and `BOOTSTRAP` entries
-remain in the Technic response; every other package is supplied by the
-dedicated bootstrap API before mod discovery. If that integration becomes
-inactive, ordinary Technic manifest delivery applies again. Activating it also
-disables the modpack's legacy optional shadow build so Technic receives only
-one optional-delivery mechanism.
+When a build enables SolderPy Modpack Loader for Technic, solder.py adds a
+`solderpy-loader-bootstrap` entry containing the loader, Relauncher, and the
+build configuration. The **Required file delivery** setting controls which
+packages appear in the Technic manifest. **Technic Solder API** keeps the
+required packages in the list. **SolderPy Modpack Loader** leaves only the
+modloader and bootstrap packages in the list and handles the rest separately.
+Both modes disable the modpack's legacy optional shadow build.
 
 `java_runtime` is the nullable per-build Mojang runtime override supported by
 current Technic Launcher releases. Accepted component names are `jre-legacy`
@@ -264,7 +264,18 @@ specific minimum Java 8 update is required.
 
 ### Expanded mod metadata
 
-`include=mods` adds these fields to every entry:
+```http
+GET /api/modpack/{slug}/{build}?include=mods
+```
+
+Use this request to get the details shown on the Technic website's **Mods**
+tab in one response, including each mod's display name, author, description
+and website link. Public builds need no personal token. The separate
+`/api/mod` routes are for library management and require a bearer token.
+
+`include=mods` adds the fields below to each entry in the Technic manifest.
+It preserves the package selection, so mods delivered separately by SolderPy
+Modpack Loader do not appear in this list.
 
 ```json
 {
