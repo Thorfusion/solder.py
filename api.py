@@ -17,6 +17,7 @@ from models.bootstrap_manifest import (
     BootstrapManifestError,
 )
 from models.bootstrap_signing import BootstrapSigning, BootstrapSigningError
+from models.jar_destinations import JarDestinations
 from models.key import Key
 from models.cache_revision import CacheRevision
 from models.api_cache import api_cached as _api_cached, clear_api_caches
@@ -474,7 +475,7 @@ def modpack_slug_build(slugstring: str, buildstring: str):
         or buildstring in {"recommended", "latest"}
     )
     modversions = build.get_modversions_api(
-        target=target, include_optional=include_optional
+        target=target, include_optional=include_optional, include_download_overrides=True
     )
     modversions, bootstrap_entries = _technic_solderpy_loader_manifest(
         modversions,
@@ -484,6 +485,18 @@ def modpack_slug_build(slugstring: str, buildstring: str):
         expanded=expanded,
         extended=extended,
     )
+    # Technic extracts the supplied ZIPs. Check known JAR destinations on
+    # the actual selection, without fetching repository files during reads.
+    destinations = JarDestinations(BootstrapManifestError, reserve_loader=bool(bootstrap_entries))
+    try:
+        for package in modversions:
+            if str(getattr(package, "modtype", "")).upper() != "MOD":
+                continue
+            filename = getattr(package, "installed_jar_filename", None)
+            if filename or getattr(package, "jarmd5", None) not in (None, "", "0"):
+                destinations.add(filename or f"{package.modname}-{package.version}.jar", target)
+    except BootstrapManifestError:
+        return jsonify(error="Duplicate installed JAR filename in build."), 422
     moddata = _mod_manifest_entries(
         modversions, build.id, expanded=expanded, extended=extended
     )

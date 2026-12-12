@@ -148,6 +148,17 @@ def maven_version_id(artifact_id, upstream_version):
     return hashlib.sha256(value).hexdigest()
 
 
+def validate_solder_slug(slug):
+    """Preserve an exact exported Solder identifier, including case and underscores."""
+    if (
+        not isinstance(slug, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", slug)
+        or slug.casefold() == "_solderpy"
+    ):
+        raise MavenError("Enter a valid solder_slug using letters, digits, underscores or dashes.")
+    return slug
+
+
 def maven_mod_slug(repository_name, mod_name, *, append_repository_to_slug=False):
     """Use the mod name, optionally followed by its repository name."""
     mod = repository_slug_part(mod_name)
@@ -343,7 +354,7 @@ class MavenArtifact:
         cls, repository_id, group_id, artifact_id, classifier, extension,
         version_mode, version_pattern, fixed_minecraft, modloader,
         title, description, author, link, side, *, append_repository_to_slug=False,
-        target_mod=None, can_link_existing=False,
+        target_mod=None, can_link_existing=False, solder_slug=None,
     ):
         group_id, artifact_id, classifier, extension = validate_coordinates(
             group_id, artifact_id, classifier, extension
@@ -368,9 +379,14 @@ class MavenArtifact:
         repository = MavenRepository.get(repository_id)
         if repository is None:
             raise MavenError("The selected Maven repository does not exist.")
-        slug = target_mod["name"] if target_mod else maven_mod_slug(
-            repository.name, title, append_repository_to_slug=append_repository_to_slug
-        )
+        if target_mod:
+            slug = target_mod["name"]
+        elif solder_slug is not None:
+            slug = validate_solder_slug(solder_slug)
+        else:
+            slug = maven_mod_slug(
+                repository.name, title, append_repository_to_slug=append_repository_to_slug
+            )
 
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
@@ -388,6 +404,8 @@ class MavenArtifact:
                 raise MavenConflict("The selected mod changed before it could be linked.")
             if matches:
                 owner = matches[0]
+                if solder_slug is not None and owner["name"] != solder_slug:
+                    raise MavenConflict(f'The local slug does not exactly match "{solder_slug}".')
                 if owner["integration_provider"] or owner["integration_project_id"]:
                     raise MavenConflict(f'The mod "{slug}" already belongs to another integration.')
                 if owner["modtype"] != "MOD":

@@ -1696,6 +1696,28 @@ class ApplicationSmokeTests(unittest.TestCase):
             "example-pack_2.0.csv", response.headers["Content-Disposition"]
         )
 
+    def test_modrinth_browser_and_manifest_forward_link_permission(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["token"] = "valid-test-token"
+
+        manifest = Mock(includes_maven=False)
+        manifest.import_all.return_value = SimpleNamespace(created=0, existing=0, errors=[])
+        for allowed in (True, False):
+            with (
+                self.subTest(manage=allowed),
+                patch("asite.Session.verify_session", return_value=True),
+                patch("asite.Session.get_user_id", return_value=7),
+                patch("asite.User._permissions_for_token", return_value={
+                    "mods_create": 1, "mods_manage": int(allowed), "solder_full": 0,
+                }),
+                patch("asite.ModIntegration.import_project", return_value=(Mock(id=4), True)) as create,
+                patch("asite.IntegrationManifest.parse", return_value=manifest),
+            ):
+                self.client.post("/integrations", data={"import_project": "1", "project_id": "PROJECT"})
+                self.assertIs(create.call_args.kwargs["can_link_existing"], allowed)
+                self.client.post("/integrations/manifest")
+                manifest.import_all.assert_called_with(7, can_link_existing=allowed)
+
     def test_maven_manifest_requires_environment_permission(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
@@ -2860,7 +2882,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 data={
                     "sync_github_ref_submit": "1",
                     "github_minecraft": "1.7.10",
-                    "github_modloader": "FORGE",
+                    "github_modloader": ["FORGE", "FABRIC"],
                     "github_ref": "main",
                     "github_version": "2.0",
                 },
@@ -2871,7 +2893,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         sync.assert_called_once_with(
             mod,
             "1.7.10",
-            "FORGE",
+            "FORGE,FABRIC",
             "main",
             "2.0",
             7,

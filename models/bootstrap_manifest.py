@@ -6,6 +6,7 @@ import re
 from .repository_url import artifact_url
 
 from .compatibility import compatibility_values
+from .jar_destinations import JarDestinations
 
 BOOTSTRAP_SCHEMA = "solder.py/bootstrap"
 BOOTSTRAP_SCHEMA_VERSION = 1
@@ -131,6 +132,7 @@ class BootstrapManifest:
                         and source_mode == "hybrid"
                         and platform == "curseforge"
                         and provider == "MODRINTH"
+                        and version_id
                         and project_id in native_projects
                         and not getattr(package, "installed_jar_filename", None)
                     ):
@@ -147,6 +149,7 @@ class BootstrapManifest:
             target=target,
             source_mode=source_mode,
             install_owners=install_owners,
+            technic_native=technic_native,
         )
 
     @classmethod
@@ -348,6 +351,7 @@ class BootstrapManifest:
         native_downloads=None,
         source_mode="hybrid",
         install_owners=None,
+        technic_native=False,
     ):
         packages = list(packages)
         native_downloads = native_downloads or {}
@@ -377,6 +381,7 @@ class BootstrapManifest:
         serialized_packages = []
         selected_defaults = []
         required_defaults = []
+        destinations = JarDestinations(BootstrapManifestError, groups, reserve_loader=True)
         for package in packages:
             membership_id = getattr(package, "membership_id", None)
             state = int(getattr(package, "optional", 0) or 0)
@@ -427,6 +432,16 @@ class BootstrapManifest:
                 modtype,
                 native_downloads,
             )
+            # Other launchers can use a native filename known only at export.
+            known_path = managed or (
+                owner == "launcher" and (technic_native or getattr(package, "installed_jar_filename", None))
+            )
+            if download["format"] == "jar" and known_path and (state != 2 or grouped):
+                destinations.add(
+                    download["path"].removeprefix("mods/"),
+                    getattr(package, "side", "BOTH"),
+                    membership_id,
+                )
             package_dependencies = []
             for dependency in dependencies.get(
                 getattr(package, "mod_id", None), []

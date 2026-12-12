@@ -51,26 +51,19 @@
     {%endif%}
 
     {%if mod.integration_provider == 'GITHUB'%}
+    {%set github_loaders = ['FORGE', 'NEOFORGE', 'FABRIC', 'QUILT', 'LITELOADER', 'VANILLA']%}
     <div class="card mb-3">
         <div class="card-body">
             <h5 class="card-title">Synchronize GitHub config</h5>
             <p class="card-text text-muted">Manual sync accepts a branch, tag, or commit and requires an explicit version. Tag sync imports the newest repository tag. Tags are also offered automatically when this CONFIG entry is selected in a build.</p>
             <form method="post" action="" class="row g-2 mb-3">
                 <div class="col-md-3">
-                    <label for="github_minecraft" class="form-label">Minecraft version</label>
-                    <input class="form-control" type="text" name="github_minecraft" id="github_minecraft" required>
+                    <label for="github_minecraft" class="form-label">Minecraft versions</label>
+                    <input class="form-control" type="text" name="github_minecraft" id="github_minecraft" placeholder="1.7.10, 1.12.2" maxlength="255" required>
                 </div>
                 <div class="col-md-3">
-                    <label for="github_modloader" class="form-label">Modloader</label>
-                    <select class="form-select" name="github_modloader" id="github_modloader">
-                        <option value="">No loader restriction</option>
-                        <option value="FORGE">Forge</option>
-                        <option value="NEOFORGE">NeoForge</option>
-                        <option value="FABRIC">Fabric</option>
-                        <option value="QUILT">Quilt</option>
-                        <option value="LITELOADER">LiteLoader</option>
-                        <option value="VANILLA">Vanilla</option>
-                    </select>
+                    <label for="github_modloader" class="form-label">Modloaders</label>
+                    {{modloader_dropdown('github_modloader', github_loaders, input_name='github_modloader')}}
                 </div>
                 <div class="col-md-3">
                     <label for="github_ref" class="form-label">Branch, tag, or commit</label>
@@ -86,20 +79,12 @@
             </form>
             <form method="post" action="" class="row g-2">
                 <div class="col-md-4">
-                    <label for="github_tag_minecraft" class="form-label">Minecraft version</label>
-                    <input class="form-control" type="text" name="github_minecraft" id="github_tag_minecraft" required>
+                    <label for="github_tag_minecraft" class="form-label">Minecraft versions</label>
+                    <input class="form-control" type="text" name="github_minecraft" id="github_tag_minecraft" placeholder="1.7.10, 1.12.2" maxlength="255" required>
                 </div>
                 <div class="col-md-4">
-                    <label for="github_tag_modloader" class="form-label">Modloader</label>
-                    <select class="form-select" name="github_modloader" id="github_tag_modloader">
-                        <option value="">No loader restriction</option>
-                        <option value="FORGE">Forge</option>
-                        <option value="NEOFORGE">NeoForge</option>
-                        <option value="FABRIC">Fabric</option>
-                        <option value="QUILT">Quilt</option>
-                        <option value="LITELOADER">LiteLoader</option>
-                        <option value="VANILLA">Vanilla</option>
-                    </select>
+                    <label for="github_tag_modloader" class="form-label">Modloaders</label>
+                    {{modloader_dropdown('github_tag_modloader', github_loaders, input_name='github_modloader')}}
                 </div>
                 <div class="col-md-4 d-flex align-items-end">
                     <button class="btn btn-primary w-100" type="submit" name="sync_github_tag_submit" value="1">Sync latest tag</button>
@@ -180,6 +165,7 @@
                             {%if mod.integration_provider in ['MAVEN', 'MODRINTH']%}
                             <td>
                                 <input class="form-control form-control-sm" name="installed_jar_filename"
+                                       value="{{mod.integration_settings.installed_jar_filename or '' if mod.integration_settings else ''}}"
                                        form="upstream_import_{{loop.index}}" maxlength="255" placeholder="Default"
                                        aria-label="Installed JAR filename for {{upstream.name}}"
                                        title="Optional name inside mods/ and the Technic ZIP, for example +unimixins.jar">

@@ -111,7 +111,7 @@ class MavenRuleTests(unittest.TestCase):
                 MAVEN, "7", 1, target_mod_id=8, can_link_existing=True
             )
             lookup.assert_called_once_with("legacy_mod")
-            link.assert_called_once_with(8, MAVEN, "7", side=None)
+            link.assert_called_once_with(8, MAVEN, "7", side=None, expected_modtype="MOD")
             self.assertIs(linked, local)
             self.assertFalse(created)
             with self.assertRaises(MavenConflict):
@@ -141,6 +141,30 @@ class MavenRuleTests(unittest.TestCase):
                 self.assertTrue(cursor.execute.call_args.args[0].startswith("SELECT"))
             refresh.assert_not_called()
             connection.commit.assert_not_called()
+
+    def test_manifest_slug_precedes_the_display_name_without_skipping_permission_checks(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        cursor.fetchall.return_value = [
+            dict(id=12, name="legacy_FAST", modtype="MOD", integration_provider=None,
+                 integration_project_id=None)
+        ]
+        options = dict(
+            repository_id=1, group_id="example", artifact_id="test", classifier="", extension="jar",
+            version_mode="MANUAL", version_pattern=None, fixed_minecraft=None, modloader=None,
+            title="Renamed Mod", description="", author="", link="", side="BOTH",
+            solder_slug="legacy_FAST",
+        )
+        with (
+            patch.object(Database, "get_connection", return_value=connection),
+            patch.object(MavenRepository, "get", return_value=SimpleNamespace(name="Repo")),
+            patch.object(MavenArtifact, "get"),
+        ):
+            with self.assertRaises(MavenLinkPermissionError):
+                MavenArtifact.new(**options)
+            self.assertEqual(cursor.execute.call_args.args[1], ("legacy_FAST",))
+            MavenArtifact.new(**options, can_link_existing=True)
+            self.assertEqual(cursor.execute.call_args.args[1][9:11], ("legacy_FAST", "Renamed Mod"))
 
     def test_failed_attachment_rolls_back_mod_link(self):
         connection = Mock()

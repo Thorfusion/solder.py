@@ -16,6 +16,7 @@ from .maven import (
     maven_mod_slug,
     normalize_base_url,
     validate_coordinates,
+    validate_solder_slug,
     validate_version_rule,
 )
 
@@ -51,6 +52,7 @@ class ManifestMod:
     link: str | None = None
     side: str | None = None
     append_repository_to_slug: bool = False
+    solder_slug: str | None = None
 
     @property
     def display_name(self):
@@ -92,6 +94,8 @@ class ManifestMod:
                 entry["modloader"] = self.modloader
             if self.append_repository_to_slug:
                 entry["append_repository_to_slug"] = True
+            if self.solder_slug is not None:
+                entry["solder_slug"] = self.solder_slug
 
             minecraft = {"mode": self.version_mode}
             if self.version_mode == "EMBEDDED":
@@ -259,6 +263,7 @@ class IntegrationManifest:
             mods.append(
                 ManifestMod(
                     provider=MAVEN,
+                    solder_slug=row["name"],
                     append_repository_to_slug=row["name"] == suffixed_slug,
                     repository_name=str(row["repository_name"]),
                     repository_url=str(row["repository_url"]),
@@ -398,6 +403,7 @@ class IntegrationManifest:
         append_repository = entry.get("append_repository_to_slug", False)
         if not isinstance(append_repository, bool):
             raise IntegrationManifestError('"append_repository_to_slug" must be true or false.')
+        solder_slug = validate_solder_slug(entry["solder_slug"]) if "solder_slug" in entry else None
         mapping = entry.get("minecraft", {})
         if not isinstance(mapping, dict):
             raise IntegrationManifestError('"minecraft" must be an object.')
@@ -411,6 +417,7 @@ class IntegrationManifest:
             repository_name=repository_name,
             repository_url=repository_url,
             append_repository_to_slug=append_repository,
+            solder_slug=solder_slug,
             group_id=group_id,
             artifact_id=artifact_id,
             classifier=classifier,
@@ -450,6 +457,7 @@ class IntegrationManifest:
                 entry.project_id,
                 user_id,
                 metadata=entry.metadata,
+                can_link_existing=can_link_existing,
             )
             return created
 
@@ -472,6 +480,10 @@ class IntegrationManifest:
             entry.extension,
         )
         if artifact:
+            if entry.solder_slug is not None and artifact.slug != entry.solder_slug:
+                raise IntegrationManifestError(
+                    f'These Maven coordinates already use the slug "{artifact.slug}".'
+                )
             if artifact.mod_id:
                 return False
             _, created = ModIntegration.import_project(
@@ -497,5 +509,6 @@ class IntegrationManifest:
             link=entry.link or "",
             side=entry.side or "BOTH",
             append_repository_to_slug=entry.append_repository_to_slug,
+            solder_slug=entry.solder_slug,
         )
         return created

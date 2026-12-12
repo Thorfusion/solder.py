@@ -94,6 +94,7 @@ class IntegrationManifestTests(unittest.TestCase):
             {"name": "GTNH", "url": "https://nexus.example/releases/"},
         )
         self.assertEqual(payload["mods"][1]["classifier"], "dev")
+        self.assertEqual(payload["mods"][1]["solder_slug"], "example-mod-gtnh")
         self.assertIs(payload["mods"][1]["append_repository_to_slug"], True)
         self.assertEqual(
             payload["mods"][1]["minecraft"],
@@ -195,10 +196,42 @@ class IntegrationManifestTests(unittest.TestCase):
 
         self.assertEqual(result.created, 1)
         self.assertEqual(result.errors, [])
+        self.assertFalse(import_project.call_args.kwargs["can_link_existing"])
         self.assertEqual(
             import_project.call_args.kwargs["metadata"]["description"],
             "Fast renderer",
         )
+
+    def test_renamed_maven_mod_round_trips_without_changing_its_slug(self):
+        connection = Mock()
+        connection.cursor.return_value.fetchall.return_value = [{
+            "name": "legacy_FAST", "pretty_name": "Fast Mod Reborn", "maven_title": "FastMod",
+            "integration_provider": "MAVEN", "maven_artifact_id": 7,
+            "repository_name": "GTNH", "repository_url": "https://nexus.example/releases/",
+            "group_id": "com.github.GTNewHorizons", "artifact_id": "FastMod",
+        }]
+        with patch("models.integration_manifest.Database.get_connection", return_value=connection):
+            manifest = IntegrationManifest.parse(IntegrationManifest.from_database().render())
+        self.assertEqual(manifest.mods[0].solder_slug, "legacy_FAST")
+        with (
+            patch("models.integration_manifest.MavenRepository.get_by_name",
+                  return_value=SimpleNamespace(id=4, base_url="https://nexus.example/releases/")),
+            patch("models.integration_manifest.MavenArtifact.get_by_coordinates", return_value=None) as lookup,
+            patch("models.integration_manifest.ModIntegration.configure_maven",
+                  return_value=(None, [], True)) as configure,
+        ):
+            result = manifest.import_all(7, can_link_existing=True)
+            self.assertEqual(result.created, 1)
+            self.assertEqual(configure.call_args.kwargs["solder_slug"], "legacy_FAST")
+            self.assertEqual(configure.call_args.kwargs["title"], "Fast Mod Reborn")
+            lookup.return_value = SimpleNamespace(slug="different", mod_id=1)
+            self.assertIn("different", manifest.import_all(7, can_link_existing=True).errors[0])
+            configure.assert_called_once()
+        for bad in ("../unsafe", "_solderpy", "", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(IntegrationManifestError, "solder_slug"):
+                payload = manifest.payload()
+                payload["mods"][0]["solder_slug"] = bad
+                IntegrationManifest.parse(upload(payload))
 
     def test_maven_import_creates_repository_and_artifact_from_coordinates(self):
         manifest = IntegrationManifest.parse(

@@ -21,6 +21,7 @@ from .compatibility import (
     version_is_compatible,
 )
 from .database import Database
+from .jar_destinations import JarDestinations
 from .mod import Mod, UploadVerificationError
 from .modversion import Modversion
 from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
@@ -848,6 +849,7 @@ class MCInstanceExport:
         )
         resources = []
         optionals = []
+        destinations = JarDestinations(MCInstanceExportError, optional_groups)
         written_paths = {
             "metadata.packconfig",
             "resources.packconfig",
@@ -907,6 +909,10 @@ class MCInstanceExport:
 
                     raw_hash = cls._normal_hash(package.jarmd5)
                     if modtype == "MOD" and raw_hash:
+                        destinations.add(
+                            package.installed_jar_filename or package.jar_filename,
+                            package.side, package.membership_id,
+                        )
                         resource_name = f"{package.name}"
                         resources.append(
                             cls._resource(
@@ -934,6 +940,7 @@ class MCInstanceExport:
                         local_repo_root,
                         public_repo_url,
                         written_paths,
+                        jar_destinations=destinations,
                     )
 
                 target.writestr("resources.packconfig", "\n".join(resources))
@@ -1107,6 +1114,7 @@ class MCInstanceExport:
         public_repo_url,
         written_paths,
         destination_prefixes=None,
+        jar_destinations=None,
     ):
         cls._validate_artifact_component(package.name, "mod slug")
         cls._validate_artifact_component(package.version, "mod version")
@@ -1153,6 +1161,12 @@ class MCInstanceExport:
                         relative = cls._safe_archive_path(
                             info.filename, package.pretty_name
                         )
+                        if (
+                            jar_destinations is not None and len(relative.parts) == 2
+                            and relative.parts[0].casefold() == "mods"
+                            and relative.suffix.casefold() == ".jar"
+                        ):
+                            jar_destinations.add(relative.name, package.side)
                         mode = (info.external_attr >> 16) & 0o170000
                         if mode == stat.S_IFLNK:
                             raise MCInstanceExportError(

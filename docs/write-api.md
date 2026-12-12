@@ -173,7 +173,9 @@ Authorization: Bearer 12|TOKEN_SECRET
 }
 ```
 
-New imports return `201`. Reusing the same release returns `200`. To preview
+New imports return `201`. Reusing a stored release returns `200`. Its preview
+reports `already_imported: true` with no planned imports unless you explicitly
+request new overrides. To preview
 the default dependency resolution, remove `resolve_dependencies` and add
 `"dry_run": true`. Review `dependencies` and `conflicts` before applying.
 A preview reads provider metadata without saving files or database changes.
@@ -191,8 +193,16 @@ a compatible local fork or skip it with `null`. Overrides apply recursively.
 ```
 
 Keep resolution enabled when using overrides. Unknown IDs and conflicting
-saved dependencies block the import. Replacements become saved Solder
-dependencies for the mod. Skipping a dependency does not remove a saved one.
+saved dependencies, including indirect dependencies, block the import.
+Replacements become saved Solder dependencies. Skipping a dependency
+does not remove a saved relationship.
+
+**Update All** and later imports reuse the mod's saved `dependency_overrides`
+and `installed_jar_filename`. Read them in `update_settings` on
+`GET /api/mod/{slug}/integration`. Omit either field to keep it. Send an
+empty object to reset the overrides or an empty filename to restore default
+naming on a new release. `resolve_dependencies: false` applies only to the
+current request. Disconnecting the project clears its update settings.
 
 For new Maven and Modrinth imports, `"installed_jar_filename": "+unimixins.jar"`
 installs `mods/+unimixins.jar` inside the ZIP and uses that name for downloader

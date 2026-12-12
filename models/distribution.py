@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from .repository_url import artifact_url
 
 from .database import Database
+from .jar_destinations import JarDestinations
 from .modpack import Modpack
 from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 
@@ -405,6 +406,7 @@ class PackwizExport:
         lines = ['hash-format = "sha256"']
         excluded = 0
         seen_slugs = set()
+        destinations = JarDestinations(DistributionExportError)
         for package in packages:
             if not package.jar_ready:
                 excluded += 1
@@ -414,6 +416,7 @@ class PackwizExport:
                     "The build contains more than one version of a mod."
                 )
             seen_slugs.add(package.mod_slug)
+            destinations.add(package.installed_jar_filename or package.jar_filename, package.side)
             metadata = cls.mod_toml(
                 package,
                 public_repo_url,
@@ -492,6 +495,7 @@ class FileDirectorExport:
 
         ordered_packages = sorted(enumerate(packages), key=package_order)
         entries = []
+        destinations = JarDestinations(DistributionExportError, optional_groups)
         for _index, package in ordered_packages:
             grouped = grouped_items.get(getattr(package, "membership_id", None))
             optional_state = int(
@@ -503,6 +507,7 @@ class FileDirectorExport:
                 continue
             if package.jar_ready:
                 filename = package.jar_filename
+                destinations.add(package.installed_jar_filename or filename, package.side, package.membership_id)
                 native_file = native_files.get(package.integration_version_id)
                 entry = {
                     "url": (

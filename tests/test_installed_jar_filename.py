@@ -1,3 +1,4 @@
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -13,16 +14,39 @@ from tests.environment import configure_test_environment
 configure_test_environment()
 
 from models.bootstrap_manifest import BootstrapManifest  # noqa: E402
-from models.distribution import FileDirectorExport, PackwizExport  # noqa: E402
+from models.distribution import DistributionExportError, FileDirectorExport, PackwizExport  # noqa: E402
 from models.integration import (  # noqa: E402
     MAVEN, MODRINTH, ExternalVersion, IntegrationError, ModIntegration,
 )
-from models.mcinstance import MCInstanceExport, MCInstancePackage  # noqa: E402
+from models.mcinstance import MCInstanceExport, MCInstanceExportError, MCInstancePackage  # noqa: E402
 from models.modversion import Modversion  # noqa: E402
 from models.platform_export import NativeModrinthFile, PlatformPackExport  # noqa: E402
 
 
 class InstalledJarFilenameTests(unittest.TestCase):
+    def test_downloader_collisions_are_checked_per_install_side(self):
+        base = "https://cdn.example.test/mods/"
+        build = SimpleNamespace(
+            minecraft="1.7.10", modloader="FORGE", forge="10.13.4",
+            modpack_name="Pack", modpack_slug="pack", version="1.0",
+        )
+        first = MCInstancePackage(
+            1, "first", "First", "", "1", "0" * 32, "a" * 32, "CLIENT", "MOD", False,
+            installed_jar_filename="SECOND-1.jar", membership_id=1,
+        )
+        second = MCInstancePackage(
+            2, "second", "Second", "", "1", "0" * 32, "b" * 32, "BOTH", "MOD", False,
+            membership_id=2,
+        )
+        for renderer in (PackwizExport.index_toml, FileDirectorExport.bundle):
+            with self.subTest(renderer=renderer.__name__):
+                with self.assertRaisesRegex(DistributionExportError, "installed JAR filename"):
+                    renderer([first, second], base)
+                renderer([first, replace(second, side="SERVER")], base)
+        with self.assertRaisesRegex(MCInstanceExportError, "installed JAR filename"):
+            MCInstanceExport.render(build, [first, second], base)
+        MCInstanceExport.render(build, [first, replace(second, side="SERVER")], base).close()
+
     def test_provider_import_preserves_the_repository_key_and_changes_the_zip_entry(self):
         jar = io.BytesIO()
         with zipfile.ZipFile(jar, "w") as archive:
@@ -48,6 +72,9 @@ class InstalledJarFilenameTests(unittest.TestCase):
             connection = Mock()
             cursor = connection.cursor.return_value
             cursor.lastrowid = 13
+            cursor.fetchone.return_value = dict(
+                name=mod.name, integration_provider=source, integration_project_id="PROJECT"
+            )
             bucket = Mock()
             with (
                 self.subTest(source=source),

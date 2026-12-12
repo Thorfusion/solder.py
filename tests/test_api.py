@@ -300,6 +300,18 @@ class ApiTests(unittest.TestCase):
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
+    def test_technic_rejects_a_custom_jar_colliding_with_a_generated_filename(self, get_modpack):
+        build = get_modpack.return_value.get_build_api.return_value
+        build.get_modversions_api.return_value = [
+            SimpleNamespace(modname="helper", modtype="MOD", version="2", jarmd5="a" * 32),
+            SimpleNamespace(modname="other", modtype="MOD", version="1",
+                            installed_jar_filename="HELPER-2.jar"),
+        ]
+        response = self.client.get("/api/modpack/stable/42")
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("JAR filename", response.get_json()["error"])
+
+    @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
     def test_build_manifest_contains_download_information(
         self, _get_key, get_modpack
@@ -356,7 +368,7 @@ class ApiTests(unittest.TestCase):
             "42", cid="client-123", api_key=False
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=False
+            target="client", include_optional=False, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -684,7 +696,7 @@ class ApiTests(unittest.TestCase):
             ],
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=True
+            target="client", include_optional=True, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -711,7 +723,7 @@ class ApiTests(unittest.TestCase):
             "1.20.1-beta-2", cid="client-123", api_key=False
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=False
+            target="client", include_optional=False, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -782,7 +794,7 @@ class ApiTests(unittest.TestCase):
             response.headers["ETag"], f'"{payload["manifest_hash"]}"'
         )
         build.get_modversions_api.assert_called_once_with(
-            target="server", include_optional=True
+            target="server", include_optional=True, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")

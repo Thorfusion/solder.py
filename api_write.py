@@ -36,6 +36,7 @@ from models.compatibility import (
 )
 from models.integration import (
     IntegrationError,
+    IntegrationLinkPermissionError,
     MAVEN,
     MODRINTH,
     ModIntegration,
@@ -57,9 +58,10 @@ from models.maven import (
 )
 from models.mcinstance import MCInstanceExportError, MCInstanceJar
 from models.mod import Mod, normalize_modtype
-from models.mod_dependency import ModDependency
+from models.mod_dependency import DependencyError, ModDependency
+from models.mod_integration_settings import IntegrationChangedError, ModIntegrationSettings
 from models.mod_files import ModFiles
-from models.modversion import ModDeletionError, Modversion
+from models.modversion import MissingDependencyVersionError, ModDeletionError, Modversion
 from models.write_api import WriteApiProblem, WriteApiStore
 
 
@@ -389,6 +391,9 @@ def handle_write_problem(error):
 
 
 @write_api_blueprint.errorhandler(IntegrationError)
+@write_api_blueprint.errorhandler(IntegrationChangedError)
+@write_api_blueprint.errorhandler(DependencyError)
+@write_api_blueprint.errorhandler(MissingDependencyVersionError)
 @write_api_blueprint.errorhandler(IntegrationManifestError)
 @write_api_blueprint.errorhandler(MCInstanceExportError)
 @write_api_blueprint.errorhandler(MavenError)
@@ -541,8 +546,8 @@ def _release_options(data):
         _validation("installed_jar_filename", str(error))
     return {
         "resolve_dependencies": resolve,
-        "dependency_overrides": overrides,
-        "installed_jar_filename": filename,
+        "dependency_overrides": overrides if "dependency_overrides" in data else None,
+        "installed_jar_filename": (filename or "") if "installed_jar_filename" in data else None,
     }
 
 
@@ -1238,6 +1243,11 @@ def integration_metadata(slug, version=None):
         }
         versions.append(item)
     result = {"mod": _mod_json(mod)}
+    settings = ModIntegrationSettings.from_row(mod)
+    result["update_settings"] = {
+        "installed_jar_filename": settings.installed_jar_filename,
+        "dependency_overrides": settings.dependency_overrides,
+    }
     if version is None:
         result["versions"] = versions
     else:
@@ -1302,7 +1312,7 @@ def _library_release(slug, options, *, dry_run):
     user_id = g.write_principal.user_id
     if dry_run:
         plan = ModIntegration.preview_for_management(mod, user_id=user_id, **options)
-        return dict(plan, dry_run=True, installed_jar_filename=options["installed_jar_filename"]), 200
+        return dict(plan, dry_run=True), 200
     result = ModIntegration.materialize_for_management(
         mod, user_id=user_id, upload_folder=UPLOAD_FOLDER,
         r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET, **options,
@@ -1349,7 +1359,8 @@ def batch_library_versions():
     for slug, options in releases:
         try:
             result, status = _library_release(slug, options, dry_run=dry_run)
-        except (ApiRequestProblem, WriteApiProblem, IntegrationError, MavenError, MCInstanceExportError) as error:
+        except (ApiRequestProblem, WriteApiProblem, IntegrationError, IntegrationChangedError,
+                MavenError, MCInstanceExportError) as error:
             result = {"error": getattr(error, "error", str(error))}
             status = getattr(error, "status", 422)
         except (OSError, BotoCoreError, ClientError, IntegrityError):
@@ -1387,9 +1398,13 @@ def search_modrinth():
 def import_modrinth_mod():
     _permission("mods_create")
     project_id = _string(_payload(), "project_id", required=True, maximum=64)
-    mod, created = ModIntegration.import_project(
-        MODRINTH, external_id(project_id), g.write_principal.user_id
-    )
+    try:
+        mod, created = ModIntegration.import_project(
+            MODRINTH, external_id(project_id), g.write_principal.user_id,
+            can_link_existing=g.write_principal.allows("mods_manage"),
+        )
+    except IntegrationLinkPermissionError as error:
+        raise ApiRequestProblem(str(error), 403) from error
     row = WriteApiStore.get_mod(mod.name)
     return _written(_mod_json(row), 201 if created else 200)
 

@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 from pathlib import Path
@@ -556,6 +557,8 @@ class MaterializationTests(unittest.TestCase):
             "zCFNaupz",
             7,
             http=None,
+            can_link_existing=True,
+            _bootstrap=True,
             _change_context=ANY,
         )
         set_modtypes.assert_called_once()
@@ -579,6 +582,7 @@ class MaterializationTests(unittest.TestCase):
             name="example-mod",
             pretty_name="Local Example Mod",
             side="BOTH",
+            modtype="MOD",
             integration_provider=None,
             integration_project_id=None,
         )
@@ -602,12 +606,12 @@ class MaterializationTests(unittest.TestCase):
             patch("models.integration.Mod.new") as new,
         ):
             mod, created = ModIntegration.import_project(
-                MODRINTH, "PROJECT", 7, _change_context=context
+                MODRINTH, "PROJECT", 7, _change_context=context, can_link_existing=True
             )
 
         self.assertIs(mod, linked)
         self.assertFalse(created)
-        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="CLIENT")
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="CLIENT", expected_modtype="MOD")
         new.assert_not_called()
 
         # A failed dependency import must restore the manual mod's original side.
@@ -623,7 +627,7 @@ class MaterializationTests(unittest.TestCase):
             {"id": "PROJECT", "slug": "example-mod", "environment": ["client_only"]}
         )
         existing = SimpleNamespace(
-            id=9, side="BOTH", integration_provider=None, integration_project_id=None
+            id=9, side="BOTH", modtype="MOD", integration_provider=None, integration_project_id=None
         )
         with (
             patch("models.integration.provider_for_user") as provider,
@@ -632,9 +636,34 @@ class MaterializationTests(unittest.TestCase):
             patch("models.integration.Mod.link_integration", return_value=existing) as link,
         ):
             provider.return_value.get_project.return_value = project
-            ModIntegration.import_project(MODRINTH, "PROJECT", 7, metadata={"side": "SERVER"})
+            ModIntegration.import_project(
+                MODRINTH, "PROJECT", 7, metadata={"side": "SERVER"}, can_link_existing=True
+            )
             ModIntegration.import_project(MODRINTH, "PROJECT", 7)
-        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="SERVER")
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="SERVER", expected_modtype="MOD")
+
+    def test_bootstrap_setup_only_links_mod_and_bootstrap_entries(self):
+        project = ExternalProject(MODRINTH, "LOADER", "loader", "Loader", "", "CI", "")
+        local = SimpleNamespace(
+            id=7, side="BOTH", modtype="BOOTSTRAP", integration_provider=None,
+            integration_project_id=None,
+        )
+        with (
+            patch("models.integration.provider_for_user") as provider,
+            patch("models.integration.Mod.get_by_integration", return_value=None),
+            patch("models.integration.Mod.get_by_name_api", return_value=local),
+            patch("models.integration.Mod.link_integration", return_value=local) as link,
+            patch("models.integration.Mod.set_modtypes"),
+        ):
+            provider.return_value.get_project.return_value = project
+            with self.assertRaisesRegex(IntegrationError, "Only MOD"):
+                ModIntegration.import_project(MODRINTH, "LOADER", 1, can_link_existing=True)
+            ModIntegration.ensure_bootstrap_projects(("LOADER",), 1)
+            self.assertEqual(link.call_args.kwargs["expected_modtype"], "BOOTSTRAP")
+            local.modtype = "CONFIG"
+            with self.assertRaisesRegex(IntegrationError, "Only MOD"):
+                ModIntegration.ensure_bootstrap_projects(("LOADER",), 1)
+            link.assert_called_once()
 
     def test_import_does_not_replace_another_slug_integration(self):
         project = ExternalProject(
@@ -861,6 +890,7 @@ class MaterializationTests(unittest.TestCase):
             "DEPPROJ1",
             7,
             http=provider.http,
+            can_link_existing=True,
             _change_context=import_project.call_args.kwargs["_change_context"],
         )
         provider.get_version_by_id.assert_called_once_with(
@@ -1118,6 +1148,68 @@ class ImportRollbackTests(unittest.TestCase):
         self.assertEqual(self.archive.read_bytes(), b"old zip")
         self.assertFalse(self.jar.exists())
         self.create.assert_not_called()
+
+    def test_reimport_reuses_verified_bytes_and_hashes_the_retained_zip(self):
+        self.jar.write_bytes(b"jar")
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            entry = zipfile.ZipInfo("mods/" + self.jar.name, date_time=(2001, 1, 1, 0, 0, 0))
+            archive.writestr(entry, b"jar", compress_type=zipfile.ZIP_DEFLATED)
+        original = self.archive.read_bytes()
+        self.materialize(MAVEN)
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.create.call_args.args[3], hashlib.md5(original, usedforsecurity=False).hexdigest())
+        self.assertEqual(self.create.call_args.args[4], len(original))
+        self.create.side_effect = RuntimeError("insert failed")
+        with self.assertRaisesRegex(RuntimeError, "insert failed"):
+            self.materialize()
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.jar.read_bytes(), b"jar")
+
+    def test_retained_zip_requires_matching_install_path_and_contents(self):
+        self.jar.write_bytes(b"jar")
+        for name, content in (("mods/renamed.jar", b"jar"), ("mods/" + self.jar.name, b"bad")):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(self.archive, "w") as archive:
+                    archive.writestr(name, content)
+                original = self.archive.read_bytes()
+                with self.assertRaisesRegex(IntegrationError, "already exists"):
+                    self.materialize()
+                self.assertEqual(self.archive.read_bytes(), original)
+                self.assertEqual(self.jar.read_bytes(), b"jar")
+        self.create.assert_not_called()
+
+    def test_reimport_github_uses_retained_archive_metadata(self):
+        def package(_, path):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("config/a.cfg", b"value")
+
+        self.provider.build_config_package.side_effect = package
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("config/a.cfg"), b"value")
+        original = self.archive.read_bytes()
+        self.materialize(GITHUB)
+        self.assertEqual(self.create.call_args.args[3], hashlib.md5(original, usedforsecurity=False).hexdigest())
+        self.assertEqual(self.archive.read_bytes(), original)
+
+    def test_non_linking_volume_copies_exclusively_and_rolls_back_incomplete_files(self):
+        with patch("models.integration.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            with patch("models.integration.shutil.copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    self.materialize()
+                self.assertEqual(list(self.folder.iterdir()), [])
+            self.create.side_effect = RuntimeError("insert failed")
+            with self.assertRaisesRegex(RuntimeError, "insert failed"):
+                self.materialize()
+            self.assertEqual(list(self.folder.iterdir()), [])
+            self.create.side_effect = None
+            self.materialize()
+            self.assertEqual(self.jar.read_bytes(), b"jar")
+            with zipfile.ZipFile(self.archive) as archive:
+                self.assertEqual(archive.read("mods/" + self.jar.name), b"jar")
+            self.jar.write_bytes(b"different")
+            with self.assertRaisesRegex(IntegrationError, "already exists"):
+                self.materialize()
+            self.assertEqual(self.jar.read_bytes(), b"different")
 
     def test_database_failure_does_not_delete_an_overwritten_bucket_key(self):
         bucket = Mock()

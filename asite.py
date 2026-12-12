@@ -544,7 +544,7 @@ def newmodversion(id):
                 UPLOAD_FOLDER,
                 r2_client=R2 if R2_BUCKET else None,
                 r2_bucket=R2_BUCKET,
-                installed_jar_filename=request.form.get("installed_jar_filename") or None,
+                installed_jar_filename=request.form.get("installed_jar_filename"),
             )
         except IntegrationError as error:
             flash(str(error), "error")
@@ -568,7 +568,7 @@ def newmodversion(id):
             common_arguments = (
                 mod,
                 request.form.get("github_minecraft"),
-                request.form.get("github_modloader"),
+                ",".join(request.form.getlist("github_modloader")) or None,
             )
             common_keywords = {
                 "r2_client": R2 if R2_BUCKET else None,
@@ -680,7 +680,7 @@ def newmodversion(id):
             return redirect(url_for("asite.modversion", id=id))
         try:
             added_dependencies = Modversion.add_modversion_to_selected_build(request.form["addtoselbuild_id"], id, "0", "1", "0")
-        except (IncompatibleModVersionError, MissingDependencyVersionError) as error:
+        except (IncompatibleModVersionError, MissingDependencyVersionError, DependencyError) as error:
             flash(str(error), "error")
             return redirect(url_for("asite.modversion", id=id))
         message = "added to marked build " + id
@@ -790,9 +790,10 @@ def integrations():
         try:
             if "import_project" in request.form:
                 mod, created = ModIntegration.import_project(
-                    request.form.get("provider"),
+                    MODRINTH,
                     request.form.get("project_id"),
                     user_id,
+                    can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage", quiet=True)),
                 )
                 if created:
                     flash(f"added {mod.pretty_name} to the mod library", "success")
@@ -931,7 +932,7 @@ def import_integration_manifest():
                 )
         result = manifest.import_all(
             Session.get_user_id(session["token"]),
-            can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage")),
+            can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage", quiet=True)),
         )
     except IntegrationManifestError as error:
         flash(str(error), "error")
@@ -1822,9 +1823,11 @@ def modpackbuild(id):
                             "provider update failed"
                         )
 
-            updated = Build_modversion.update_all_compatible(
-                id, preferred_versions
-            )
+            try:
+                updated = Build_modversion.update_all_compatible(id, preferred_versions)
+            except (DependencyError, MissingDependencyVersionError) as error:
+                integration_errors.append(str(error))
+                updated = 0
             if updated:
                 flash(f"updated {updated} mod(s)", "success")
             elif not integration_errors:

@@ -12,10 +12,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import stat
 import tempfile
 from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse
 import zipfile
+import zlib
 
 from botocore.exceptions import BotoCoreError, ClientError
 import requests
@@ -29,7 +32,7 @@ from .compatibility import (
     normalize_modloaders,
     version_is_compatible,
 )
-from .database import Database
+from .database import Database, transaction
 from .github_config import (
     GitHubClient,
     GitHubConfigError,
@@ -50,6 +53,7 @@ from .maven import (
 )
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
+from .mod_integration_settings import IntegrationChangedError, ModIntegrationSettings
 from .modversion import Modversion
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
@@ -80,6 +84,10 @@ class IntegrationError(ValueError):
     """Raised when a provider operation cannot safely be completed."""
 
 
+class IntegrationLinkPermissionError(IntegrationError):
+    """Importing a new project cannot authorize changes to an existing mod."""
+
+
 class _ImportArtifacts:
     """Track only repository files created by this import for rollback."""
 
@@ -87,17 +95,61 @@ class _ImportArtifacts:
         self.files = []
         self.keys = []
 
-    def publish(self, staged, destination):
-        # Staging is on the same volume. Never replace an untracked local
-        # artifact or another worker's in-flight version.
-        metadata = staged.stat()
+    @staticmethod
+    def _same_bytes(expected, existing):
+        while chunk := expected.read(1024 * 1024):
+            if chunk != existing.read(len(chunk)):
+                return False
+        return not existing.read(1)
+
+    @classmethod
+    def _matches(cls, staged, destination):
+        """Accept a retained artifact only when it matches this verified import."""
         try:
-            os.link(staged, destination)
+            if not stat.S_ISREG(destination.lstat().st_mode):
+                return False
+            if staged.suffix != ".zip":
+                with staged.open("rb") as expected, destination.open("rb") as existing:
+                    return cls._same_bytes(expected, existing)
+
+            # Repackaging the same JAR can change the ZIP timestamp. Compare
+            # the actual entries and bytes, including the requested install path.
+            with zipfile.ZipFile(staged) as expected, zipfile.ZipFile(destination) as existing:
+                if expected.namelist() != existing.namelist():
+                    return False
+                for new, old in zip(expected.infolist(), existing.infolist()):
+                    if (
+                        old.orig_filename != new.orig_filename
+                        or old.file_size != new.file_size or old.CRC != new.CRC
+                        or stat.S_ISLNK(old.external_attr >> 16)
+                    ):
+                        return False
+                    with expected.open(new) as source, existing.open(old) as retained:
+                        if not cls._same_bytes(source, retained):
+                            return False
+                return True
+        except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error):
+            return False
+
+    def publish(self, staged, destination):
+        try:
+            try:
+                os.link(staged, destination)
+            except FileExistsError:
+                raise
+            except (OSError, NotImplementedError):
+                # Some mounted volumes cannot create hard links. Exclusive
+                # creation preserves the no-overwrite guarantee on these too.
+                with staged.open("rb") as source, destination.open("xb") as target:
+                    self.files.append((destination, os.fstat(target.fileno())))
+                    shutil.copyfileobj(source, target)
+            else:
+                self.files.append((destination, staged.stat()))
         except FileExistsError as error:
-            raise IntegrationError(
-                f'A repository file named "{destination.name}" already exists.'
-            ) from error
-        self.files.append((destination, metadata))
+            if not self._matches(staged, destination):
+                raise IntegrationError(
+                    f'A different repository file named "{destination.name}" already exists.'
+                ) from error
 
     def upload(self, client, bucket, path, content_type):
         key = f"mods/{path.parent.name}/{path.name}"
@@ -1151,6 +1203,7 @@ class ModIntegration:
         metadata=None,
         target_mod_id=None,
         can_link_existing=False,
+        _bootstrap=False,
         _change_context=None,
     ):
         provider_name = normalize_provider(provider_name)
@@ -1208,12 +1261,22 @@ class ModIntegration:
                         raise MavenLinkPermissionError()
                     if existing_slug.modtype != "MOD":
                         raise MavenConflict("Only MOD entries can be linked to Maven.")
+                else:
+                    if not can_link_existing:
+                        raise IntegrationLinkPermissionError(
+                            "Mod management permission is required to link an existing mod."
+                        )
+                    if existing_slug.modtype != "MOD" and not (
+                        _bootstrap and existing_slug.modtype == "BOOTSTRAP"
+                    ):
+                        raise IntegrationError("Only MOD entries can be linked to Modrinth.")
                 try:
                     linked = Mod.link_integration(
                         existing_slug.id,
                         project.provider,
                         project.project_id,
                         side=side if project.provider == MODRINTH else None,
+                        expected_modtype=existing_slug.modtype,
                     )
                 except DuplicateModError as error:
                     mapped = Mod.get_by_integration(
@@ -1302,6 +1365,8 @@ class ModIntegration:
                         project_id,
                         user_id,
                         http=http,
+                        can_link_existing=True,
+                        _bootstrap=True,
                         _change_context=change_context,
                     )
                     created += int(was_created)
@@ -1433,6 +1498,24 @@ class ModIntegration:
             if version.version_id not in imported
         ]
 
+    @staticmethod
+    def _import_compatibility(minecraft, modloader):
+        try:
+            minecraft = normalize_minecraft_versions(minecraft)
+            minecraft_version_storage(minecraft)
+            modloader = normalize_modloaders(modloader)
+        except ValueError as error:
+            raise IntegrationError(str(error)) from error
+        if not minecraft:
+            raise IntegrationError(
+                "Select at least one Minecraft version for the upstream version."
+            )
+        lookup = SimpleNamespace(
+            minecraft=minecraft.split(",", 1)[0],
+            modloader=modloader.split(",", 1)[0] if modloader else None,
+        )
+        return lookup, minecraft, modloader
+
     @classmethod
     def materialize_for_management(
         cls,
@@ -1451,26 +1534,10 @@ class ModIntegration:
         dependency_overrides=None,
         _preview=False,
     ):
-        try:
-            minecraft = normalize_minecraft_versions(minecraft)
-            minecraft_version_storage(minecraft)
-            modloader = normalize_modloaders(modloader)
-        except ValueError as error:
-            raise IntegrationError(str(error)) from error
-        if not minecraft:
-            raise IntegrationError(
-                "Select at least one Minecraft version for the upstream version."
-            )
-        primary_minecraft = minecraft.split(",", 1)[0]
-        primary_modloader = (
-            modloader.split(",", 1)[0] if modloader else None
-        )
+        build, minecraft, modloader = cls._import_compatibility(minecraft, modloader)
         return cls.materialize(
             mod,
-            SimpleNamespace(
-                minecraft=primary_minecraft,
-                modloader=primary_modloader,
-            ),
+            build,
             integration_version_id,
             user_id,
             upload_folder,
@@ -1529,6 +1596,8 @@ class ModIntegration:
         *,
         r2_client=None,
         r2_bucket=None,
+        stored_minecraft=None,
+        stored_modloader=None,
     ):
         if str(mod.modtype or "").upper() != "CONFIG":
             raise IntegrationError(
@@ -1539,7 +1608,11 @@ class ModIntegration:
             raise IntegrationError(
                 "The selected config version does not support this modloader."
             )
-        version_name = cls._local_version(mod, external, build.minecraft)
+        # A GitHub tag has no upstream compatibility restrictions. The user
+        # can assign several versions and loaders to the same config ZIP.
+        stored_minecraft = stored_minecraft or build.minecraft
+        version_minecraft, _ = minecraft_version_storage(stored_minecraft)
+        version_name = cls._local_version(mod, external, version_minecraft)
         destination_folder = Path(upload_folder, mod.name)
         destination_folder.mkdir(parents=True, exist_ok=True)
         zip_filename = f"{mod.name}-{version_name}.zip"
@@ -1551,9 +1624,9 @@ class ModIntegration:
             ) as staging_directory:
                 staged_zip = Path(staging_directory, zip_filename)
                 provider.build_config_package(external, staged_zip)
-                package_md5 = Mod.file_md5(staged_zip)
-                package_size = staged_zip.stat().st_size
                 artifacts.publish(staged_zip, final_zip)
+                package_md5 = Mod.file_md5(final_zip)
+                package_size = final_zip.stat().st_size
 
             if r2_client is not None and r2_bucket:
                 artifacts.upload(r2_client, r2_bucket, final_zip, "application/zip")
@@ -1561,16 +1634,20 @@ class ModIntegration:
             version = Modversion.new(
                 mod.id,
                 version_name,
-                build.minecraft,
+                stored_minecraft,
                 package_md5,
                 package_size,
                 "0",
                 "0",
                 "0",
-                modloader=selected_loader,
+                modloader=stored_modloader or selected_loader,
                 integration_version_id=external.version_id,
+                integration_mod=mod,
             )
             return MaterializedVersion(version, True)
+        except IntegrationChangedError:
+            artifacts.rollback(r2_client, r2_bucket)
+            raise
         except Exception:
             raced = Modversion.get_by_integration(mod.id, external.version_id)
             if raced:
@@ -1599,39 +1676,18 @@ class ModIntegration:
             raise IntegrationError(
                 "The managed mod slug contains unsafe filename characters."
             )
-        minecraft = str(minecraft or "").strip()
-        if not minecraft or len(minecraft) > 255:
-            raise IntegrationError("Enter the Minecraft version for this config package.")
-        try:
-            minecraft_version_storage(minecraft)
-        except ValueError as error:
-            raise IntegrationError(str(error)) from error
+        build, minecraft, modloader = cls._import_compatibility(minecraft, modloader)
         provider = provider_for_user(GITHUB, user_id, http=http)
         external = provider.resolve_ref(
             mod.integration_project_id,
             ref,
             version,
-            minecraft,
-            modloader,
+            build.minecraft,
+            build.modloader,
         )
         existing = Modversion.get_by_integration(mod.id, external.version_id)
         if existing:
-            if mod.integration_provider == MODRINTH:
-                provider._validate_download_url(external.download_url)
-                Modversion.store_download_source(
-                    existing.id,
-                    cls._modrinth_download_source(
-                        external,
-                        md5=existing.jarmd5,
-                        filesize=existing.jarfilesize,
-                    ),
-                )
             return MaterializedVersion(existing, False)
-        build = type(
-            "GitHubConfigBuild",
-            (),
-            {"minecraft": minecraft, "modloader": normalize_modloader(modloader)},
-        )()
         return cls._materialize_github_config(
             mod,
             build,
@@ -1640,6 +1696,8 @@ class ModIntegration:
             upload_folder,
             r2_client=r2_client,
             r2_bucket=r2_bucket,
+            stored_minecraft=minecraft,
+            stored_modloader=modloader,
         )
 
     @classmethod
@@ -1657,16 +1715,12 @@ class ModIntegration:
     ):
         if mod is None or mod.integration_provider != GITHUB:
             raise IntegrationError("This CONFIG mod is not linked to GitHub.")
-        minecraft = str(minecraft or "").strip()
-        if not minecraft or len(minecraft) > 255:
-            raise IntegrationError("Enter the Minecraft version for this config package.")
-        try:
-            minecraft_version_storage(minecraft)
-        except ValueError as error:
-            raise IntegrationError(str(error)) from error
+        if not mod.name or secure_filename(mod.name) != mod.name:
+            raise IntegrationError("The managed mod slug contains unsafe filename characters.")
+        build, minecraft, modloader = cls._import_compatibility(minecraft, modloader)
         provider = provider_for_user(GITHUB, user_id, http=http)
         versions = provider.list_versions(
-            mod.integration_project_id, minecraft, modloader
+            mod.integration_project_id, build.minecraft, build.modloader
         )
         if not versions:
             raise IntegrationError("This GitHub repository has no tags to import.")
@@ -1674,11 +1728,6 @@ class ModIntegration:
         existing = Modversion.get_by_integration(mod.id, external.version_id)
         if existing:
             return MaterializedVersion(existing, False)
-        build = type(
-            "GitHubConfigBuild",
-            (),
-            {"minecraft": minecraft, "modloader": normalize_modloader(modloader)},
-        )()
         return cls._materialize_github_config(
             mod,
             build,
@@ -1687,6 +1736,8 @@ class ModIntegration:
             upload_folder,
             r2_client=r2_client,
             r2_bucket=r2_bucket,
+            stored_minecraft=minecraft,
+            stored_modloader=modloader,
         )
 
     @classmethod
@@ -1703,6 +1754,8 @@ class ModIntegration:
         local = Mod.get_by_name_api(slug)
         if local and (local.integration_provider or local.integration_project_id):
             raise IntegrationError(f'The local mod slug "{slug}" already belongs to another integration.')
+        if local and local.modtype != "MOD":
+            raise IntegrationError(f'Only MOD entries can be linked to Modrinth. Check "{slug}".')
         return SimpleNamespace(
             id=local.id if local else None, name=slug, pretty_name=project.title,
             integration_provider=MODRINTH, integration_project_id=project_id,
@@ -1776,6 +1829,12 @@ class ModIntegration:
             }
         preview = dependency_context.get("preview")
         overrides = dependency_context.get("overrides", {})
+        # A mod may also be upgraded as a dependency of another project.
+        # Apply the saved rules for this branch without affecting siblings.
+        for ancestor in dependency_path[1:]:
+            settings = getattr(dependency_context["mods"][ancestor], "integration_settings", None)
+            if settings and settings.dependency_overrides:
+                overrides = settings.dependency_overrides | overrides
         dependencies = {}
         for dependency in external.dependencies:
             version_id = (
@@ -1827,7 +1886,6 @@ class ModIntegration:
             modloader=selected_loader,
         )
         imported_dependencies = []
-        declared = None
         for project_id, dependency_data in dependencies.items():
             version_id, resolved_version = dependency_data
             if preview is not None:
@@ -1856,16 +1914,6 @@ class ModIntegration:
                     imported_dependencies.append(replacement)
                 if preview is not None:
                     entry.update(action="replace" if replacement else "skip", mod_slug=slug)
-                    if declared is None:
-                        declared = {
-                            row["id"] for row in ModDependency.get_by_mod_api(mod.id)
-                        } if mod.id else set()
-                    original = Mod.get_by_integration(MODRINTH, project_id) if declared else None
-                    if original and original.id in declared and original.id != getattr(replacement, "id", None):
-                        preview["conflicts"].append(
-                            f'"{mod.name}" still requires "{original.name}". '
-                            "Remove that Solder dependency before overriding it."
-                        )
                 continue
             if project_id in dependency_path:
                 chain = " -> ".join((*dependency_path, project_id))
@@ -1899,6 +1947,7 @@ class ModIntegration:
                     else:
                         dependency_mod, _created = cls.import_project(
                             MODRINTH, project_id, user_id, http=provider.http,
+                            can_link_existing=True,
                             _change_context=dependency_context,
                         )
                     mods[project_id] = dependency_mod
@@ -2100,8 +2149,10 @@ class ModIntegration:
         )
         if not isinstance(resolve_dependencies, bool):
             raise IntegrationError("resolve_dependencies must be true or false.")
+        saved = getattr(mod, "integration_settings", None) or ModIntegrationSettings()
+        explicit_overrides = dependency_overrides is not None
         if dependency_overrides is None:
-            dependency_overrides = {}
+            dependency_overrides = saved.dependency_overrides if root_graph and resolve_dependencies else {}
         if (
             not isinstance(dependency_overrides, dict)
             or len(dependency_overrides) > MAX_MODRINTH_DEPENDENCY_PROJECTS
@@ -2118,6 +2169,7 @@ class ModIntegration:
             _dependency_context = {
                 "resolve": resolve_dependencies,
                 "overrides": dependency_overrides,
+                "explicit_overrides": explicit_overrides,
                 "replacements": {},
                 "externals": {},
                 "mods": {},
@@ -2135,7 +2187,7 @@ class ModIntegration:
             _dependency_context["preview"] = plan
             _dependency_context["reused"] = set()
             _dependency_context["projects"] = {}
-            cls._materialize(
+            reused = cls._materialize(
                 mod, build, integration_version_id, user_id, None, http=http,
                 installed_jar_filename=installed_jar_filename,
                 _provider=_provider, _external=_external, _dependency_context=_dependency_context,
@@ -2144,10 +2196,22 @@ class ModIntegration:
             unknown = dependency_overrides.keys() - {
                 item["project_id"] for item in plan["dependencies"]
             }
-            if unknown:
+            if unknown and explicit_overrides:
                 raise IntegrationError("Unknown dependency project IDs: " + ", ".join(sorted(unknown)))
+            if dependency_overrides and not reused:
+                # The build editor also walks previously declared edges, even
+                # those attached to a local replacement or a nested dependency.
+                roots = {
+                    item.id for group in ("mods", "replacements")
+                    for item in _dependency_context[group].values() if item and item.id
+                }
+                plan["conflicts"].extend(
+                    ModDependency.conflicts(ModDependency.graph(), roots, dependency_overrides)
+                )
             if _preview:
                 return plan
+            if reused:
+                return reused
             if plan["conflicts"]:
                 raise IntegrationError(" ".join(plan["conflicts"]))
             del _dependency_context["preview"]
@@ -2213,6 +2277,7 @@ class ModIntegration:
     ):
         if not mod.integration_provider or not mod.integration_project_id:
             raise IntegrationError("This mod is not managed by an integration.")
+        inherit_filename = installed_jar_filename is None
         try:
             installed_jar_filename = Modversion.normalize_installed_jar_filename(installed_jar_filename)
         except ValueError as error:
@@ -2226,11 +2291,30 @@ class ModIntegration:
 
         preview = (_dependency_context or {}).get("preview")
         existing = Modversion.get_by_integration(mod.id, integration_version_id) if mod.id else None
+        saved = getattr(mod, "integration_settings", None) or ModIntegrationSettings()
+        if inherit_filename and not existing:
+            installed_jar_filename = saved.installed_jar_filename
         if existing and installed_jar_filename and installed_jar_filename != (
             getattr(existing, "installed_jar_filename", None) or f"{mod.name}-{existing.version}.jar"
         ):
             raise IntegrationError("This version is already stored with a different installed JAR filename.")
-        if existing and _external is None and preview is None:
+        if preview is not None and not _dependency_path:
+            preview["installed_jar_filename"] = (
+                getattr(existing, "installed_jar_filename", None) if existing else installed_jar_filename
+            )
+        if existing and _external is None and not (
+            (_dependency_context or {}).get("explicit_overrides") and _dependency_context["overrides"]
+        ):
+            # Existing roots are a no-op in both modes. In particular, a dry
+            # run must not promise to import dependencies of a reused release.
+            if preview is not None:
+                preview.update(already_imported=True, version={
+                    "id": integration_version_id, "version": existing.version,
+                })
+            elif (_dependency_context or {}).get("explicit_overrides") and saved.dependency_overrides:
+                with transaction() as cur:
+                    saved.lock_project(cur, mod)
+                    ModIntegrationSettings(saved.installed_jar_filename).save(cur, mod.id)
             return MaterializedVersion(existing, False)
 
         provider = _provider or provider_for_user(
@@ -2277,6 +2361,8 @@ class ModIntegration:
                 upload_folder,
                 r2_client=r2_client,
                 r2_bucket=r2_bucket,
+                stored_minecraft=_stored_minecraft,
+                stored_modloader=_stored_modloader,
             )
         selected_loader = external.loader_for_build(build.modloader)
         if build.modloader and external.loaders and selected_loader is None:
@@ -2328,8 +2414,22 @@ class ModIntegration:
         if preview is not None:
             return
         if existing:
+            if not _dependency_path and (_dependency_context or {}).get("explicit_overrides"):
+                settings = ModIntegrationSettings(saved.installed_jar_filename, _dependency_context["overrides"])
+                if settings != saved:
+                    with transaction() as cur:
+                        settings.lock_project(cur, mod)
+                        settings.save(cur, mod.id)
             return MaterializedVersion(existing, False)
 
+        settings = None
+        if not _dependency_path:
+            rules = saved.dependency_overrides
+            if (_dependency_context or {}).get("explicit_overrides"):
+                rules = _dependency_context["overrides"]
+            candidate = ModIntegrationSettings(installed_jar_filename, rules)
+            if candidate != saved:
+                settings = candidate
         version_minecraft, _minecraft_versions = minecraft_version_storage(
             stored_minecraft
         )
@@ -2358,11 +2458,10 @@ class ModIntegration:
                     staged_zip, "w", compression=zipfile.ZIP_STORED
                 ) as package:
                     package.write(staged_jar, f"mods/{installed_jar_filename or jar_filename}")
-                package_md5 = Mod.file_md5(staged_zip)
-                package_size = staged_zip.stat().st_size
-
                 artifacts.publish(staged_jar, final_jar)
                 artifacts.publish(staged_zip, final_zip)
+                package_md5 = Mod.file_md5(final_zip)
+                package_size = final_zip.stat().st_size
 
             if r2_client is not None and r2_bucket:
                 artifacts.upload(r2_client, r2_bucket, final_zip, "application/zip")
@@ -2381,6 +2480,8 @@ class ModIntegration:
                 integration_version_id=external.version_id,
                 jarfilesize=jar_filesize,
                 installed_jar_filename=installed_jar_filename,
+                integration_mod=mod,
+                integration_settings=settings,
                 download_source=cls._provider_download_source(
                     external, md5=jar_md5, filesize=jar_filesize
                 ),
@@ -2391,6 +2492,9 @@ class ModIntegration:
                 )
                 _dependency_context.setdefault("artifacts", []).append(artifacts)
             return MaterializedVersion(version, True)
+        except IntegrationChangedError:
+            artifacts.rollback(r2_client, r2_bucket)
+            raise
         except Exception:
             raced = Modversion.get_by_integration(mod.id, integration_version_id)
             if raced:

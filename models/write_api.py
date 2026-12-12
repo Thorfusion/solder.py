@@ -9,6 +9,7 @@ from .database import Database, transaction as _transaction
 from .mod import Mod
 from .modpack import MODPACK_WITH_BOOTSTRAP_SQL, Modpack
 from .mod_bootstrap_settings import ModBootstrapSettings
+from .mod_integration_settings import SETTINGS_COLUMNS
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
 from .modversion import Modversion
 from .modversion_provider_id import ModversionProviderId, TRACKING_LINK_JOIN
@@ -37,12 +38,13 @@ _WRITABLE_FIELDS = {
     "clients": {"name", "uuid"},
 }
 
-_MOD_WITH_BOOTSTRAP_SQL = """SELECT mods.*,
+_MOD_WITH_BOOTSTRAP_SQL = f"""SELECT mods.*, {SETTINGS_COLUMNS},
           COALESCE(
               mod_bootstrap_settings.enforce,
               1
           ) AS enforce
    FROM mods
+   LEFT JOIN mod_integration_settings AS settings ON settings.mod_id = mods.id
    LEFT JOIN mod_bootstrap_settings
        ON mod_bootstrap_settings.mod_id = mods.id"""
 

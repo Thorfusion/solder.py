@@ -1579,6 +1579,7 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     assert project.status_code == 201, project.data
     slug = project.json['name']
     params = dict(integration_version_id='RELEASE', minecraft=['1.21.1'], modloader=['FABRIC'],
+                  installed_jar_filename='+first.jar',
                   dependency_overrides={'original': 'ci-maven-mod', 'mixin': None})
     path = '/api/mod/' + slug + '/integration-versions'
     preview = client.post(path, headers=headers, json=dict(params, dry_run=True))
@@ -1591,6 +1592,51 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     metadata = client.get('/api/mod/' + slug + '/integration', headers=headers)
     assert [row['name'] for row in metadata.json['mod']['dependencies']] == ['ci-maven-mod']
     assert metadata.json['versions'][0]['source_hashes']['sha512'] == hashes['sha512']
+    assert metadata.json['update_settings']['dependency_overrides'] == params['dependency_overrides']
+
+    # Re-read the mod from MySQL as Update All does. Import the next release
+    # without resubmitting the overrides or the JAR name.
+    from types import SimpleNamespace
+    from models.integration import ModIntegration
+    from models.mod import Mod
+    current = Mod.get_by_id(project.json['id'])
+    assert current.integration_settings.installed_jar_filename == '+first.jar'
+    assert current.integration_settings.dependency_overrides == params['dependency_overrides']
+    again = client.post(path, headers=headers, json=dict(
+        integration_version_id='RELEASE', minecraft=['1.21.1'], modloader=['FABRIC'], dry_run=True))
+    assert again.json['already_imported'] and not again.json['dependencies'], again.data
+    responses['/version/NEXT'] = dict(release, id='NEXT', version_number='2')
+    updated = ModIntegration.materialize(
+        current, SimpleNamespace(minecraft='1.21.1', modloader='FABRIC'),
+        'NEXT', 7, '/app/mods',
+    )
+    assert updated.created and fetch.call_count == 2
+    with zipfile.ZipFile(Path('/app/mods') / slug / f'{slug}-{updated.version.version}.zip') as z:
+        assert z.namelist() == ['mods/+first.jar'], z.namelist()
+    metadata = client.get('/api/mod/' + slug + '/integration', headers=headers)
+    assert [row['name'] for row in metadata.json['mod']['dependencies']] == ['ci-maven-mod']
+    assert len(metadata.json['versions']) == 2
+    detached = client.delete('/api/integration/modrinth/mod/' + slug, headers=headers)
+    assert detached.status_code == 200, detached.data
+    cleared = Mod.get_by_id(project.json['id']).integration_settings
+    assert not cleared.dependency_overrides and not cleared.installed_jar_filename
+
+    # An Update All worker may still hold the project it read before unlink.
+    # Its downloaded release must not restore the link or leave any files.
+    from models.mod_integration_settings import IntegrationChangedError
+    folder = Path('/app/mods') / slug
+    retained = set(folder.iterdir())
+    responses['/version/STALE'] = dict(release, id='STALE', version_number='3')
+    try:
+        ModIntegration.materialize(
+            current, SimpleNamespace(minecraft='1.21.1', modloader='FABRIC'),
+            'STALE', 7, '/app/mods',
+        )
+    except IntegrationChangedError:
+        pass
+    else:
+        raise AssertionError('A stale release was attached after unlink')
+    assert set(folder.iterdir()) == retained and not Modversion.get_integration_version_ids(current.id)
 """
     docker("exec", "--interactive", application_container, "python", "-", token,
            input=command, timeout=90)

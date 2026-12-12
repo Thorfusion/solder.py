@@ -21,6 +21,9 @@ from models.integration import (  # noqa: E402
     IntegrationError,
     ModIntegration,
 )
+from models.mod_dependency import DependencyError  # noqa: E402
+from models.mod_integration_settings import ModIntegrationSettings  # noqa: E402
+from models.modversion import Modversion  # noqa: E402
 
 
 def release(project, *dependencies):
@@ -68,7 +71,7 @@ class DependencyControlsTests(unittest.TestCase):
         self.provider.download.side_effect = download
         self.linked = stub("Mod.get_by_integration", return_value=None)
         stub("Mod.get_by_name_api", side_effect=lambda slug: self.fork if slug == "gtnh" else None)
-        self.declared = stub("ModDependency.get_by_mod_api", return_value=[])
+        self.graph = stub("ModDependency.graph", return_value={})
         self.edge = stub("ModDependency.ensure")
         self.stored = stub("Modversion.get_by_integration", return_value=None)
         stub("Modversion.version_exists", return_value=False)
@@ -193,13 +196,89 @@ class DependencyControlsTests(unittest.TestCase):
 
     def test_saved_original_is_reported_and_never_silently_overridden(self):
         self.linked.return_value = mod_row(2, "LIB")
-        self.declared.return_value = [{"id": 2, "name": "lib"}]
+        self.graph.return_value = {1: [dict(dependency_mod_id=2, name="lib",
+            integration_provider=MODRINTH, integration_project_id="LIB")]}
         for mapping in (None, "gtnh"):
             options = {"dependency_overrides": {"LIB": mapping}}
             self.assertIn('still requires "lib"', self.preview(**options)["conflicts"][0])
             with self.assertRaisesRegex(IntegrationError, "still requires"):
                 self.materialize(**options)
         self.assert_no_writes()
+
+    def test_transitive_original_is_blocked_for_preview_apply_and_assignment(self):
+        # A -> B -> original is just as dangerous as A -> original.
+        self.graph.return_value = {
+            1: [dict(dependency_mod_id=3, name="gtnh", dependency_overrides='{"LIB": null}')],
+            3: [dict(dependency_mod_id=2, name="lib", integration_provider=MODRINTH,
+                     integration_project_id="LIB")],
+        }
+        for replacement in (None, "gtnh"):
+            options = {"dependency_overrides": {"LIB": replacement}}
+            self.assertIn('still requires "lib"', self.preview(**options)["conflicts"][0])
+            with self.assertRaisesRegex(IntegrationError, 'still requires "lib"'):
+                self.materialize(**options)
+        with self.assertRaisesRegex(DependencyError, 'still requires "lib"'):
+            Modversion._add_required_dependencies(Mock(), 11, "1.7.10", 1, "FORGE")
+        self.assert_no_writes()
+
+    def test_replacement_with_a_saved_dependency_on_the_original_is_blocked(self):
+        self.graph.return_value = {3: [dict(dependency_mod_id=2, name="lib",
+            integration_provider=MODRINTH, integration_project_id="LIB")]}
+        with self.assertRaisesRegex(IntegrationError, 'still requires "lib"'):
+            self.materialize(dependency_overrides={"LIB": "gtnh"})
+        self.assert_no_writes()
+
+    def test_existing_release_preview_and_apply_both_reuse_without_fetching(self):
+        self.stored.return_value = SimpleNamespace(id=7, version="1.7.10-1.0",
+                                                    installed_jar_filename="+custom.jar")
+        plan = self.preview()
+        self.assertTrue(plan["already_imported"])
+        self.assertEqual(plan["installed_jar_filename"], "+custom.jar")
+        self.assertEqual(plan["dependencies"], [])
+        self.assertFalse(self.materialize().created)
+        self.provider.get_project.assert_not_called()
+        self.assert_no_writes()
+
+    def test_updated_release_inherits_the_saved_rules_and_filename(self):
+        options = {"LIB": "gtnh", "MIXIN": None}
+        self.releases["ROOT"] = release("ROOT", ExternalDependency("LIB"), ExternalDependency("MIXIN"))
+        self.materialize(dependency_overrides=options, installed_jar_filename="+first.jar")
+        settings = self.create.call_args.kwargs["integration_settings"]
+        self.assertEqual(settings, ModIntegrationSettings("+first.jar", options))
+        self.mod.integration_settings = settings
+        self.releases["ROOT"] = replace(self.releases["ROOT"], version_number="2", version_id="SECOND")
+        # Update All calls materialize with a build and no explicit settings.
+        ModIntegration.materialize(
+            self.mod, SimpleNamespace(minecraft="1.7.10", modloader="FORGE"), "SECOND", 7, self.folder
+        )
+        self.assertEqual(self.create.call_args.kwargs["installed_jar_filename"], "+first.jar")
+        self.assertEqual(self.edge.call_args_list, [call(1, 3), call(1, 3)])
+        self.import_project.assert_not_called()
+
+    def test_saved_rules_tolerate_an_upstream_dependency_disappearing(self):
+        self.mod.integration_settings = ModIntegrationSettings("+first.jar", {"LIB": None, "OLD": None})
+        self.assertEqual(self.preview()["dependencies"][0]["action"], "skip")
+        self.materialize()
+        self.import_project.assert_not_called()
+
+    def test_saved_rules_apply_when_a_mod_is_upgraded_as_a_dependency(self):
+        child = mod_row(2, "LIB")
+        child.integration_settings = ModIntegrationSettings("+lib.jar", {"ORIGINAL": None})
+        self.linked.return_value = child
+        self.import_project.return_value = (child, False)
+        self.releases["LIB"] = release("LIB", ExternalDependency("ORIGINAL"))
+        self.assertEqual([d["action"] for d in self.preview()["dependencies"]], ["import", "skip"])
+        self.materialize()
+        self.assertEqual(self.create.call_args_list[0].kwargs["installed_jar_filename"], "+lib.jar")
+        self.import_project.assert_called_once()
+        self.edge.assert_called_once_with(1, 2)
+
+    def test_explicit_reset_uses_default_name_and_removes_saved_exclusions(self):
+        self.mod.integration_settings = ModIntegrationSettings("+first.jar", {"LIB": None})
+        self.materialize(installed_jar_filename="", dependency_overrides={})
+        self.assertIsNone(self.create.call_args.kwargs["installed_jar_filename"])
+        self.assertEqual(self.create.call_args.kwargs["integration_settings"], ModIntegrationSettings())
+        self.import_project.assert_called_once()
 
     def test_maven_and_github_previews_use_metadata_only(self):
         for provider in (MAVEN, GITHUB):

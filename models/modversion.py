@@ -22,6 +22,8 @@ from .compatibility import (
     version_is_compatible,
 )
 from .database import Database, transaction
+from .mod_integration_settings import ModIntegrationSettings
+from .mod_dependency import ModDependency
 from .repository_url import is_repository_component
 
 
@@ -155,6 +157,8 @@ class Modversion:
         jar_url_override=None,
         download_source=None,
         installed_jar_filename=None,
+        integration_mod=None,
+        integration_settings=None,
     ):
         if md5 == "0":
             cls.repository_file_source(
@@ -177,6 +181,8 @@ class Modversion:
         cur = conn.cursor(dictionary=True)
         now = datetime.datetime.now()
         try:
+            if integration_mod is not None:
+                ModIntegrationSettings.lock_project(cur, integration_mod)
             cur.execute(
                 """INSERT INTO modversions
                           (mod_id, version, mcversion, modloader,
@@ -213,6 +219,8 @@ class Modversion:
                 cls._store_jar_url_override(cur, id, jar_url_override)
             if download_source is not None:
                 cls._store_download_source(cur, id, download_source)
+            if integration_settings is not None:
+                integration_settings.save(cur, mod_id)
             cls.promote_parent_mod_for_jar_md5(cur, mod_id, jarmd5)
             conn.commit()
         except Exception:
@@ -453,25 +461,8 @@ class Modversion:
     def _add_required_dependencies(
         cur, build_id, minecraft, root_mod_id, modloader=None
     ):
-        cur.execute(
-            """SELECT mod_dependencies.mod_id,
-                      mod_dependencies.dependency_mod_id,
-                      COALESCE(mods.pretty_name, mods.name) AS dependency_name
-               FROM mod_dependencies
-               LEFT JOIN mods
-                   ON mod_dependencies.dependency_mod_id = mods.id
-               ORDER BY mod_dependencies.mod_id, mod_dependencies.dependency_mod_id"""
-        )
-        dependencies_by_mod = {}
-        dependency_names = {}
-        for relationship in cur.fetchall() or []:
-            dependency_mod_id = relationship["dependency_mod_id"]
-            dependencies_by_mod.setdefault(relationship["mod_id"], []).append(
-                dependency_mod_id
-            )
-            dependency_names[dependency_mod_id] = (
-                relationship["dependency_name"] or f"Mod #{dependency_mod_id}"
-            )
+        graph = ModDependency.graph(cur)
+        ModDependency.check_saved_overrides(graph, root_mod_id)
 
         cur.execute(
             """SELECT DISTINCT modversions.mod_id
@@ -483,15 +474,18 @@ class Modversion:
         )
         present_mod_ids = {row["mod_id"] for row in (cur.fetchall() or [])}
 
-        pending = deque(dependencies_by_mod.get(root_mod_id, ()))
+        pending = deque(graph.get(root_mod_id, ()))
         visited = {root_mod_id}
         added_dependencies = []
         while pending:
-            dependency_mod_id = pending.popleft()
+            edge = pending.popleft()
+            dependency_mod_id = edge["dependency_mod_id"]
             if dependency_mod_id in visited:
                 continue
             visited.add(dependency_mod_id)
-            pending.extend(dependencies_by_mod.get(dependency_mod_id, ()))
+            ModDependency.check_saved_overrides(graph, dependency_mod_id)
+            pending.extend(graph.get(dependency_mod_id, ()))
+            dependency_name = edge["dependency_name"] or f"Mod #{dependency_mod_id}"
 
             if dependency_mod_id in present_mod_ids:
                 continue
@@ -545,9 +539,7 @@ class Modversion:
             dependency_version = cur.fetchone()
             if dependency_version is None:
                 raise MissingDependencyVersionError(
-                    dependency_names.get(
-                        dependency_mod_id, f"Mod #{dependency_mod_id}"
-                    ),
+                    dependency_name,
                     minecraft,
                     modloader,
                 )
@@ -559,7 +551,7 @@ class Modversion:
                 (dependency_version["id"], build_id),
             )
             present_mod_ids.add(dependency_mod_id)
-            added_dependencies.append(dependency_names[dependency_mod_id])
+            added_dependencies.append(dependency_name)
 
         return added_dependencies
 
@@ -1084,16 +1076,28 @@ class Modversion:
 
     @staticmethod
     def delete_modversion(id, *, mod_id=None, require_unused=False, files=None):
-        with transaction() as cur:
-            cur.execute(
-                """SELECT mods.name, modversions.version, modversions.mod_id
-                   FROM modversions INNER JOIN mods ON mods.id = modversions.mod_id
-                   WHERE modversions.id = %s FOR UPDATE""",
-                (id,),
-            )
+        def load(cur, *, lock=False):
+            query = """SELECT mods.name, modversions.version, modversions.mod_id,
+                              modversions.md5, modversions.jarmd5, modversions.updated_at
+                       FROM modversions INNER JOIN mods ON mods.id = modversions.mod_id
+                       WHERE modversions.id = %s"""
+            if lock:
+                query += " FOR UPDATE"
+            cur.execute(query, (id,))
             row = cur.fetchone()
             if row is None or (mod_id is not None and str(row["mod_id"]) != str(mod_id)):
                 raise ModDeletionError("Mod version not found.", 404)
+            return row
+
+        if files is not None:
+            with transaction() as cur:
+                expected = load(cur)
+            cleanup = files.prepare_delete(expected["name"], [expected["version"]])
+
+        with transaction() as cur:
+            row = load(cur, lock=True)
+            if files is not None and row != expected:
+                raise ModDeletionError("Mod version changed during deletion. Please retry.", 409)
             if require_unused:
                 cur.execute(
                     "SELECT id FROM build_modversion WHERE modversion_id = %s FOR UPDATE",
@@ -1108,7 +1112,7 @@ class Modversion:
             Modversion.delete_rows(cur, [id])
 
         if files is not None:
-            return files.delete(row["name"], [row["version"]])
+            return cleanup()
 
     @classmethod
     def get_by_id(cls, id):

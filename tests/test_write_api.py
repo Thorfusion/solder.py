@@ -598,7 +598,32 @@ class WriteApiRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7)
+        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7, can_link_existing=True)
+
+    def test_modrinth_import_does_not_reassign_an_unmanageable_slug(self):
+        local = SimpleNamespace(
+            id=4, name="example-mod", side="SERVER", modtype="MOD",
+            integration_provider=None, integration_project_id=None,
+        )
+        project = ModrinthProvider._project({
+            "id": "PROJECT", "slug": "example-mod",
+            "client_side": "required", "server_side": "unsupported",
+        })
+        with (
+            patch("models.integration.provider_for_user") as provider,
+            patch("models.integration.Mod.get_by_integration", return_value=None),
+            patch("models.integration.Mod.get_by_name_api", return_value=local),
+            patch("models.integration.Mod.link_integration") as link,
+            patch("api_write.ApiToken.authenticate") as authenticate,
+        ):
+            provider.return_value.get_project.return_value = project
+            authenticate.return_value = ApiPrincipal(1, 7, {"mods_create": True})
+            path = "/api/integration/modrinth/mod"
+            self.assertEqual(self.client.post(path, json={"project_id": "PROJECT"}).status_code, 403)
+            authenticate.return_value = FULL_PRINCIPAL
+            local.modtype = "CONFIG"
+            self.assertEqual(self.client.post(path, json={"project_id": "PROJECT"}).status_code, 422)
+        link.assert_not_called()
 
     def test_project_link_uses_local_slug_and_manual_link_rules(self):
         path = "/api/integration/modrinth/mod/example-mod"

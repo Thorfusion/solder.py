@@ -322,6 +322,13 @@ removes all its versions, dependencies and integration settings.
 By default, deleting a mod or version also removes its matching ZIP and JAR
 files from the local `mods/` folder and configured S3/R2 bucket. Uncheck
 **Also delete ZIP and JAR files** to keep the files. Files still used by
-another version are always kept.
+another version are kept. Reimporting a provider release can reuse retained
+files when the JAR bytes, archive contents and install paths match.
+
+Bucket cleanup requires permission to read object metadata (`HeadObject`)
+and delete files (`DeleteObject`). The provider must support conditional
+deletion with `If-Match`. If an object's ETag changes during cleanup,
+solder.py keeps the replacement.
+
 If storage cleanup fails, the library deletion still takes effect and the
 server log identifies the failed files.
