@@ -153,7 +153,10 @@ class LibraryApiTests(unittest.TestCase):
             patch("models.write_api.Modversion._add_required_dependencies") as dependencies,
         ):
             cursor = transaction.return_value.__enter__.return_value
-            cursor.fetchone.side_effect = [None, {"id": 10, "optional": 0}]
+            cursor.fetchone.side_effect = [
+                {"id": 1}, None,
+                {"id": 1}, {"id": 10, "optional": 0},
+            ]
             data = {"mod_slug": "angelica", "mod_version": "1.0", "resolve_dependencies": False}
             path = "/api/modpack/example-pack/1.0/mod"
             self.assertEqual(self.client.post(path, json=data).status_code, 201)

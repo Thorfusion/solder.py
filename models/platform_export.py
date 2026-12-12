@@ -2253,6 +2253,7 @@ class PlatformPackExport:
                 ],
                 build.minecraft,
                 build.modloader,
+                allow_missing=True,
             )
         except IntegrationError as error:
             raise PlatformExportError(

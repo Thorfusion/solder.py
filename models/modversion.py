@@ -22,7 +22,7 @@ from .compatibility import (
     version_is_compatible,
 )
 from .database import Database, transaction
-from .mod_integration_settings import ModIntegrationSettings
+from .mod_integration_settings import ModIntegrationSettings, VersionNameTaken
 from .mod_dependency import ModDependency
 from .repository_url import is_repository_component
 
@@ -159,6 +159,7 @@ class Modversion:
         installed_jar_filename=None,
         integration_mod=None,
         integration_settings=None,
+        archive_jar_path=None,
     ):
         if md5 == "0":
             cls.repository_file_source(
@@ -183,6 +184,14 @@ class Modversion:
         try:
             if integration_mod is not None:
                 ModIntegrationSettings.lock_project(cur, integration_mod)
+                # Legacy databases permit duplicate version names. Serialize
+                # the final name check with other imports of this project.
+                cur.execute(
+                    "SELECT id FROM modversions WHERE mod_id = %s AND version = %s LIMIT 1 FOR UPDATE",
+                    (mod_id, version),
+                )
+                if cur.fetchone():
+                    raise VersionNameTaken("Another import used this version name. Please retry.")
             cur.execute(
                 """INSERT INTO modversions
                           (mod_id, version, mcversion, modloader,
@@ -208,12 +217,12 @@ class Modversion:
             cls._store_minecraft_versions(
                 cur, id, minecraft_versions, replace=False
             )
-            if installed_jar_filename:
+            if installed_jar_filename or archive_jar_path:
                 cur.execute(
                     """INSERT INTO modversion_download_overrides
-                              (modversion_id, installed_jar_filename, jar_url)
-                       VALUES (%s, %s, %s)""",
-                    (id, installed_jar_filename, jar_url_override),
+                              (modversion_id, installed_jar_filename, jar_url, archive_jar_path, archive_md5)
+                       VALUES (%s, %s, %s, %s, %s)""",
+                    (id, installed_jar_filename, jar_url_override, archive_jar_path, md5 if archive_jar_path else None),
                 )
             elif jar_url_override is not None:
                 cls._store_jar_url_override(cur, id, jar_url_override)
@@ -459,20 +468,9 @@ class Modversion:
 
     @staticmethod
     def _add_required_dependencies(
-        cur, build_id, minecraft, root_mod_id, modloader=None
+        cur, build_id, minecraft, root_mod_id, modloader=None, *, build_state=None
     ):
-        graph = ModDependency.graph(cur)
-        ModDependency.check_saved_overrides(graph, root_mod_id)
-
-        cur.execute(
-            """SELECT DISTINCT modversions.mod_id
-               FROM build_modversion
-               INNER JOIN modversions
-                   ON build_modversion.modversion_id = modversions.id
-               WHERE build_modversion.build_id = %s""",
-            (build_id,),
-        )
-        present_mod_ids = {row["mod_id"] for row in (cur.fetchall() or [])}
+        graph, present_mod_ids = build_state or ModDependency.build_state(cur, build_id)
 
         pending = deque(graph.get(root_mod_id, ()))
         visited = {root_mod_id}
@@ -483,12 +481,12 @@ class Modversion:
             if dependency_mod_id in visited:
                 continue
             visited.add(dependency_mod_id)
-            ModDependency.check_saved_overrides(graph, dependency_mod_id)
             pending.extend(graph.get(dependency_mod_id, ()))
             dependency_name = edge["dependency_name"] or f"Mod #{dependency_mod_id}"
 
             if dependency_mod_id in present_mod_ids:
                 continue
+            ModDependency.check_saved_overrides(graph, dependency_mod_id)
 
             cur.execute(
                 """SELECT id
@@ -522,7 +520,7 @@ class Modversion:
                              CASE WHEN FIND_IN_SET(%s, modloader) > 0
                                   THEN 0 ELSE 1 END,
                             id DESC
-                   LIMIT 1""",
+                   LIMIT 1 FOR UPDATE""",
                 (
                     dependency_mod_id,
                     minecraft,
@@ -578,7 +576,9 @@ class Modversion:
                    INNER JOIN modversions AS current ON current.id = %s
                    INNER JOIN mods ON mods.id = replacement.mod_id
                    INNER JOIN builds ON builds.id = %s
-                   WHERE replacement.id = %s""",
+                   INNER JOIN build_modversion AS membership
+                       ON membership.build_id = builds.id AND membership.modversion_id = current.id
+                   WHERE replacement.id = %s LIMIT 1 FOR UPDATE""",
                 (oldmodver_id, build_id, modver_id),
             )
             selected = cur.fetchone()
@@ -603,14 +603,21 @@ class Modversion:
                    WHERE modversion_id = %s AND build_id = %s""",
                 (modver_id, oldmodver_id, build_id),
             )
-            Modversion.sync_launcher_build_metadata(
+            launcher = Modversion.sync_launcher_build_metadata(
                 cur,
                 build_id,
                 selected.get("modtype"),
                 selected.get("version"),
                 selected.get("modloader"),
             )
+            dependency_loader = selected.get("build_modloader")
+            if launcher and selected.get("modloader"):
+                dependency_loader = primary_modloader(selected["modloader"])
+            added = Modversion._add_required_dependencies(
+                cur, build_id, selected["minecraft"], selected["mod_id"], dependency_loader
+            )
             conn.commit()
+            return added
         except Exception:
             conn.rollback()
             raise
@@ -619,7 +626,7 @@ class Modversion:
             conn.close()
 
     @staticmethod
-    def update_modversion_jarmd5(id, jarmd5, jarfilesize=None):
+    def update_modversion_jarmd5(id, jarmd5, jarfilesize=None, *, archive_md5=None, archive_jar_path=None):
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
@@ -629,6 +636,8 @@ class Modversion:
                    WHERE id = %s""",
                 (jarmd5, jarfilesize, id),
             )
+            if archive_jar_path:
+                Modversion.store_archive_jar_path(cur, id, archive_md5, archive_jar_path)
             if Modversion.JAR_MD5_PATTERN.fullmatch(str(jarmd5 or "").strip()):
                 cur.execute(
                     """UPDATE mods
@@ -863,11 +872,22 @@ class Modversion:
         return value
 
     @staticmethod
+    def store_archive_jar_path(cur, modversion_id, archive_md5, path):
+        """Record the verified ZIP member independently of the raw JAR name."""
+        cur.execute(
+            """INSERT INTO modversion_download_overrides
+                      (modversion_id, archive_md5, archive_jar_path)
+               VALUES (%s, %s, %s)
+               ON DUPLICATE KEY UPDATE archive_md5 = %s, archive_jar_path = %s""",
+            (modversion_id, archive_md5, path, archive_md5, path),
+        )
+
+    @staticmethod
     def _store_jar_url_override(cur, modversion_id, value):
         if value is None:
             cur.execute(
                 "DELETE FROM modversion_download_overrides "
-                "WHERE modversion_id = %s AND installed_jar_filename IS NULL",
+                "WHERE modversion_id = %s AND installed_jar_filename IS NULL AND archive_jar_path IS NULL",
                 (modversion_id,),
             )
             if not cur.rowcount:
@@ -1050,16 +1070,20 @@ class Modversion:
             conn.close()
 
     @staticmethod
-    def delete_rows(cur, version_ids):
+    def delete_rows(cur, version_ids, *, delete_memberships=True):
         """Delete versions and their related rows in the caller's transaction."""
         from .advanced_optional import AdvancedOptional
 
         if not version_ids:
             return
-        AdvancedOptional.delete_modversion_memberships(cur, version_ids)
         placeholders = ", ".join(["%s"] * len(version_ids))
+        if delete_memberships:
+            AdvancedOptional.delete_modversion_memberships(cur, version_ids)
+            cur.execute(
+                f"DELETE FROM build_modversion WHERE modversion_id IN ({placeholders})",  # nosec B608
+                tuple(version_ids),
+            )
         for table in (
-            "build_modversion",
             "modversion_download_overrides",
             "modversion_download_sources",
             "modversion_provider_ids",

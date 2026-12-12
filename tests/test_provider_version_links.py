@@ -1,4 +1,5 @@
 from dataclasses import replace
+import errno
 import hashlib
 from pathlib import Path
 import tempfile
@@ -71,6 +72,35 @@ class ProviderVersionLinkTests(unittest.TestCase):
         bucket.delete_object.assert_called_once_with(
             Bucket="files", Key="mods/legacy/legacy-1.0.jar", IfMatch="created"
         )
+
+    def test_missing_jar_publishes_exclusively_without_hard_links(self):
+        with patch("models.mod_files.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            with self.prepare() as jar:
+                jar.publish(None, None)
+            self.assertEqual(self.raw.read_bytes(), self.payload)
+            self.raw.unlink()
+            with self.assertRaisesRegex(MCInstanceJarError, "publish"), self.prepare() as jar:
+                self.raw.write_bytes(b"concurrent upload")
+                jar.publish(None, None)
+            self.assertEqual(self.raw.read_bytes(), b"concurrent upload")
+
+    def test_copy_fallback_rolls_back_partial_files_and_keeps_replacements(self):
+        with patch("models.mod_files.os.link", side_effect=NotImplementedError):
+            with self.assertRaisesRegex(MCInstanceJarError, "publish"), self.prepare() as jar:
+                with patch("models.mod_files.shutil.copyfileobj", side_effect=OSError("disk full")):
+                    jar.publish(None, None)
+            self.assertFalse(self.raw.exists())
+            with self.assertRaisesRegex(RuntimeError, "commit"), self.prepare() as jar:
+                jar.publish(None, None)
+                raise RuntimeError("commit failed")
+            self.assertFalse(self.raw.exists())
+            with self.assertRaisesRegex(RuntimeError, "commit"), self.prepare() as jar:
+                jar.publish(None, None)
+                other = self.folder / "replacement.jar"
+                other.write_bytes(b"new version")
+                other.replace(self.raw)
+                raise RuntimeError("commit failed")
+            self.assertEqual(self.raw.read_bytes(), b"new version")
 
     def test_existing_remote_jar_is_replaced_without_deleting_its_key_on_rollback(self):
         bucket = Mock()

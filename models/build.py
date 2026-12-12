@@ -347,7 +347,12 @@ class Build:
         try:
             override_column = (
                 "modversion_download_overrides.jar_url AS jar_url_override, "
-                "modversion_download_overrides.installed_jar_filename"
+                "modversion_download_overrides.installed_jar_filename, "
+                "CASE WHEN modversion_download_overrides.archive_md5 = modversions.md5 "
+                "THEN modversion_download_overrides.archive_jar_path "
+                "WHEN modversion_download_overrides.archive_md5 IS NULL "
+                "THEN modversion_download_overrides.installed_jar_filename "
+                "END AS archive_jar_path"
                 if include_download_overrides
                 else "NULL AS jar_url_override"
             )
@@ -461,6 +466,7 @@ class Build:
                     minecraft_versions=mv.get("minecraft_versions_csv"),
                 )
                 v.modname = mv["modname"]
+                v.archive_jar_path = mv.get("archive_jar_path")
                 v.pretty_name = mv["pretty_name"]
                 v.author = mv["author"]
                 v.link = mv["link"]

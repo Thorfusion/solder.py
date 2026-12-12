@@ -23,6 +23,7 @@ from .compatibility import (
 from .database import Database
 from .jar_destinations import JarDestinations
 from .mod import Mod, UploadVerificationError
+from .mod_files import publish_exclusive
 from .modversion import Modversion
 from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 from .repository_url import artifact_url
@@ -65,6 +66,8 @@ class _PreparedJarArtifact:
     staged_path: Path
     final_path: Path
     object_key: str
+    archive_md5: str
+    archive_jar_path: str | None
 
 
 @dataclass(frozen=True)
@@ -73,14 +76,13 @@ class LinkJar:
     size: int
     missing: _PreparedJarArtifact | None
     rollback: ExitStack
+    archive_jar_path: str | None = None
 
     def publish(self, client, bucket):
         if self.missing is None:
             return
         try:
-            # Staging is on the destination volume. Never replace an existing JAR.
-            os.link(self.missing.staged_path, self.missing.final_path)
-            self.rollback.callback(self._remove_local)
+            publish_exclusive(self.missing.staged_path, self.missing.final_path, self.rollback)
             if client is not None and bucket:
                 self._publish_remote(client, bucket)
         except MCInstanceJarError:
@@ -106,10 +108,6 @@ class LinkJar:
             return
         if result.get("ETag"):
             self.rollback.callback(self._remove_remote, client, bucket, key, result["ETag"])
-
-    def _remove_local(self):
-        if self.missing.final_path.is_file() and self.missing.final_path.samefile(self.missing.staged_path):
-            self.missing.final_path.unlink()
 
     @staticmethod
     def _remove_remote(client, bucket, key, etag):
@@ -307,7 +305,8 @@ class MCInstanceJar:
                 )
 
             Modversion.update_modversion_jarmd5(
-                version.id, prepared.jar_md5, prepared.jar_filesize
+                version.id, prepared.jar_md5, prepared.jar_filesize,
+                archive_md5=prepared.archive_md5, archive_jar_path=prepared.archive_jar_path,
             )
             return prepared.jar_md5
         except MCInstanceJarError:
@@ -342,6 +341,7 @@ class MCInstanceJar:
             folder.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".solder-link-", dir=folder) as staging:
                 prepared = None
+                archive_jar_path = None
                 jar = existing
                 if package.is_file() or repository_location or not (expected_md5 and existing.is_file()):
                     # A native Modrinth download would silently omit any other ZIP payload.
@@ -349,6 +349,7 @@ class MCInstanceJar:
                         slug, version["id"], version["version"], version["md5"],
                         repository_location, root, Path(staging), require_only_jar=True,
                     )
+                    archive_jar_path = prepared.archive_jar_path
                     if existing.is_file():
                         if existing.stat().st_size != prepared.jar_filesize:
                             raise MCInstanceJarError("The existing JAR differs from the stored ZIP.")
@@ -376,7 +377,7 @@ class MCInstanceJar:
                 if not size:
                     raise MCInstanceJarError("The existing JAR is empty.")
                 with ExitStack() as rollback:
-                    yield LinkJar(hashes, size, prepared, rollback)
+                    yield LinkJar(hashes, size, prepared, rollback, archive_jar_path)
                     rollback.pop_all()
         except UploadVerificationError as error:
             raise MCInstanceJarError(str(error)) from error
@@ -428,11 +429,12 @@ class MCInstanceJar:
             # Legacy versions can include spaces and '+' in their repository
             # names. Only the temporary extraction target needs a simple name.
             staged_jar = staging_directory / "verified.jar"
-            Mod.extract_jar_from_zip(
+            archive_jar_path = Mod.extract_jar_from_zip(
                 staged_zip,
                 output_name=staged_jar.name,
                 require_only_jar=require_only_jar,
                 allow_any_jar=allow_any_jar,
+                return_archive_path=True,
             )
         except UploadVerificationError as error:
             raise MCInstanceJarError(str(error)) from error
@@ -444,6 +446,8 @@ class MCInstanceJar:
             staged_path=staged_jar,
             final_path=destination_folder / jar_filename,
             object_key=f"mods/{mod_name}/{jar_filename}",
+            archive_md5=expected_zip_md5,
+            archive_jar_path=archive_jar_path,
         )
 
     @staticmethod
@@ -501,6 +505,10 @@ class MCInstanceJar:
                        WHERE id = %s""",
                     (item.jar_md5, item.jar_filesize, item.version_id),
                 )
+                if item.archive_jar_path:
+                    Modversion.store_archive_jar_path(
+                        cur, item.version_id, item.archive_md5, item.archive_jar_path
+                    )
             cur.execute(
                 """UPDATE mods SET modtype = 'MOD'
                    WHERE id = %s AND COALESCE(modtype, 'NONE') = 'NONE'""",

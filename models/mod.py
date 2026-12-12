@@ -623,12 +623,36 @@ class Mod:
         return actual_md5
 
     @staticmethod
+    def _archive_jar_path(info):
+        path = PurePosixPath(info.filename.replace("\\", "/"))
+        if (
+            not info.is_dir() and len(path.parts) >= 2 and path.parts[0] == "mods"
+            and ".." not in path.parts and path.suffix.lower() == ".jar"
+        ):
+            relative = path.relative_to("mods").as_posix()
+            if len(relative) <= 255:
+                return relative
+        return None
+
+    @staticmethod
+    def single_archive_jar_path(archive):
+        """Read only the ZIP index of a prepackaged upload, without extracting it."""
+        try:
+            with zipfile.ZipFile(archive) as package:
+                paths = filter(None, map(Mod._archive_jar_path, package.infolist()))
+                first = next(paths, None)
+                return first if next(paths, None) is None else None
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
+            return None
+
+    @staticmethod
     def extract_jar_from_zip(
         zip_paths,
         output_name=None,
         expected_md5=None,
         require_only_jar=False,
         allow_any_jar=False,
+        return_archive_path=False,
     ):
         """Extract one package JAR and optionally verify its MD5.
 
@@ -709,6 +733,8 @@ class Mod:
                 except Exception:
                     output_path.unlink(missing_ok=True)
                     raise
+                if return_archive_path:
+                    return Mod._archive_jar_path(jar_files[0])
                 return safe_jar_name
         except UploadVerificationError:
             raise

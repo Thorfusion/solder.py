@@ -30,6 +30,13 @@ class JarDestinations:
                 )
             self.paths[key] = group
 
+    def add_archive(self, package, side, membership_id=None):
+        # A raw JAR's repository name tells us nothing about its path in a
+        # legacy ZIP. Only compare paths observed when producing or reading it.
+        path = getattr(package, "archive_jar_path", getattr(package, "installed_jar_filename", None))
+        if path:
+            self.add(path, side, membership_id)
+
     def add_packages(self, packages):
         """Register the raw JARs delivered by a platform's downloader."""
         for package in packages:

@@ -21,9 +21,10 @@ from models.integration import (  # noqa: E402
     IntegrationError,
     ModIntegration,
 )
-from models.mod_dependency import DependencyError  # noqa: E402
+from models.mod_dependency import DependencyError, ModDependency  # noqa: E402
+from models.build_modversion import Build_modversion  # noqa: E402
 from models.mod_integration_settings import ModIntegrationSettings  # noqa: E402
-from models.modversion import Modversion  # noqa: E402
+from models.modversion import MissingDependencyVersionError, Modversion  # noqa: E402
 
 
 def release(project, *dependencies):
@@ -217,8 +218,10 @@ class DependencyControlsTests(unittest.TestCase):
             self.assertIn('still requires "lib"', self.preview(**options)["conflicts"][0])
             with self.assertRaisesRegex(IntegrationError, 'still requires "lib"'):
                 self.materialize(**options)
+        cursor = Mock()
+        cursor.fetchall.return_value = [{"mod_id": 1}]
         with self.assertRaisesRegex(DependencyError, 'still requires "lib"'):
-            Modversion._add_required_dependencies(Mock(), 11, "1.7.10", 1, "FORGE")
+            Modversion._add_required_dependencies(cursor, 11, "1.7.10", 1, "FORGE")
         self.assert_no_writes()
 
     def test_replacement_with_a_saved_dependency_on_the_original_is_blocked(self):
@@ -227,6 +230,99 @@ class DependencyControlsTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrationError, 'still requires "lib"'):
             self.materialize(dependency_overrides={"LIB": "gtnh"})
         self.assert_no_writes()
+
+    def test_preview_warns_if_changing_an_override_keeps_a_required_fork(self):
+        self.mod.integration_settings = ModIntegrationSettings(dependency_overrides={"LIB": "gtnh"})
+        self.graph.return_value = {
+            1: [dict(dependency_mod_id=4, name="middle")],
+            4: [dict(dependency_mod_id=3, name="gtnh", integration_provider=MAVEN)],
+        }
+        for overrides in ({"LIB": None}, {}):
+            plan = self.preview(dependency_overrides=overrides)
+            self.assertEqual(plan["conflicts"], [])
+            self.assertIn('"gtnh" is still required', plan["warnings"][0])
+        self.assertFalse(self.preview(dependency_overrides={"LIB": "gtnh"}).get("warnings"))
+        self.graph.return_value = {}
+        self.assertFalse(self.preview(dependency_overrides={"LIB": None}).get("warnings"))
+        self.assert_no_writes()
+
+    def test_independent_build_update_uses_only_active_ancestors_rules(self):
+        self.releases["ROOT"] = release("ROOT", ExternalDependency("LIB"), ExternalDependency("MIXIN"))
+        self.graph.return_value = {
+            6: [dict(dependency_mod_id=5, dependency_overrides='{"LIB":"gtnh", "MIXIN":null}')],
+            5: [dict(dependency_mod_id=1)],
+            9: [dict(dependency_mod_id=1, dependency_overrides='{"LIB":"other"}')],
+        }
+        with patch("models.mod_dependency.transaction") as transaction:
+            cursor = transaction.return_value.__enter__.return_value
+            cursor.fetchall.return_value = [{"mod_id": 6}]
+            ModIntegration.materialize(
+                self.mod, SimpleNamespace(id=22, minecraft="1.7.10", modloader="FORGE"),
+                "ROOTVER", 7, self.folder,
+            )
+            self.assertEqual(cursor.execute.call_args.args[1], (22,))
+            cursor.fetchall.return_value = []
+            self.assertEqual(ModDependency.inherited_for_build(23), {})
+        self.edge.assert_called_once_with(1, 3)
+        self.import_project.assert_not_called()
+        self.assertIsNone(self.create.call_args.kwargs["integration_settings"])
+        self.graph.assert_called_once()
+
+    def test_conflicting_active_parents_are_rejected_before_installing_a_fork(self):
+        with self.assertRaisesRegex(IntegrationError, "Conflicting dependency overrides"):
+            ModIntegration.materialize(
+                self.mod, SimpleNamespace(id=22, minecraft="1.7.10", modloader="FORGE"),
+                "ROOTVER", 7, self.folder, _build_rules={1: {"LIB": {"gtnh", None}}},
+            )
+        self.assert_no_writes()
+
+    def test_unchanged_parent_protects_against_a_newly_saved_original(self):
+        self.graph.return_value = {
+            6: [dict(dependency_mod_id=1, dependency_overrides='{"LIB":"gtnh"}')],
+            1: [dict(dependency_mod_id=2, name="lib", integration_provider=MODRINTH,
+                     integration_project_id="LIB", dependency_name="Library")],
+        }
+        cursor = Mock()
+        cursor.fetchall.return_value = [{"mod_id": 6}, {"mod_id": 1}]
+        with self.assertRaisesRegex(DependencyError, 'still requires "lib"'):
+            Modversion._add_required_dependencies(cursor, 22, "1.7.10", 1, "FORGE")
+        self.assertFalse(any("INSERT INTO" in item.args[0] for item in cursor.execute.call_args_list))
+
+    def test_update_all_resolves_shared_library_once(self):
+        conn = Mock()
+        cursor = conn.cursor.return_value
+        cursor.fetchall.side_effect = [
+            [dict(membership_id=i, mod_id=i, current_version_id=i, replacement_version_id=i+10,
+                  build_minecraft="1.7.10", build_modloader="FORGE") for i in (1, 2)],
+            [{"mod_id": 1}, {"mod_id": 2}],
+        ]
+        cursor.fetchone.return_value = {"id": 13}
+        self.graph.return_value = {
+            i: [dict(dependency_mod_id=3, dependency_name="Shared")] for i in (1, 2)
+        }
+        with patch("models.build_modversion.Database.get_connection", return_value=conn):
+            self.assertEqual(Build_modversion.update_all_compatible(22), 2)
+        self.graph.assert_called_once_with(cursor)
+        inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO" in c.args[0]]
+        self.assertEqual(inserts, [(13, 22)])
+
+    def test_dropdown_replacement_checks_membership_and_rolls_back_missing_dependency(self):
+        conn = Mock()
+        cursor = conn.cursor.return_value
+        selected = dict(mod_id=1, current_mod_id=1, minecraft="1.7.10", build_modloader="FORGE",
+                        version="1.7.10-2", mcversion="1.7.10", modloader="FORGE", modtype="MOD")
+        self.graph.return_value = {1: [dict(dependency_mod_id=2, dependency_name="Library")]}
+        cursor.fetchone.side_effect = [None, selected, None]
+        cursor.fetchall.return_value = [{"mod_id": 1}]
+        with patch("models.modversion.Database.get_connection", return_value=conn):
+            with self.assertRaisesRegex(ValueError, "no longer exists"):
+                Modversion.update_modversion_in_build(10, 11, 22)
+            self.assertIn("JOIN build_modversion", cursor.execute.call_args.args[0])
+            self.assertIn("FOR UPDATE", cursor.execute.call_args.args[0])
+            with self.assertRaisesRegex(MissingDependencyVersionError, "Library"):
+                Modversion.update_modversion_in_build(10, 11, 22)
+        self.assertEqual(conn.rollback.call_count, 2)
+        conn.commit.assert_not_called()
 
     def test_existing_release_preview_and_apply_both_reuse_without_fetching(self):
         self.stored.return_value = SimpleNamespace(id=7, version="1.7.10-1.0",

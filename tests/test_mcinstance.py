@@ -471,7 +471,8 @@ class MCInstanceJarTests(unittest.TestCase):
             self.assertEqual(final_jar.read_bytes(), jar_data)
             self.assertEqual(jar_hash, md5(jar_data))
             update_hash.assert_called_once_with(
-                9, md5(jar_data), len(jar_data)
+                9, md5(jar_data), len(jar_data),
+                archive_md5=md5(package_data), archive_jar_path="original-name.jar",
             )
             r2.upload_file.assert_called_once_with(
                 str(final_jar),
@@ -613,7 +614,9 @@ class MCInstanceJarTests(unittest.TestCase):
             )
 
         self.assertEqual(jar_hash, md5(jar_data))
-        update_hash.assert_called_once_with(9, md5(jar_data), len(jar_data))
+        update_hash.assert_called_once_with(
+            9, md5(jar_data), len(jar_data), archive_md5=md5(package_data), archive_jar_path=None
+        )
 
     def test_create_legacy_jar_downloads_missing_local_package(self):
         jar_data = b"legacy remote jar"
@@ -655,7 +658,10 @@ class MCInstanceJarTests(unittest.TestCase):
             timeout=(5, 60),
         )
         response.raise_for_status.assert_called_once_with()
-        update_hash.assert_called_once_with(9, md5(jar_data), len(jar_data))
+        update_hash.assert_called_once_with(
+            9, md5(jar_data), len(jar_data),
+            archive_md5=md5(package_data), archive_jar_path="original-name.jar",
+        )
 
     def test_create_legacy_jar_reads_md5_repository_path(self):
         jar_data = b"legacy repository jar"
@@ -692,7 +698,10 @@ class MCInstanceJarTests(unittest.TestCase):
 
         self.assertEqual(jar_hash, md5(jar_data))
         get.assert_not_called()
-        update_hash.assert_called_once_with(9, md5(jar_data), len(jar_data))
+        update_hash.assert_called_once_with(
+            9, md5(jar_data), len(jar_data),
+            archive_md5=md5(package_data), archive_jar_path="original-name.jar",
+        )
 
     def test_create_legacy_jar_rejects_a_changed_package(self):
         package_data = self.legacy_package()
@@ -842,8 +851,10 @@ class MCInstanceJarTests(unittest.TestCase):
         cursor.fetchall.return_value = [{"id": 9}, {"id": 10}]
         cursor.rowcount = 1
         prepared = [
-            SimpleNamespace(version_id=9, jar_md5="a" * 32, jar_filesize=10),
-            SimpleNamespace(version_id=10, jar_md5="b" * 32, jar_filesize=20),
+            SimpleNamespace(version_id=9, jar_md5="a" * 32, jar_filesize=10,
+                            archive_md5="c" * 32, archive_jar_path="original.jar"),
+            SimpleNamespace(version_id=10, jar_md5="b" * 32, jar_filesize=20,
+                            archive_md5="d" * 32, archive_jar_path="new.jar"),
         ]
 
         with patch(
@@ -852,7 +863,9 @@ class MCInstanceJarTests(unittest.TestCase):
         ):
             MCInstanceJar._commit_none_mod(3, prepared)
 
-        self.assertEqual(cursor.execute.call_count, 5)
+        self.assertEqual(cursor.execute.call_count, 7)
+        self.assertEqual([item.args[1][2] for item in cursor.execute.call_args_list
+                          if "archive_jar_path" in item.args[0]], ["original.jar", "new.jar"])
         cursor.execute.assert_any_call(
             """UPDATE modversions
                        SET jarmd5 = %s, jarfilesize = %s

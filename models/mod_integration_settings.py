@@ -22,6 +22,10 @@ class IntegrationChangedError(ValueError):
     pass
 
 
+class VersionNameTaken(IntegrationChangedError):
+    """Another import now owns the selected repository paths."""
+
+
 @dataclass(frozen=True)
 class ModIntegrationSettings:
     installed_jar_filename: str | None = None
@@ -44,9 +48,8 @@ class ModIntegrationSettings:
             raise IntegrationChangedError("The mod or its integration changed during the import. Try again.")
 
     def save(self, cur, mod_id):
-        if not self.installed_jar_filename and not self.dependency_overrides:
-            cur.execute("DELETE FROM mod_integration_settings WHERE mod_id = %s", (mod_id,))
-            return
+        # A saved NULL is an explicit reset. Removing the row would revive
+        # a historical filename when the newest version is unlinked.
         overrides = json.dumps(self.dependency_overrides, sort_keys=True) if self.dependency_overrides else None
         cur.execute(
             """INSERT INTO mod_integration_settings

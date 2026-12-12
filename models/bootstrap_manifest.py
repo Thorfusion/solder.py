@@ -432,16 +432,14 @@ class BootstrapManifest:
                 modtype,
                 native_downloads,
             )
-            # Other launchers can use a native filename known only at export.
-            known_path = managed or (
-                owner == "launcher" and (technic_native or getattr(package, "installed_jar_filename", None))
-            )
-            if download["format"] == "jar" and known_path and (state != 2 or grouped):
-                destinations.add(
-                    download["path"].removeprefix("mods/"),
-                    getattr(package, "side", "BOTH"),
-                    membership_id,
-                )
+            if state != 2 or grouped:
+                side = getattr(package, "side", "BOTH")
+                if owner == "launcher" and technic_native:
+                    destinations.add_archive(package, side, membership_id)
+                elif download["format"] == "jar" and (
+                    managed or (owner == "launcher" and getattr(package, "installed_jar_filename", None))
+                ):
+                    destinations.add(download["path"].removeprefix("mods/"), side, membership_id)
             package_dependencies = []
             for dependency in dependencies.get(
                 getattr(package, "mod_id", None), []

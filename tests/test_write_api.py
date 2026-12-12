@@ -364,6 +364,50 @@ class WriteApiRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("md5", response.get_json()["error"])
 
+    def test_changing_a_verified_jar_hash_requires_unlinking_first(self):
+        current = version_row(jarmd5="a" * 32, jarfilesize=123, integration_version_id="RELEASE")
+        for digest in ("b" * 32, None):
+            connection = Mock()
+            cursor = connection.cursor.return_value
+            cursor.fetchone.return_value = dict(current, verified_release=True)
+            with (
+                self.subTest(digest=digest),
+                patch.object(WriteApiStore, "get_mod", return_value=mod_row(integration_provider=MODRINTH)),
+                patch.object(WriteApiStore, "get_modversion", return_value=current),
+                patch("models.write_api.Database.get_connection", return_value=connection),
+            ):
+                response = self.client.put(
+                    "/api/mod/example-mod/1.0", json={"jarmd5": digest}, headers=self.headers
+                )
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("Unlink", response.json["error"])
+            self.assertIn("FOR UPDATE", cursor.execute.call_args.args[0])
+            connection.rollback.assert_called_once()
+            connection.commit.assert_not_called()
+
+    def test_repeating_verified_jar_hash_preserves_size_and_manual_changes_clear_it(self):
+        for verified, digest in ((True, "A" * 32), (False, "b" * 32)):
+            current = version_row(jarmd5="a" * 32, jarfilesize=123)
+            connection = Mock()
+            cursor = connection.cursor.return_value
+            cursor.fetchone.return_value = dict(current, verified_release=verified)
+            cursor.fetchall.return_value = []
+            with (
+                self.subTest(verified=verified),
+                patch.object(WriteApiStore, "get_mod", return_value=mod_row()),
+                patch.object(WriteApiStore, "get_modversion", return_value=current),
+                patch("models.write_api.Database.get_connection", return_value=connection),
+                patch.object(WriteApiStore, "_update") as update,
+            ):
+                response = self.client.put(
+                    "/api/mod/example-mod/1.0", json={"jarmd5": digest}, headers=self.headers
+                )
+            self.assertEqual(response.status_code, 200)
+            changes = {"jarmd5": digest.lower()}
+            if not verified:
+                changes["jarfilesize"] = None
+            update.assert_called_once_with(cursor, "modversions", current["id"], changes)
+
     def test_modversion_rejects_jar_filesize_without_jar_hash(self):
         with (
             patch("api_write.WriteApiStore.get_mod", return_value=mod_row()),

@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -32,7 +31,7 @@ from .compatibility import (
     normalize_modloaders,
     version_is_compatible,
 )
-from .database import Database, transaction
+from .database import transaction
 from .github_config import (
     GitHubClient,
     GitHubConfigError,
@@ -53,7 +52,8 @@ from .maven import (
 )
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
-from .mod_integration_settings import IntegrationChangedError, ModIntegrationSettings
+from .mod_files import publish_exclusive
+from .mod_integration_settings import IntegrationChangedError, ModIntegrationSettings, VersionNameTaken
 from .modversion import Modversion
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
@@ -92,7 +92,7 @@ class _ImportArtifacts:
     """Track only repository files created by this import for rollback."""
 
     def __init__(self):
-        self.files = []
+        self.files = ExitStack()
         self.keys = []
 
     @staticmethod
@@ -133,18 +133,7 @@ class _ImportArtifacts:
 
     def publish(self, staged, destination):
         try:
-            try:
-                os.link(staged, destination)
-            except FileExistsError:
-                raise
-            except (OSError, NotImplementedError):
-                # Some mounted volumes cannot create hard links. Exclusive
-                # creation preserves the no-overwrite guarantee on these too.
-                with staged.open("rb") as source, destination.open("xb") as target:
-                    self.files.append((destination, os.fstat(target.fileno())))
-                    shutil.copyfileobj(source, target)
-            else:
-                self.files.append((destination, staged.stat()))
+            publish_exclusive(staged, destination, self.files)
         except FileExistsError as error:
             if not self._matches(staged, destination):
                 raise IntegrationError(
@@ -173,14 +162,7 @@ class _ImportArtifacts:
             self.keys.append((key, marker))
 
     def rollback(self, client, bucket):
-        for path, metadata in self.files:
-            try:
-                if os.path.samestat(path.lstat(), metadata):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                logger.warning("Unable to remove a rolled-back integration artifact.", exc_info=True)
+        self.files.close()
         for key, marker in self.keys:
             try:
                 current = client.head_object(Bucket=bucket, Key=key)
@@ -770,7 +752,7 @@ class ModrinthProvider(ExternalProvider):
             raise IntegrationError("The selected version belongs to another project.")
         return version
 
-    def get_versions(self, project_versions, minecraft, modloader=None):
+    def get_versions(self, project_versions, minecraft, modloader=None, *, allow_missing=False):
         """Resolve exact project/version pairs with Modrinth's batch endpoint."""
         requested = {}
         for project_id, version_id in project_versions:
@@ -807,7 +789,7 @@ class ModrinthProvider(ExternalProvider):
                     )
                 resolved[version.version_id] = version
 
-        if set(resolved) != set(requested):
+        if not allow_missing and set(resolved) != set(requested):
             raise IntegrationError(
                 "One or more selected Modrinth versions are no longer available."
             )
@@ -1350,9 +1332,8 @@ class ModIntegration:
             "processed": set(),
             "created_mods": set(),
             "linked_mods": [],
-            "created_versions": set(),
+            "created_versions": {},
             "dependency_edges": [],
-            "artifacts": [],
         }
         imported = []
         created = 0
@@ -1577,12 +1558,18 @@ class ModIntegration:
             raise IntegrationError(
                 "The managed mod slug is too long to create repository files."
             )
-        version = version[:maximum_length]
-        if Modversion.version_exists(mod.id, version):
-            suffix = hashlib.sha256(
-                external_version.version_id.encode("utf-8")
-            ).hexdigest()[:12]
-            version = f"{version[:maximum_length - 13]}-{suffix}"
+        base = version[:maximum_length]
+        version = base
+        # Unlinking keeps both the local row and its files, including names
+        # that already have a provider-ID suffix. Never reuse an occupied name.
+        attempt = 0
+        while Modversion.version_exists(mod.id, version):
+            seed = external_version.version_id
+            if attempt:
+                seed = f"{seed}:{attempt}"
+            suffix = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+            version = f"{base[:maximum_length - 13]}-{suffix}"
+            attempt += 1
         return version
 
     @classmethod
@@ -1645,6 +1632,12 @@ class ModIntegration:
                 integration_mod=mod,
             )
             return MaterializedVersion(version, True)
+        except VersionNameTaken as error:
+            # A competing writer committed the files at these paths.
+            raced = Modversion.get_by_integration(mod.id, external.version_id)
+            if raced:
+                return MaterializedVersion(raced, False)
+            raise IntegrationError(str(error)) from error
         except IntegrationChangedError:
             artifacts.rollback(r2_client, r2_bucket)
             raise
@@ -1829,6 +1822,7 @@ class ModIntegration:
             }
         preview = dependency_context.get("preview")
         overrides = dependency_context.get("overrides", {})
+        inherited = dependency_context.get("inherited", {})
         # A mod may also be upgraded as a dependency of another project.
         # Apply the saved rules for this branch without affecting siblings.
         for ancestor in dependency_path[1:]:
@@ -1848,7 +1842,7 @@ class ModIntegration:
             elif version_id:
                 # A replacement may deliberately bypass an incompatible original.
                 # Resolve its project identity before applying compatibility rules.
-                if preview is not None or overrides:
+                if preview is not None or overrides or inherited:
                     versions = dependency_context.setdefault("by_id", {})
                     if version_id not in versions:
                         versions[version_id] = provider._exact_version(version_id)
@@ -1866,7 +1860,7 @@ class ModIntegration:
             previous = dependencies.get(project_id)
             if (
                 project_id in dependencies
-                and project_id not in overrides
+                and project_id not in overrides and project_id not in inherited
                 and previous[0] != version_id
             ):
                 raise IntegrationError(
@@ -1895,8 +1889,15 @@ class ModIntegration:
                     "action": "import", "mod_slug": None,
                 }
                 preview["dependencies"].append(entry)
-            if project_id in overrides:
-                slug = overrides[project_id]
+            if project_id in overrides or project_id in inherited:
+                choices = set(inherited.get(project_id, ()))
+                if project_id in overrides:
+                    choices.add(overrides[project_id])
+                if len(choices) != 1:
+                    raise IntegrationError(
+                        f'Conflicting dependency overrides for Modrinth project "{project_id}" in this build.'
+                    )
+                slug = choices.pop()
                 replacement = None
                 if slug is not None:
                     replacements = dependency_context["replacements"]
@@ -2013,110 +2014,106 @@ class ModIntegration:
                 ) from error
 
     @staticmethod
-    def _rollback_modrinth_materialization(
-        context, *, r2_client=None, r2_bucket=None
-    ):
-        """Compensate committed graph nodes when a top-level import fails."""
-        version_ids = tuple(sorted(context.get("created_versions", ())))
-        mod_ids = tuple(sorted(context.get("created_mods", ())))
-        connection = Database.get_connection()
-        if connection is None:
-            logger.error(
-                "Unable to roll back a failed Modrinth dependency import: "
-                "the database is unavailable."
-            )
-            return
-        cursor = connection.cursor()
-        try:
-            for mod_id, dependency_mod_id in reversed(
-                context.get("dependency_edges", ())
-            ):
-                cursor.execute(
-                    """DELETE FROM mod_dependencies
-                       WHERE mod_id = %s AND dependency_mod_id = %s""",
-                    (mod_id, dependency_mod_id),
-                )
-            if version_ids:
-                placeholders = ", ".join(["%s"] * len(version_ids))
-                cursor.execute(
-                    f"""DELETE build_optional_group_items
-                        FROM build_optional_group_items
-                        INNER JOIN build_modversion
-                            ON build_modversion.id =
-                               build_optional_group_items.build_modversion_id
-                        WHERE build_modversion.modversion_id
-                              IN ({placeholders})""",  # nosec B608
-                    version_ids,
-                )
-                cursor.execute(
-                    f"DELETE FROM build_modversion WHERE modversion_id "
-                    f"IN ({placeholders})",  # nosec B608
-                    version_ids,
-                )
-                for table in (
-                    "modversion_download_overrides",
-                    "modversion_download_sources",
-                    "modversion_provider_ids",
-                    "modversion_minecraft_versions",
-                ):
-                    cursor.execute(
-                        f"DELETE FROM {table} WHERE modversion_id "
-                        f"IN ({placeholders})",  # nosec B608
-                        version_ids,
-                    )
-                cursor.execute(
-                    f"DELETE FROM modversions WHERE id "
-                    f"IN ({placeholders})",  # nosec B608
-                    version_ids,
-                )
-            if mod_ids:
-                placeholders = ", ".join(["%s"] * len(mod_ids))
-                cursor.execute(
-                    f"""DELETE FROM mods
-                        WHERE id IN ({placeholders})
-                          AND NOT EXISTS (
-                              SELECT 1 FROM modversions
-                              WHERE modversions.mod_id = mods.id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM mod_dependencies
-                              WHERE mod_dependencies.mod_id = mods.id
-                                 OR mod_dependencies.dependency_mod_id = mods.id
-                          )""",  # nosec B608
-                    mod_ids,
-                )
-            for mod_id, provider, project_id, old_side, linked_side in reversed(
-                context.get("linked_mods", ())
-            ):
-                cursor.execute(
-                    """UPDATE mods
-                       SET integration_provider = NULL,
-                           integration_project_id = NULL,
-                           side = IF(side = %s, %s, side)
-                        WHERE id = %s
-                          AND integration_provider = %s
-                          AND integration_project_id = %s
-                          AND NOT EXISTS (
-                              SELECT 1 FROM modversions
-                              WHERE modversions.mod_id = mods.id
-                                AND modversions.integration_version_id IS NOT NULL
-                          )""",
-                    (linked_side, old_side, mod_id, provider, project_id),
-                )
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            logger.error(
-                "Unable to roll back a failed Modrinth dependency import.",
-                exc_info=True,
-            )
-            return
-        finally:
-            cursor.close()
-            connection.close()
+    def _rollback_candidates(cur, context):
+        """Lock imported releases and retain any adopted by another build."""
+        ids = tuple(sorted(context.get("created_versions", ())))
+        if not ids:
+            return (), set()
+        placeholders = ", ".join(["%s"] * len(ids))
+        cur.execute(
+            f"""SELECT v.id, v.mod_id, b.id AS membership, d.mod_id AS parent
+                FROM modversions AS v
+                LEFT JOIN build_modversion AS b ON b.modversion_id = v.id
+                LEFT JOIN mod_dependencies AS d ON d.dependency_mod_id = v.mod_id
+                WHERE v.id IN ({placeholders}) FOR UPDATE""",  # nosec B608
+            ids,
+        )
+        releases = {}
+        retained = set()
+        created_mods = context.get("created_mods", ())
+        edges = set(context.get("dependency_edges", ()))
+        children = {}
+        for row in cur.fetchall():
+            mod_id, parent = row["mod_id"], row["parent"]
+            releases[row["id"]] = mod_id
+            if row["membership"] is not None:
+                retained.add(mod_id)
+            if parent is not None:
+                children.setdefault(parent, set()).add(mod_id)
+                if mod_id in created_mods and (parent, mod_id) not in edges:
+                    retained.add(mod_id)
 
-        for artifact in reversed(context.get("artifacts", ())):
-            artifact.rollback(r2_client, r2_bucket)
+        # A build can adopt a release without automatically adding its children.
+        # Keep its entire dependency chain and the edges that describe it.
+        for parent, child in edges:
+            children.setdefault(parent, set()).add(child)
+        pending = list(retained)
+        while pending:
+            for child in children.get(pending.pop(), ()):
+                if child not in retained:
+                    retained.add(child)
+                    pending.append(child)
+        return tuple(v for v in ids if v in releases and releases[v] not in retained), retained
+
+    @classmethod
+    def _rollback_modrinth_materialization(
+        cls, context, *, r2_client=None, r2_bucket=None
+    ):
+        """Undo only the parts of a failed import that still belong to it."""
+        try:
+            with transaction() as cursor:
+                unused, retained = cls._rollback_candidates(cursor, context)
+                for parent, child in reversed(context.get("dependency_edges", ())):
+                    if parent not in retained:
+                        cursor.execute(
+                            """DELETE FROM mod_dependencies
+                               WHERE mod_id = %s AND dependency_mod_id = %s""",
+                            (parent, child),
+                        )
+                Modversion.delete_rows(cursor, unused, delete_memberships=False)
+                mod_ids = tuple(sorted(set(context.get("created_mods", ())) - retained))
+                if mod_ids:
+                    placeholders = ", ".join(["%s"] * len(mod_ids))
+                    cursor.execute(
+                        f"""DELETE FROM mods
+                            WHERE id IN ({placeholders})
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM modversions
+                                  WHERE modversions.mod_id = mods.id
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM mod_dependencies
+                                  WHERE mod_dependencies.mod_id = mods.id
+                                     OR mod_dependencies.dependency_mod_id = mods.id
+                              )""",  # nosec B608
+                        mod_ids,
+                    )
+                for mod_id, provider, project_id, old_side, linked_side in reversed(
+                    context.get("linked_mods", ())
+                ):
+                    if mod_id in retained:
+                        continue
+                    cursor.execute(
+                        """UPDATE mods
+                           SET integration_provider = NULL,
+                               integration_project_id = NULL,
+                               side = IF(side = %s, %s, side)
+                            WHERE id = %s
+                              AND integration_provider = %s
+                              AND integration_project_id = %s
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM modversions
+                                  WHERE modversions.mod_id = mods.id
+                                    AND modversions.integration_version_id IS NOT NULL
+                              )""",
+                        (linked_side, old_side, mod_id, provider, project_id),
+                    )
+        except Exception:
+            logger.exception("Unable to roll back a failed Modrinth dependency import.")
+            return
+
+        for version_id in reversed(unused):
+            context["created_versions"][version_id].rollback(r2_client, r2_bucket)
 
     @classmethod
     def materialize(
@@ -2137,6 +2134,7 @@ class ModIntegration:
         _dependency_context=None,
         _stored_minecraft=None,
         _stored_modloader=None,
+        _build_rules=None,
         resolve_dependencies=True,
         dependency_overrides=None,
         _preview=False,
@@ -2166,9 +2164,16 @@ class ModIntegration:
         if dependency_overrides and not (root_graph and resolve_dependencies):
             raise IntegrationError("Dependency overrides require Modrinth dependency resolution.")
         if root_graph or _preview:
+            # A library can be updated independently of the parent that chose
+            # its fork. Inherited choices belong to this build, never to the
+            # library's own persistent settings.
+            if root_graph and resolve_dependencies and getattr(build, "id", None) is not None:
+                if _build_rules is None:
+                    _build_rules = ModDependency.inherited_for_build(build.id)
             _dependency_context = {
                 "resolve": resolve_dependencies,
                 "overrides": dependency_overrides,
+                "inherited": (_build_rules or {}).get(mod.id, {}),
                 "explicit_overrides": explicit_overrides,
                 "replacements": {},
                 "externals": {},
@@ -2176,9 +2181,8 @@ class ModIntegration:
                 "processed": set(),
                 "created_mods": set(),
                 "linked_mods": [],
-                "created_versions": set(),
+                "created_versions": {},
                 "dependency_edges": [],
-                "artifacts": [],
             }
         if _preview or dependency_overrides:
             # Validate the complete graph before an override can cause an import.
@@ -2198,6 +2202,22 @@ class ModIntegration:
             }
             if unknown and explicit_overrides:
                 raise IntegrationError("Unknown dependency project IDs: " + ", ".join(sorted(unknown)))
+            old_replacements = {
+                slug for project, slug in saved.dependency_overrides.items()
+                if slug and _preview and explicit_overrides and dependency_overrides.get(project) != slug
+            }
+            if old_replacements or (dependency_overrides and not reused):
+                graph = ModDependency.graph()
+            if old_replacements:
+                retained = old_replacements.intersection(
+                    edge["name"] for edge in ModDependency.reachable_edges(graph, [mod.id])
+                )
+                if retained:
+                    plan["warnings"] = [
+                        f'The previous replacement "{slug}" is still required by a saved Solder dependency. '
+                        "Changing the override will keep this dependency."
+                        for slug in sorted(retained)
+                    ]
             if dependency_overrides and not reused:
                 # The build editor also walks previously declared edges, even
                 # those attached to a local replacement or a nested dependency.
@@ -2206,7 +2226,7 @@ class ModIntegration:
                     for item in _dependency_context[group].values() if item and item.id
                 }
                 plan["conflicts"].extend(
-                    ModDependency.conflicts(ModDependency.graph(), roots, dependency_overrides)
+                    ModDependency.conflicts(graph, roots, dependency_overrides)
                 )
             if _preview:
                 return plan
@@ -2244,7 +2264,6 @@ class ModIntegration:
                     "linked_mods",
                     "created_versions",
                     "dependency_edges",
-                    "artifacts",
                 )
             )
             if changed_graph:
@@ -2480,6 +2499,7 @@ class ModIntegration:
                 integration_version_id=external.version_id,
                 jarfilesize=jar_filesize,
                 installed_jar_filename=installed_jar_filename,
+                archive_jar_path=installed_jar_filename or jar_filename,
                 integration_mod=mod,
                 integration_settings=settings,
                 download_source=cls._provider_download_source(
@@ -2487,11 +2507,13 @@ class ModIntegration:
                 ),
             )
             if _dependency_context is not None:
-                _dependency_context.setdefault("created_versions", set()).add(
-                    version.id
-                )
-                _dependency_context.setdefault("artifacts", []).append(artifacts)
+                _dependency_context.setdefault("created_versions", {})[version.id] = artifacts
             return MaterializedVersion(version, True)
+        except VersionNameTaken as error:
+            raced = Modversion.get_by_integration(mod.id, external.version_id)
+            if raced:
+                return MaterializedVersion(raced, False)
+            raise IntegrationError(str(error)) from error
         except IntegrationChangedError:
             artifacts.rollback(r2_client, r2_bucket)
             raise

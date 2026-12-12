@@ -176,13 +176,14 @@ R2 = boto3.client('s3',
                   aws_secret_access_key=R2_SECRET_KEY)
 
 
-def _materialize_integration_version(mod_id, build_id, version_id):
+def _materialize_integration_version(mod_id, build_id, version_id, *, build=None, build_rules=None):
     if User.get_permission_token(session["token"], "mods_manage") == 0:
         raise IntegrationError(
             "Mod management permission is required to import a provider version."
         )
     mod = Mod.get_by_id(mod_id)
-    build = Build.get_by_id(build_id)
+    if build is None:
+        build = Build.get_by_id(build_id)
     if mod is None or build is None:
         raise IntegrationError("The selected mod or build no longer exists.")
     try:
@@ -194,6 +195,7 @@ def _materialize_integration_version(mod_id, build_id, version_id):
             UPLOAD_FOLDER,
             r2_client=R2 if R2_BUCKET else None,
             r2_bucket=R2_BUCKET,
+            _build_rules=build_rules,
         )
     except IntegrationError:
         raise
@@ -1803,10 +1805,11 @@ def modpackbuild(id):
                     integrated_mods, build, user_id
                 )
                 integration_errors.extend(lookup_errors)
+                build_rules = ModDependency.inherited_for_build(id) if latest_versions else {}
                 for mod_id, latest in latest_versions.items():
                     try:
                         materialized = _materialize_integration_version(
-                            mod_id, id, latest.version_id
+                            mod_id, id, latest.version_id, build=build, build_rules=build_rules
                         )
                         preferred_versions[mod_id] = materialized.version.id
                     except IntegrationError as error:
@@ -1880,13 +1883,16 @@ def modpackbuild(id):
                         current.mod_id, id, integration_version
                     )
                     selected_version = materialized.version.id
-                Modversion.update_modversion_in_build(
+                added_dependencies = Modversion.update_modversion_in_build(
                     request.form["selmodver_oldver"], selected_version, id
                 )
             except (IncompatibleModVersionError, IntegrationError, ValueError) as error:
                 flash(str(error), "error")
                 return redirect(url_for("asite.modpackbuild", id=id))
-            flash("updated " + id, "success")
+            message = "updated " + id
+            if added_dependencies:
+                message += " with required dependencies: " + ", ".join(added_dependencies)
+            flash(message, "success")
             return redirect(url_for("asite.modpackbuild", id=id))
         if "delete_submit" in request.form:
             if User.get_permission_token(session["token"], "modpacks_delete") == 0:
@@ -3075,11 +3081,13 @@ def modlibrary_post():
                     )
                     staged_jar = None
                     actual_jarfilesize = None
+                    archive_jar_path = None
                     if jarmd5 != "0":
-                        Mod.extract_jar_from_zip(
+                        archive_jar_path = Mod.extract_jar_from_zip(
                             staged_zip,
                             output_name=jarfilename,
                             expected_md5=jarmd5,
+                            return_archive_path=True,
                             allow_any_jar=(
                                 str(getattr(mod, "modtype", "MOD")).upper()
                                 == "LAUNCHER"
@@ -3087,6 +3095,8 @@ def modlibrary_post():
                         )
                         staged_jar = Path(staging_directory, jarfilename)
                         actual_jarfilesize = staged_jar.stat().st_size
+                    elif str(getattr(mod, "modtype", "MOD")).upper() in {"MOD", "NONE"}:
+                        archive_jar_path = Mod.single_archive_jar_path(staged_zip)
 
                     actual_filesize = staged_zip.stat().st_size
                     final_zip = destination_folder / filename
@@ -3123,6 +3133,7 @@ def modlibrary_post():
                             jarmd5.lower(),
                             modloader=request.form.getlist("modloader"),
                             jarfilesize=actual_jarfilesize,
+                            archive_jar_path=archive_jar_path,
                         )
                     except Exception:
                         for moved_file in reversed(moved_files):

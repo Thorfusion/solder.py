@@ -745,9 +745,6 @@ def _modversion_values(data, *, partial=False):
         "jarfilesize",
         _integer(data, "jarfilesize", minimum=0, nullable=True),
     )
-    if "jarmd5" in values and "jarfilesize" not in values:
-        # A changed JAR hash invalidates the size recorded for the old JAR.
-        values["jarfilesize"] = None
     if (
         not partial
         and values.get("jarfilesize") is not None

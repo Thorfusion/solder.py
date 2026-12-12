@@ -209,6 +209,8 @@ class Database:
         modversion_id INT NOT NULL PRIMARY KEY,
         jar_url VARCHAR(2048) NULL,
         installed_jar_filename VARCHAR(255) NULL,
+        archive_jar_path VARCHAR(255) NULL,
+        archive_md5 CHAR(32) NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )""" + TABLE_OPTIONS
@@ -487,6 +489,18 @@ class Database:
             "ALTER TABLE modversion_download_overrides "
             "MODIFY jar_url VARCHAR(2048) NULL, "
             "ADD COLUMN installed_jar_filename VARCHAR(255) NULL AFTER jar_url",
+        ),
+        (
+            "modversion_download_overrides",
+            "archive_jar_path",
+            "ALTER TABLE modversion_download_overrides "
+            "ADD COLUMN archive_jar_path VARCHAR(255) NULL",
+        ),
+        (
+            "modversion_download_overrides",
+            "archive_md5",
+            "ALTER TABLE modversion_download_overrides "
+            "ADD COLUMN archive_md5 CHAR(32) NULL",
         ),
         (
             "modversions",

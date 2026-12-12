@@ -19,11 +19,26 @@ from models.integration import (  # noqa: E402
     MAVEN, MODRINTH, ExternalVersion, IntegrationError, ModIntegration,
 )
 from models.mcinstance import MCInstanceExport, MCInstanceExportError, MCInstancePackage  # noqa: E402
+from models.mod import Mod  # noqa: E402
 from models.modversion import Modversion  # noqa: E402
 from models.platform_export import NativeModrinthFile, PlatformPackExport  # noqa: E402
 
 
 class InstalledJarFilenameTests(unittest.TestCase):
+    def test_prebuilt_zip_records_one_unambiguous_jar_path(self):
+        for members, expected in (
+            (["mods/+legacy.jar", "config/test.cfg"], "+legacy.jar"),
+            (["mods/1.7.10/legacy.jar"], "1.7.10/legacy.jar"),
+            (["mods/legacy.jar", "mods/extra.jar"], None),
+            (["mods/../other.jar", "bin/modpack.jar"], None),
+        ):
+            with self.subTest(members=members):
+                data = io.BytesIO()
+                with zipfile.ZipFile(data, "w") as archive:
+                    for member in members:
+                        archive.writestr(member, b"contents")
+                self.assertEqual(Mod.single_archive_jar_path(data), expected)
+
     def test_downloader_collisions_are_checked_per_install_side(self):
         base = "https://cdn.example.test/mods/"
         build = SimpleNamespace(
@@ -72,9 +87,10 @@ class InstalledJarFilenameTests(unittest.TestCase):
             connection = Mock()
             cursor = connection.cursor.return_value
             cursor.lastrowid = 13
-            cursor.fetchone.return_value = dict(
-                name=mod.name, integration_provider=source, integration_project_id="PROJECT"
-            )
+            cursor.fetchone.side_effect = [
+                dict(name=mod.name, integration_provider=source, integration_project_id="PROJECT"),
+                None,
+            ]
             bucket = Mock()
             with (
                 self.subTest(source=source),
@@ -94,7 +110,7 @@ class InstalledJarFilenameTests(unittest.TestCase):
                 self.assertEqual(result.version.jarmd5, md5)
                 saved = [call.args[1] for call in cursor.execute.call_args_list
                          if "INSERT INTO modversion_download_overrides" in call.args[0]]
-                self.assertEqual(saved, [(13, "+unimixins.jar", None)])
+                self.assertEqual(saved, [(13, "+unimixins.jar", None, "+unimixins.jar", result.version.md5)])
                 root = Path(directory, "mixins")
                 self.assertEqual((root / "mixins-1.7.10-1.0.jar").read_bytes(), data)
                 with zipfile.ZipFile(root / "mixins-1.7.10-1.0.zip") as archive:
@@ -134,6 +150,7 @@ class InstalledJarFilenameTests(unittest.TestCase):
         Modversion._store_jar_url_override(cursor, 13, None)
         guarded_delete, clear_url = cursor.execute.call_args_list
         self.assertIn("AND installed_jar_filename IS NULL", guarded_delete.args[0])
+        self.assertIn("AND archive_jar_path IS NULL", guarded_delete.args[0])
         self.assertIn("SET jar_url = NULL WHERE modversion_id = %s", clear_url.args[0])
         self.assertEqual(clear_url.args[1], (13,))
 

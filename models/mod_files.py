@@ -1,9 +1,11 @@
-"""Remove exact repository artifacts after a library deletion commits."""
+"""Publish and remove repository artifacts without clobbering replacements."""
 
 import errno
 from functools import partial
 import logging
+import os
 from pathlib import Path
+import shutil
 
 from botocore.exceptions import ClientError
 
@@ -12,6 +14,32 @@ from .repository_url import is_repository_component
 
 
 logger = logging.getLogger(__name__)
+
+
+def _remove_created_file(path, metadata):
+    try:
+        if os.path.samestat(path.lstat(), metadata):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("Unable to roll back repository file %r", path, exc_info=True)
+
+
+def publish_exclusive(staged, destination, rollback):
+    """Publish once and register only the file we created with the rollback stack."""
+    try:
+        os.link(staged, destination)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError):
+        # Some mounted volumes lack hard links. Exclusive creation also protects
+        # concurrent uploads there. Register before copying in case the disk fills.
+        with staged.open("rb") as source, destination.open("xb") as target:
+            rollback.callback(_remove_created_file, destination, os.fstat(target.fileno()))
+            shutil.copyfileobj(source, target)
+    else:
+        rollback.callback(_remove_created_file, destination, staged.stat())
 
 
 class ModFiles:

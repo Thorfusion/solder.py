@@ -1862,6 +1862,9 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=SimpleNamespace(version=SimpleNamespace(id=33)),
             ) as materialize,
             patch(
+                "asite.ModDependency.inherited_for_build", return_value={9: {"LIB": {"fork"}}}
+            ) as rules,
+            patch(
                 "asite.Build_modversion.update_all_compatible", return_value=2
             ) as update_all,
         ):
@@ -1870,7 +1873,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 302)
-        materialize.assert_called_once_with(9, "7", "LATEST")
+        rules.assert_called_once_with("7")
+        materialize.assert_called_once_with(
+            9, "7", "LATEST", build=build, build_rules=rules.return_value
+        )
         update_all.assert_called_once_with("7", {9: 33})
 
     def test_check_updates_marks_rows_without_importing_or_updating(self):
@@ -2581,6 +2587,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 jar_md5,
                 modloader=["FORGE", "FABRIC"],
                 jarfilesize=len(jar_data),
+                archive_jar_path="browser-name.jar",
             )
             artifact_dir = Path(directory, "example-mod")
             self.assertEqual(

@@ -175,9 +175,9 @@ Authorization: Bearer 12|TOKEN_SECRET
 
 New imports return `201`. Reusing a stored release returns `200`. Its preview
 reports `already_imported: true` with no planned imports unless you explicitly
-request new overrides. To preview
-the default dependency resolution, remove `resolve_dependencies` and add
-`"dry_run": true`. Review `dependencies` and `conflicts` before applying.
+request new overrides. To preview default dependency resolution, remove
+`resolve_dependencies` and add `"dry_run": true`. Review `dependencies`,
+`conflicts` and any `warnings` before applying.
 A preview reads provider metadata without saving files or database changes.
 
 Use Modrinth **project IDs** from the preview to redirect a dependency to
@@ -194,11 +194,14 @@ a compatible local fork or skip it with `null`. Overrides apply recursively.
 
 Keep resolution enabled when using overrides. Unknown IDs and conflicting
 saved dependencies, including indirect dependencies, block the import.
-Replacements become saved Solder dependencies. Skipping a dependency
-does not remove a saved relationship.
+Replacements become saved Solder dependencies. If a previous replacement
+is still required, the preview warns you. Remove the old relationship under
+**Required dependencies** if you no longer need it.
 
 **Update All** and later imports reuse the mod's saved `dependency_overrides`
-and `installed_jar_filename`. Read them in `update_settings` on
+and `installed_jar_filename`. When updating a library within a build, solder.py
+also applies the overrides of mods in that build that require the library.
+Read a mod's own settings in `update_settings` on
 `GET /api/mod/{slug}/integration`. Omit either field to keep it. Send an
 empty object to reset the overrides or an empty filename to restore default
 naming on a new release. `resolve_dependencies: false` applies only to the
@@ -282,6 +285,10 @@ With neither a configured repository nor a local ZIP, a local JAR with a
 stored MD5 also works. A successful link extracts any missing JAR, uploads it
 to configured S3/R2 storage and saves its MD5 and size. The response includes
 `jar_created`. The original ZIP, builds and dependencies stay unchanged.
+
+Changing or clearing `jarmd5` on a verified Modrinth or Maven release returns
+`409`. Unlink that release before changing the JAR, then link it again to
+verify the replacement. Sending the same MD5 preserves the recorded size.
 
 **Force a link for update checks.** A file or compatibility mismatch normally
 returns `422`. With an explicit release, add `"force":true`, for example

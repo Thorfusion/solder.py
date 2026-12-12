@@ -436,6 +436,17 @@ class WriteApiStore:
             or modversion.get("minecraft_versions"),
         )
 
+    @staticmethod
+    def _lock_build_release(cur, mod_id, version_id):
+        # Imports and build assignments commit separately. An import rollback
+        # must see this membership or finish removing the release first.
+        cur.execute(
+            "SELECT id FROM modversions WHERE id = %s AND mod_id = %s FOR UPDATE",
+            (version_id, mod_id),
+        )
+        if cur.fetchone() is None:
+            raise WriteApiProblem("The selected release no longer exists.", 409)
+
     @classmethod
     def add_build_mod(cls, build, mod, modversion, optional, *, resolve_dependencies=True):
         if not cls._compatible(build, modversion):
@@ -443,6 +454,7 @@ class WriteApiStore:
                 "The selected mod version is not compatible with this build."
             )
         with _transaction() as cur:
+            cls._lock_build_release(cur, mod["id"], modversion["id"])
             cur.execute(
                 """SELECT build_modversion.id, modversions.mod_id
                    FROM build_modversion
@@ -482,6 +494,7 @@ class WriteApiStore:
                 "The selected mod version is not compatible with this build."
             )
         with _transaction() as cur:
+            cls._lock_build_release(cur, mod["id"], modversion["id"])
             cur.execute(
                 """SELECT build_modversion.id, build_modversion.optional
                    FROM build_modversion
@@ -739,6 +752,11 @@ class WriteApiStore:
             else modversion.get("jar_url_override")
         )
         effective_jar_md5 = values.get("jarmd5", modversion.get("jarmd5"))
+        previous_md5 = str(modversion.get("jarmd5") or "").strip().lower()
+        changed_jar = str(effective_jar_md5 or "").strip().lower() != previous_md5
+        if changed_jar:
+            # Repeating the existing hash must keep its verified size.
+            values.setdefault("jarfilesize", None)
         verified_override = bool(
             effective_override
             and (override_specified or "jarmd5" in values)
@@ -769,14 +787,19 @@ class WriteApiStore:
                     "A JAR filesize requires a valid JAR MD5."
                 )
             cur.execute(
-                """SELECT modversions.jarmd5,
+                f"""SELECT modversions.jarmd5,
+                          (mods.integration_provider IN ('MODRINTH', 'MAVEN')
+                           AND modversions.integration_version_id IS NOT NULL
+                           AND tracking_link.modversion_id IS NULL) AS verified_release,
                           modversion_download_overrides.jar_url
                               AS jar_url_override
                    FROM modversions
+                   INNER JOIN mods ON mods.id = modversions.mod_id
+                   {TRACKING_LINK_JOIN}
                    LEFT JOIN modversion_download_overrides
                        ON modversion_download_overrides.modversion_id =
                           modversions.id
-                   WHERE modversions.id = %s FOR UPDATE""",
+                   WHERE modversions.id = %s FOR UPDATE""",  # nosec B608
                 (modversion["id"],),
             )
             locked = cur.fetchone()
@@ -784,16 +807,18 @@ class WriteApiStore:
                 raise WriteApiProblem(
                     "The selected mod version no longer exists.", 404
                 )
-            if verified_override:
+            if verified_override or "jarmd5" in values:
                 locked_md5 = str(locked.get("jarmd5") or "").strip().lower()
-                expected_md5 = str(
-                    modversion.get("jarmd5") or ""
-                ).strip().lower()
-                if locked_md5 != expected_md5:
+                if locked_md5 != previous_md5:
                     raise WriteApiProblem(
-                        "The stored JAR MD5 changed during override verification.",
+                        "The stored JAR MD5 changed during the update. Try again.",
                         409,
                     )
+            if changed_jar and locked["verified_release"]:
+                raise WriteApiProblem(
+                    "Unlink this release before changing the JAR MD5. "
+                    "Link it again to verify the new JAR against the provider.", 409,
+                )
             cur.execute(
                 """SELECT builds.minecraft, builds.forge, builds.modloader
                    FROM build_modversion
@@ -873,6 +898,8 @@ class WriteApiStore:
                     "DELETE FROM modversion_download_sources WHERE modversion_id = %s AND provider = %s",
                     (version["id"], provider),
                 )
+            if jar.archive_jar_path:
+                Modversion.store_archive_jar_path(cur, version["id"], version["md5"], jar.archive_jar_path)
             jar.publish(r2_client, r2_bucket)
             return cls._version_by_id(cur, version["id"])
 

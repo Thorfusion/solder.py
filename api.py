@@ -492,9 +492,7 @@ def modpack_slug_build(slugstring: str, buildstring: str):
         for package in modversions:
             if str(getattr(package, "modtype", "")).upper() != "MOD":
                 continue
-            filename = getattr(package, "installed_jar_filename", None)
-            if filename or getattr(package, "jarmd5", None) not in (None, "", "0"):
-                destinations.add(filename or f"{package.modname}-{package.version}.jar", target)
+            destinations.add_archive(package, target)
     except BootstrapManifestError:
         return jsonify(error="Duplicate installed JAR filename in build."), 422
     moddata = _mod_manifest_entries(

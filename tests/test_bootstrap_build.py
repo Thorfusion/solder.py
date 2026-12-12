@@ -142,9 +142,16 @@ class BootstrapBuildTests(unittest.TestCase):
 
     def test_technic_native_and_loader_installs_share_the_same_directory(self):
         optional = package(1, 11, "helper", 1)
-        optional.installed_jar_filename = "MOD-1.0.jar"
+        optional.installed_jar_filename = "ORIGINAL.jar"
+        native = package(2, 12, "mod")
+        native.archive_jar_path = "original.jar"
         with self.assertRaisesRegex(BootstrapManifestError, "installed JAR filename"):
-            self.render([optional, package(2, 12, "mod")], platform="technic", technic_native=True)
+            self.render([optional, native], platform="technic", technic_native=True)
+
+    def test_technic_native_unknown_zip_path_does_not_reserve_raw_jar_name(self):
+        optional = package(1, 11, "helper", 1)
+        optional.installed_jar_filename = "MOD-1.0.jar"
+        self.render([optional, package(2, 12, "mod")], platform="technic", technic_native=True)
 
     def test_api_keeps_existing_curseforge_mapping_inference(self):
         self.overrides.return_value = [

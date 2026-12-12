@@ -539,14 +539,14 @@ def verify_fresh_schema(database_container: str) -> None:
         "SELECT COUNT(*) FROM information_schema.COLUMNS "
         f"WHERE TABLE_SCHEMA = '{DATABASE}' AND ("
         "(TABLE_NAME = 'modversion_download_overrides' AND "
-        "COLUMN_NAME IN ('jar_url', 'installed_jar_filename')) OR "
+        "COLUMN_NAME IN ('jar_url', 'installed_jar_filename', 'archive_jar_path', 'archive_md5')) OR "
         "(TABLE_NAME = 'modversion_download_sources' AND COLUMN_NAME IN "
         "('provider', 'url', 'filename', 'md5', 'sha1', 'sha512', "
         "'filesize')) OR "
         "(TABLE_NAME = 'maven_artifacts' AND COLUMN_NAME = "
         "'solderpy_loader_direct'));",
     )
-    if direct_source_column_count != "10":
+    if direct_source_column_count != "12":
         raise AssertionError("Fresh schema did not create direct JAR source columns")
 
     provider_id_column_count = mysql(
@@ -1511,6 +1511,18 @@ with transaction() as cur:
     cur.execute('''INSERT INTO modversion_provider_ids (modversion_id, provider, project_id, version_id)
                    VALUES (%s, 'CURSEFORGE', '123', '456')''', (local_id,))
 
+from models.build import Build
+def linked_archive_path():
+    versions = Build.get_by_id(1).get_modversions_api(include_download_overrides=True)
+    return next(v.archive_jar_path for v in versions if v.id == local_id)
+
+assert linked_archive_path() == 'local-name.jar'
+with transaction() as cur:
+    cur.execute('UPDATE modversions SET md5=%s WHERE id=%s', ('e'*32, local_id))
+assert linked_archive_path() is None
+with transaction() as cur:
+    cur.execute('UPDATE modversions SET md5=%s WHERE id=%s', (zip_md5, local_id))
+
 def verify_tracking(provider):
     with transaction() as cur:
         cur.execute("SELECT provider FROM modversion_provider_ids WHERE modversion_id = %s AND provider <> 'CURSEFORGE'", (local_id,))
@@ -1611,11 +1623,52 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
         'NEXT', 7, '/app/mods',
     )
     assert updated.created and fetch.call_count == 2
+    with transaction() as cur:
+        cur.execute('SELECT archive_jar_path, archive_md5 FROM modversion_download_overrides WHERE modversion_id=%s',
+                    (updated.version.id,))
+        assert cur.fetchone() == dict(archive_jar_path='+first.jar', archive_md5=updated.version.md5)
     with zipfile.ZipFile(Path('/app/mods') / slug / f'{slug}-{updated.version.version}.zip') as z:
         assert z.namelist() == ['mods/+first.jar'], z.namelist()
     metadata = client.get('/api/mod/' + slug + '/integration', headers=headers)
     assert [row['name'] for row in metadata.json['mod']['dependencies']] == ['ci-maven-mod']
     assert len(metadata.json['versions']) == 2
+
+    # Verified links cannot retain an upstream source for a different JAR.
+    version_url = '/api/mod/' + slug + '/' + updated.version.version
+    changed = client.put(version_url, headers=headers, json={'jarmd5': 'e' * 32})
+    assert changed.status_code == 409, changed.data
+    unchanged = client.put(version_url, headers=headers, json={'jarmd5': jar_md5})
+    assert unchanged.status_code == 200 and unchanged.json['jarfilesize'] == len(jar), unchanged.data
+
+    # Two releases share a display version. The second local name stays
+    # occupied when disconnected, including the provider-ID suffix.
+    responses['/version/DUP'] = dict(release, id='DUP', version_number='2')
+    duplicate = dict(integration_version_id='DUP', minecraft=['1.21.1'], modloader=['FABRIC'])
+    def unlink_release(name):
+        result = client.delete('/api/integration/modrinth/mod/' + slug + '/version/' + name, headers=headers)
+        assert result.status_code == 200, result.data
+    first = client.post(path, headers=headers, json=duplicate)
+    assert first.status_code == 201, first.data
+    unlink_release(first.json['version'])
+    second = client.post(path, headers=headers, json=duplicate)
+    assert second.status_code == 201, second.data
+    assert len({first.json['version'], second.json['version'], updated.version.version}) == 3
+    for response in (first, second):
+        detail = client.get('/api/mod/' + slug + '/' + response.json['version'] + '/integration', headers=headers)
+        assert detail.status_code == 200, detail.data
+
+    # Clearing both settings must outlive unlinking the latest version.
+    responses['/version/DEFAULT'] = dict(release, id='DEFAULT', version_number='4')
+    reset = dict(duplicate, integration_version_id='DEFAULT', installed_jar_filename='',
+                 dependency_overrides={}, resolve_dependencies=False)
+    preview = client.post(path, headers=headers, json=dict(reset, dry_run=True))
+    assert preview.status_code == 200 and 'ci-maven-mod' in str(preview.json['warnings']), preview.data
+    default = client.post(path, headers=headers, json=reset)
+    assert default.status_code == 201, default.data
+    unlink_release(default.json['version'])
+    settings = Mod.get_by_id(current.id).integration_settings
+    assert not settings.installed_jar_filename and not settings.dependency_overrides
+
     detached = client.delete('/api/integration/modrinth/mod/' + slug, headers=headers)
     assert detached.status_code == 200, detached.data
     cleared = Mod.get_by_id(project.json['id']).integration_settings
@@ -1637,6 +1690,86 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     else:
         raise AssertionError('A stale release was attached after unlink')
     assert set(folder.iterdir()) == retained and not Modversion.get_integration_version_ids(current.id)
+
+    from models.build import Build
+    from models.build_modversion import Build_modversion
+    from models.integration import IntegrationError
+
+    def upstream(pid, number, requires=()):
+        responses['/project/' + pid] = dict(responses['/project/PROJECT'], id=pid, slug='ci-' + pid.lower())
+        responses['/project/' + pid + '/members'] = responses['/project/PROJECT/members']
+        dependencies = [dict(dependency_type='required', project_id=d, version_id=d + '1') for d in requires]
+        version = dict(release, project_id=pid, id=pid + str(number), version_number=str(number),
+                       dependencies=dependencies)
+        responses['/version/' + version['id']] = version
+        responses['/project/' + pid + '/version'] = [version]
+
+    def new_build(name):
+        with transaction() as cur:
+            cur.execute("INSERT INTO builds(modpack_id,version,minecraft,modloader) "
+                        "SELECT id,%s,'1.21.1','FABRIC' FROM modpacks LIMIT 1", (name,))
+            build_id = cur.lastrowid
+        return Build.get_by_id(build_id)
+
+    def members(build):
+        with transaction() as cur:
+            cur.execute('''SELECT m.name FROM build_modversion b JOIN modversions v ON v.id=b.modversion_id
+                           JOIN mods m ON m.id=v.mod_id WHERE b.build_id=%s''', (build.id,))
+            return {row['name'] for row in cur.fetchall()}
+
+    def add_version(pid, number, build, **options):
+        mod, _ = ModIntegration.import_project('MODRINTH', pid, 7)
+        return ModIntegration.materialize(mod, build, pid + str(number), 7, '/app/mods', **options).version
+
+    def assign(v, build):
+        Modversion.add_modversion_to_selected_build(v.id, v.mod_id, build.id, '0', '0')
+
+    # Finish a second build's assignment between the dependency commit
+    # and a failing parent download. Only the unused sibling should disappear.
+    upstream('CHILD', 1)
+    upstream('SIBLING', 1)
+    upstream('PARENT', 1, ['CHILD', 'SIBLING'])
+    other = new_build('ci-other')
+    def fail_parent(external, file):
+        if external.project_id == 'PARENT':
+            child = Mod.get_by_integration('MODRINTH', 'CHILD')
+            assign(Modversion.get_by_integration(child.id, 'CHILD1'), other)
+            raise IntegrationError('Simulated parent download failure')
+        return download(external, file)
+    with patch.object(ModrinthProvider, 'download', side_effect=fail_parent):
+        try:
+            add_version('PARENT', 1, new_build('ci-failed'))
+        except IntegrationError as error:
+            assert 'Simulated parent' in str(error), error
+        else:
+            raise AssertionError('Expected the parent import to fail')
+    assert members(other) == {'ci-child'}
+    assert {p.suffix for p in Path('/app/mods/ci-child').iterdir()} == {'.jar', '.zip'}
+    assert not Mod.get_by_integration('MODRINTH', 'SIBLING')
+    assert not list(Path('/app/mods/ci-sibling').glob('*'))
+
+    # A dropdown change must install the same requirements as Add Mod.
+    upstream('APP', 1)
+    upstream('APP', 2, ['EXTRA'])
+    upstream('EXTRA', 1)
+    single = new_build('ci-single')
+    old = add_version('APP', 1, single)
+    assign(old, single)
+    latest = add_version('APP', 2, single)
+    Modversion.update_modversion_in_build(old.id, latest.id, single.id)
+    assert members(single) == {'ci-app', 'ci-extra'}, members(single)
+
+    # Updating the library alone still respects the parent pack's fork.
+    upstream('UPPER', 1, ['MIDDLE'])
+    upstream('MIDDLE', 1, ['ORIGINAL'])
+    upstream('ORIGINAL', 1)
+    pack = new_build('ci-pack')
+    assign(add_version('UPPER', 1, pack, dependency_overrides={'ORIGINAL': 'ci-maven-mod'}), pack)
+    upstream('MIDDLE', 2, ['ORIGINAL'])
+    replacement = add_version('MIDDLE', 2, pack)
+    assert Build_modversion.update_all_compatible(pack.id, {replacement.mod_id: replacement.id}) == 1
+    assert members(pack) == {'ci-maven-mod', 'ci-middle', 'ci-upper'}, members(pack)
+    assert not Mod.get_by_integration('MODRINTH', 'ORIGINAL')
 """
     docker("exec", "--interactive", application_container, "python", "-", token,
            input=command, timeout=90)
@@ -2720,14 +2853,14 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             "SELECT COUNT(*) FROM information_schema.COLUMNS "
             f"WHERE TABLE_SCHEMA = '{DATABASE}' AND ("
             "(TABLE_NAME = 'modversion_download_overrides' AND "
-            "COLUMN_NAME IN ('jar_url', 'installed_jar_filename')) OR "
+            "COLUMN_NAME IN ('jar_url', 'installed_jar_filename', 'archive_jar_path', 'archive_md5')) OR "
             "(TABLE_NAME = 'modversion_download_sources' AND COLUMN_NAME IN "
             "('provider', 'url', 'filename', 'md5', 'sha1', 'sha512', "
             "'filesize')) OR "
             "(TABLE_NAME = 'maven_artifacts' AND COLUMN_NAME = "
             "'solderpy_loader_direct'));",
         )
-        if direct_source_column_count != "10":
+        if direct_source_column_count != "12":
             raise AssertionError(
                 "Application startup did not create direct JAR source columns"
             )

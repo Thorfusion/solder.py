@@ -1077,10 +1077,7 @@ class PlatformPackExportTests(unittest.TestCase):
             )
             with (
                 self.subTest(optional_state=optional_state),
-                patch(
-                    "models.platform_export.ModrinthProvider.get_versions",
-                    return_value={},
-                ),
+                patch.object(ModrinthProvider, "_request_json", return_value=[]),
             ):
                 arguments = (
                     build(), [selected], "filedirector:V3i1l5tv",
@@ -1109,6 +1106,31 @@ class PlatformPackExportTests(unittest.TestCase):
                     [entry["url"] for entry in bundle["url"]],
                     [REPOSITORY + "native-mod/native-mod-1.0.jar"],
                 )
+
+    def test_missing_modrinth_versions_are_allowed_only_for_download_fallback(self):
+        project_versions = [("project123", "version123")]
+        with patch.object(ModrinthProvider, "_request_json", return_value=[]):
+            with self.assertRaisesRegex(IntegrationError, "no longer available"):
+                ModrinthProvider().get_versions(project_versions, "1.7.10", "FORGE")
+        with patch.object(ModrinthProvider, "_request_json", return_value={}):
+            with self.assertRaisesRegex(PlatformExportError, "could not be verified"):
+                PlatformPackExport.native_modrinth_files(build(), [modrinth_package()])
+
+    def test_partial_batch_keeps_available_native_files_and_checks_project_identity(self):
+        available = modrinth_package()
+        missing = replace(available, integration_project_id="other", integration_version_id="absent")
+        response = {
+            "id": "version123", "project_id": "project123",
+            "game_versions": ["1.7.10"], "loaders": ["forge"],
+            "files": [{"filename": "native.jar", "url": "https://cdn.modrinth.com/data/native.jar",
+                       "hashes": {"sha1": SHA1, "sha512": SHA512}, "size": 10}],
+        }
+        with patch.object(ModrinthProvider, "_request_json", return_value=[response]):
+            files = PlatformPackExport.native_modrinth_files(build(), [available, missing])
+            self.assertEqual(list(files), ["version123"])
+            response["project_id"] = "unrelated"
+            with self.assertRaisesRegex(PlatformExportError, "could not be verified"):
+                PlatformPackExport.native_modrinth_files(build(), [available, missing])
 
     def test_mrpack_hosted_filedirector_keeps_advanced_choices(self):
         for optional_state in (0, 1, 2):

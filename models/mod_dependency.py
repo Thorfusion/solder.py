@@ -44,11 +44,10 @@ class ModDependency:
         return graph
 
     @staticmethod
-    def conflicts(graph, roots, overrides):
-        """A skipped/replaced original must not return through another saved edge."""
+    def reachable_edges(graph, roots):
+        """Walk saved relationships once per parent, including indirect requirements."""
         pending = list(roots)
         visited = set()
-        conflicts = []
         while pending:
             parent = pending.pop()
             if parent in visited:
@@ -56,13 +55,49 @@ class ModDependency:
             visited.add(parent)
             for row in graph.get(parent, ()):
                 pending.append(row["dependency_mod_id"])
-                project = row.get("integration_project_id")
-                if (row.get("integration_provider") == "MODRINTH" and project in overrides
-                        and row["name"] != overrides[project]):
-                    conflicts.append(
-                        f'The saved dependency graph still requires "{row["name"]}". '
-                        "Remove that Solder dependency before overriding it."
-                    )
+                yield row
+
+    @classmethod
+    def inherited_for_build(cls, build_id):
+        """Apply active parents' rules to independent updates of their dependencies."""
+        with transaction() as cur:
+            cur.execute(
+                """SELECT DISTINCT v.mod_id
+                   FROM build_modversion AS b
+                   JOIN modversions AS v ON v.id = b.modversion_id
+                   JOIN mod_integration_settings AS s ON s.mod_id = v.mod_id
+                   WHERE b.build_id = %s AND s.dependency_overrides IS NOT NULL""",
+                (build_id,),
+            )
+            parents = cur.fetchall()
+            if not parents:
+                return {}
+            graph = cls.graph(cur)
+        inherited = {}
+        for parent in parents:
+            mod_id = parent["mod_id"]
+            edges = graph.get(mod_id)
+            if not edges:
+                continue
+            rules = json.loads(edges[0]["dependency_overrides"])
+            for edge in cls.reachable_edges(graph, [mod_id]):
+                choices = inherited.setdefault(edge["dependency_mod_id"], {})
+                for project, slug in rules.items():
+                    choices.setdefault(project, set()).add(slug)
+        return inherited
+
+    @classmethod
+    def conflicts(cls, graph, roots, overrides):
+        """A skipped/replaced original must not return through another saved edge."""
+        conflicts = []
+        for row in cls.reachable_edges(graph, roots):
+            project = row.get("integration_project_id")
+            if (row.get("integration_provider") == "MODRINTH" and project in overrides
+                    and row["name"] != overrides[project]):
+                conflicts.append(
+                    f'The saved dependency graph still requires "{row["name"]}". '
+                    "Remove that Solder dependency before overriding it."
+                )
         return list(dict.fromkeys(conflicts))
 
     @staticmethod
@@ -73,6 +108,23 @@ class ModDependency:
             conflicts = ModDependency.conflicts(graph, [mod_id], rules)
             if conflicts:
                 raise DependencyError(" ".join(conflicts))
+
+    @classmethod
+    def build_state(cls, cur, build_id):
+        """Validate unchanged parents too. Share this state within one build transaction."""
+        graph = cls.graph(cur)
+        cur.execute(
+            """SELECT DISTINCT modversions.mod_id
+               FROM build_modversion
+               INNER JOIN modversions
+                   ON build_modversion.modversion_id = modversions.id
+               WHERE build_modversion.build_id = %s""",
+            (build_id,),
+        )
+        present = {row["mod_id"] for row in (cur.fetchall() or [])}
+        for mod_id in present:
+            cls.check_saved_overrides(graph, mod_id)
+        return graph, present
 
     @staticmethod
     def _to_api_dependency(row):

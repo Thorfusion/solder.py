@@ -300,16 +300,28 @@ class ApiTests(unittest.TestCase):
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
-    def test_technic_rejects_a_custom_jar_colliding_with_a_generated_filename(self, get_modpack):
-        build = get_modpack.return_value.get_build_api.return_value
-        build.get_modversions_api.return_value = [
-            SimpleNamespace(modname="helper", modtype="MOD", version="2", jarmd5="a" * 32),
-            SimpleNamespace(modname="other", modtype="MOD", version="1",
-                            installed_jar_filename="HELPER-2.jar"),
-        ]
-        response = self.client.get("/api/modpack/stable/42")
-        self.assertEqual(response.status_code, 422)
-        self.assertIn("JAR filename", response.get_json()["error"])
+    def test_technic_checks_only_known_zip_members_not_raw_jar_names(self, get_modpack):
+        build = Mock(id=7, minecraft="1.7.10", min_java=None, min_memory=None, forge=None)
+        get_modpack.return_value.get_build_api.return_value = build
+        legacy = SimpleNamespace(id=1, modname="legacy", modtype="MOD", version="2",
+                                 md5="b" * 32, jarmd5="a" * 32, filesize=40)
+        other = SimpleNamespace(id=2, modname="other", modtype="MOD", version="1",
+                                md5="c" * 32, filesize=42)
+        build.get_modversions_api.return_value = [legacy, other]
+        for member, other_path, expected in (
+            (None, "legacy-2.jar", 200),
+            ("original.jar", "legacy-2.jar", 200),
+            ("original.jar", "ORIGINAL.jar", 422),
+            ("legacy-2.jar", "LEGACY-2.jar", 422),
+        ):
+            with self.subTest(member=member, other=other_path):
+                api_module.modpack_slug_build.cache.clear()
+                legacy.archive_jar_path = member
+                other.archive_jar_path = other_path
+                response = self.client.get("/api/modpack/stable/42")
+                self.assertEqual(response.status_code, expected, response.data)
+                if expected == 422:
+                    self.assertIn("JAR filename", response.get_json()["error"])
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)

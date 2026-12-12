@@ -615,7 +615,7 @@ class MaterializationTests(unittest.TestCase):
         new.assert_not_called()
 
         # A failed dependency import must restore the manual mod's original side.
-        with patch("models.integration.Database.get_connection") as connect:
+        with patch("models.database.Database.get_connection") as connect:
             ModIntegration._rollback_modrinth_materialization(context)
         cursor = connect.return_value.cursor.return_value
         query, values = cursor.execute.call_args.args
@@ -1078,7 +1078,7 @@ class MaterializationTests(unittest.TestCase):
         def fail_after_dependency(*_args, **kwargs):
             context = kwargs["_dependency_context"]
             context["created_mods"].add(10)
-            context["created_versions"].add(42)
+            context["created_versions"][42] = _ImportArtifacts()
             context["dependency_edges"].append((9, 10))
             raise IntegrationError("root download failed")
 
@@ -1097,11 +1097,47 @@ class MaterializationTests(unittest.TestCase):
 
         context = rollback.call_args.args[0]
         self.assertEqual(context["created_mods"], {10})
-        self.assertEqual(context["created_versions"], {42})
+        self.assertEqual(set(context["created_versions"]), {42})
         self.assertEqual(context["dependency_edges"], [(9, 10)])
 
 
 class ImportRollbackTests(unittest.TestCase):
+    def test_rollback_protects_adopted_subgraph_and_removes_unused_sibling(self):
+        files = {v: Mock() for v in (11, 12, 13, 14)}
+        context = {
+            "created_versions": files, "created_mods": {1, 2, 3, 4},
+            "dependency_edges": [(1, 2), (5, 1), (5, 3), (5, 4)],
+        }
+        with patch("models.integration.transaction") as transaction:
+            cur = transaction.return_value.__enter__.return_value
+            cur.fetchall.return_value = [
+                dict(id=11, mod_id=1, membership=42, parent=5),
+                dict(id=12, mod_id=2, membership=None, parent=1),
+                dict(id=13, mod_id=3, membership=None, parent=5),
+                dict(id=14, mod_id=4, membership=None, parent=6),
+            ]
+            ModIntegration._rollback_modrinth_materialization(context)
+
+        files[13].rollback.assert_called_once_with(None, None)
+        for version in (11, 12, 14):
+            files[version].rollback.assert_not_called()
+        deletes = [c.args for c in cur.execute.call_args_list if c.args[0].startswith("DELETE")]
+        self.assertFalse(any("build_modversion" in sql for sql, _ in deletes))
+        self.assertNotIn((1, 2), [params for _, params in deletes])
+        self.assertEqual([params for sql, params in deletes if "DELETE FROM modversions" in sql], [(13,)])
+
+    def test_unlinked_release_names_are_never_reused(self):
+        mod = SimpleNamespace(id=7, name="legacy")
+        release = SimpleNamespace(version_id="VERSION", version_number="1.0")
+        occupied = set()
+        with patch("models.integration.Modversion.version_exists",
+                   side_effect=lambda _, name: name in occupied):
+            for _ in range(4):
+                name = ModIntegration._local_version(mod, release, "1.7.10")
+                self.assertNotIn(name, occupied)
+                occupied.add(name)
+        self.assertIn("1.7.10-1.0", occupied)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.folder = self.root / "legacy"
@@ -1192,8 +1228,8 @@ class ImportRollbackTests(unittest.TestCase):
         self.assertEqual(self.archive.read_bytes(), original)
 
     def test_non_linking_volume_copies_exclusively_and_rolls_back_incomplete_files(self):
-        with patch("models.integration.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
-            with patch("models.integration.shutil.copyfileobj", side_effect=OSError("disk full")):
+        with patch("models.mod_files.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            with patch("models.mod_files.shutil.copyfileobj", side_effect=OSError("disk full")):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     self.materialize()
                 self.assertEqual(list(self.folder.iterdir()), [])
@@ -1241,9 +1277,12 @@ class ImportRollbackTests(unittest.TestCase):
         ]
         artifacts = _ImportArtifacts()
         artifacts.upload(bucket, "files", self.jar, "application/java-archive")
-        with patch("models.integration.Database.get_connection"):
+        with patch("models.database.Database.get_connection") as connect:
+            connect.return_value.cursor.return_value.fetchall.return_value = [
+                dict(id=11, mod_id=9, membership=None, parent=None)
+            ]
             ModIntegration._rollback_modrinth_materialization(
-                {"artifacts": [artifacts]}, r2_client=bucket, r2_bucket="files",
+                {"created_versions": {11: artifacts}}, r2_client=bucket, r2_bucket="files",
             )
         self.assertEqual(bucket.head_object.call_count, 2)
         bucket.delete_object.assert_not_called()
