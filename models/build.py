@@ -6,6 +6,7 @@ from flask import flash
 from .compatibility import normalize_modloader
 from .database import Database
 from .modversion import Modversion
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 
 
 MOJANG_JAVA_RUNTIME_OPTIONS = (
@@ -371,10 +372,16 @@ class Build:
                 "NULL AS download_source_sha512, NULL AS download_source_filesize"
             )
             source_join = (
-                "LEFT JOIN modversion_download_sources "
-                "ON modversion_download_sources.modversion_id = modversions.id "
-                "AND modversion_download_sources.provider = "
-                "mods.integration_provider"
+                """LEFT JOIN modversion_download_sources
+                       ON modversion_download_sources.modversion_id = modversions.id
+                      AND modversion_download_sources.provider = mods.integration_provider
+                      AND tracking_link.modversion_id IS NULL
+                      AND (mods.integration_provider <> 'MAVEN' OR EXISTS (
+                          SELECT 1 FROM maven_artifacts
+                           WHERE maven_artifacts.mod_id = mods.id
+                             AND maven_artifacts.id = mods.integration_project_id
+                             AND maven_artifacts.solderpy_loader_direct = 1
+                      ))"""
                 if include_download_sources
                 else ""
             )
@@ -395,7 +402,7 @@ class Build:
                               FROM modversion_minecraft_versions compatibility
                              WHERE compatibility.modversion_id = modversions.id)
                                AS minecraft_versions_csv,
-                           modversions.integration_version_id,
+                           {DELIVERY_PROVIDER_COLUMNS},
                            modversions.md5, modversions.jarmd5,
                            modversions.jarfilesize,
                            {override_column},
@@ -405,8 +412,6 @@ class Build:
                            mods.name AS modname, mods.pretty_name,
                            mods.author, mods.link, mods.description,
                            mods.side, mods.modtype,
-                           mods.integration_provider,
-                           mods.integration_project_id,
                            COALESCE(
                                mod_bootstrap_settings.enforce,
                                1
@@ -417,6 +422,7 @@ class Build:
                     INNER JOIN build_modversion
                         ON modversions.id = build_modversion.modversion_id
                     INNER JOIN mods ON modversions.mod_id = mods.id
+                    {TRACKING_LINK_JOIN}
                     LEFT JOIN mod_bootstrap_settings
                         ON mod_bootstrap_settings.mod_id = mods.id
                     {override_join}

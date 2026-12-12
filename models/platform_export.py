@@ -1856,6 +1856,12 @@ class PlatformPackExport:
             )
             and str(package.integration_provider or "").upper() == "MODRINTH"
         }
+        # A global sync mapping would otherwise insert the latest release
+        # alongside a forced local version whose native link is suppressed.
+        loader_projects.update(
+            project_id for package in packages
+            if (project_id := getattr(package, "tracking_modrinth_project_id", None))
+        )
         if str(downloader or "").strip().lower().startswith(("solderpyloader:maven:", "solderpyloader:modrinth:")):
             # The bundled Loader JAR and its Relauncher dependency already have an
             # install source. A sync mapping must not add a second copy.

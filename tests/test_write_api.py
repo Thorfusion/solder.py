@@ -635,13 +635,16 @@ class WriteApiRouteTests(unittest.TestCase):
         with (
             patch("api_write.WriteApiStore.get_mod", return_value=linked),
             patch("api_write.WriteApiStore.get_modversion", return_value=version_row(integration_version_id="OLD")),
-            patch("api_write.ModIntegration.verify_modrinth_version") as verify,
+            patch("api_write.ModIntegration.verify_version_link") as verify,
         ):
             self.assertEqual(self.client.put(path, json={"project_id": "https://["}).status_code, 422)
             for payload, expected in (
                 ({}, 422), ({"version_id": "bad/../id"}, 422),
                 ({"version_id": "OLD", "match_by_hash": True}, 422),
+                ({"match_by_hash": True, "force": True}, 422),
+                ({"version_id": "OLD", "force": "sometimes"}, 422),
                 ({"version_id": "NEW"}, 409),
+                ({"version_id": "NEW", "force": True}, 409),
             ):
                 response = self.client.put(path + "/version/1.0", json=payload)
                 self.assertEqual(response.status_code, expected, response.json)
@@ -667,7 +670,7 @@ class WriteApiRouteTests(unittest.TestCase):
             patch("api_write.WriteApiStore.get_mod", return_value=mod),
             patch("api_write.WriteApiStore.get_modversion") as get_version,
             patch.object(ModrinthProvider, "_request_json", return_value=release) as lookup,
-            patch("api_write.WriteApiStore.link_modrinth_version") as save,
+            patch("api_write.WriteApiStore.link_provider_version") as save,
         ):
             archive = Path(repo, slug, f"{slug}-old+1.zip")
             archive.parent.mkdir()
@@ -678,14 +681,19 @@ class WriteApiRouteTests(unittest.TestCase):
                 mcversion="MULTI", minecraft_versions_csv="1.20,1.20.1", modloader="FORGE,FABRIC",
             )
             get_version.return_value = row
-            save.return_value = dict(row, integration_version_id="RELEASE")
+            save.return_value = dict(
+                row, integration_version_id="RELEASE", jarfilesize=len(jar),
+                jarmd5=hashlib.md5(jar, usedforsecurity=False).hexdigest(),
+            )
             response = self.client.put(path, json={"match_by_hash": True})
             self.assertEqual(response.status_code, 200, response.json)
             lookup.assert_called_once_with("/version_file/" + hashes["sha512"], params={"algorithm": "sha512"})
             self.assertEqual(save.call_args.args[:3], (mod, row, "RELEASE"))
             self.assertEqual(save.call_args.args[3]["url"], file["url"])
-            self.assertIsNone(response.json["jarmd5"])
-            self.assertFalse(list(Path(local).iterdir()))
+            self.assertTrue(response.json["jar_created"])
+            self.assertFalse(response.json["tracking_only"])
+            self.assertEqual(save.call_args.kwargs["jar"].hashes["md5"], response.json["jarmd5"])
+            self.assertFalse(list(Path(local, slug).iterdir()))
             save.reset_mock()
             for changes in (
                 {"project_id": "OTHER"}, {"id": "OTHER"}, {"loaders": ["forge"]},
@@ -697,6 +705,21 @@ class WriteApiRouteTests(unittest.TestCase):
                     lookup.return_value = dict(release, **changes)
                     response = self.client.put(path, json={"version_id": "RELEASE"})
                     self.assertEqual(response.status_code, 422, response.json)
+            save.assert_not_called()
+            for changes, status in (
+                ({"project_id": "OTHER"}, 422), ({"id": "OTHER"}, 422),
+                ({"files": [dict(file, url="https://example.invalid/file.jar")]}, 422),
+                ({"game_versions": ["1.20"]}, 200), ({"files": [dict(file, size=99)]}, 200),
+            ):
+                lookup.return_value = dict(release, **changes)
+                response = self.client.put(path, json={"version_id": "RELEASE", "force": True})
+                self.assertEqual(response.status_code, status, response.json)
+                if status == 200:
+                    self.assertTrue(response.json["tracking_only"])
+                    self.assertIsNone(save.call_args.args[3])
+                else:
+                    save.assert_not_called()
+                save.reset_mock()
             lookup.reset_mock()
             with zipfile.ZipFile(archive, "a") as package:
                 package.writestr("config/custom.cfg", "keep this")
@@ -745,13 +768,12 @@ class WriteApiRouteTests(unittest.TestCase):
             "FORGE", "RULE", True, True, 1,
         )
         with (
-            patch("api_write.MavenArtifact.new", return_value=configured),
+            patch("api_write.MavenArtifact.new", return_value=configured) as new,
             patch("api_write.MavenCatalog.refresh", return_value=[mapping]) as refresh,
             patch(
                 "api_write.ModIntegration.import_project",
                 return_value=(SimpleNamespace(id=4), True),
             ) as import_project,
-            patch("api_write.MavenArtifact.attach_mod") as attach,
             patch("api_write.MavenArtifact.get", return_value=attached),
         ):
             response = self.client.post(
@@ -762,7 +784,8 @@ class WriteApiRouteTests(unittest.TestCase):
                     "group_id": "example.group",
                     "artifact_id": "example-mod",
                     "classifier": "all",
-                    "slug": "example-mod",
+                    "slug": "ignored-by-server",
+                    "append_repository_to_slug": True,
                     "title": "Example Mod",
                     "description": "Description",
                     "author": "Author",
@@ -779,8 +802,53 @@ class WriteApiRouteTests(unittest.TestCase):
         self.assertEqual(response.get_json()["artifact"]["mod_id"], 4)
         self.assertEqual(response.get_json()["versions"][0]["minecraft"], "1.20.1")
         refresh.assert_called_once_with(configured)
-        import_project.assert_called_once_with(MAVEN, "9", 7)
-        attach.assert_called_once_with(9, 4)
+        import_project.assert_called_once_with(
+            MAVEN, "9", 7, target_mod_id=None, can_link_existing=True
+        )
+        self.assertTrue(new.call_args.kwargs["append_repository_to_slug"])
+        self.assertNotIn("slug", new.call_args.kwargs)
+
+    def test_manual_maven_link_uses_selected_mod_and_requires_management(self):
+        path = "/api/integration/maven/mod/local_name"
+        payload = {
+            "repository_id": 8, "group_id": "example.group", "artifact_id": "upstream",
+            "redistribution_confirmed": True,
+        }
+        local = mod_row(name="local_name", side="CLIENT")
+        attached = MavenArtifact(
+            9, 8, "Repo", "https://maven.example.test/", "example.group", "upstream",
+            "", "jar", "MANUAL", "{version}", None, None, "local_name", local["pretty_name"],
+            "", "", "", "CLIENT", local["id"],
+        )
+        with (
+            patch("api_write.ApiToken.authenticate", return_value=ApiPrincipal(1, 7, {"mods_manage": True})),
+            patch("api_write.WriteApiStore.get_mod", return_value=local),
+            patch("api_write.ModIntegration.configure_maven", return_value=(attached, [], False)) as configure,
+        ):
+            response = self.client.put(path, json=payload)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json["artifact"]["slug"], "local_name")
+            self.assertEqual(configure.call_args.kwargs["target_mod"], local)
+            self.assertTrue(configure.call_args.kwargs["can_link_existing"])
+            self.assertEqual(configure.call_args.kwargs["title"], local["pretty_name"])
+            self.assertEqual(configure.call_args.kwargs["side"], "CLIENT")
+            self.assertEqual(self.client.put(path, json=dict(payload, append_repository_to_slug=True)).status_code, 422)
+            local.update(integration_provider=MODRINTH, integration_project_id="EXISTING")
+            self.assertEqual(self.client.put(path, json=payload).status_code, 409)
+            configure.assert_called_once()
+        with patch("api_write.ApiToken.authenticate", return_value=ApiPrincipal(1, 7, {"mods_create": True})):
+            self.assertEqual(self.client.put(path, json=payload).status_code, 403)
+            with (
+                patch("api_write.MavenRepository.get", return_value=SimpleNamespace(name="CI")),
+                patch("models.maven.Database.get_connection") as connect,
+                patch("api_write.MavenCatalog.refresh") as refresh,
+            ):
+                connect.return_value.cursor.return_value.fetchall.return_value = [mod_row()]
+                response = self.client.post(
+                    "/api/integration/maven/artifact", json=dict(payload, title="Example Mod"),
+                )
+                self.assertEqual(response.status_code, 403, response.json)
+                refresh.assert_not_called()
 
     def test_maven_versions_use_the_generic_integration_listing_route(self):
         external = ExternalVersion(

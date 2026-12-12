@@ -8,6 +8,7 @@ from mysql.connector import IntegrityError, errorcode
 from werkzeug.utils import secure_filename
 
 from .database import Database, transaction
+from .maven import MAVEN, MavenArtifact
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .modversion import ModDeletionError, Modversion
 import zipfile
@@ -117,6 +118,8 @@ class Mod:
                 ),
             )
             mod_id = cur.lastrowid
+            if integration_provider == MAVEN:
+                MavenArtifact.attach_mod(cur, integration_project_id, mod_id)
             if not enforce:
                 ModBootstrapSettings.apply(cur, mod_id, False)
             conn.commit()
@@ -139,6 +142,9 @@ class Mod:
             conn.rollback()
             if error.errno == errorcode.ER_DUP_ENTRY:
                 raise DuplicateModError(name) from error
+            raise
+        except Exception:
+            conn.rollback()
             raise
         finally:
             cur.close()
@@ -219,6 +225,17 @@ class Mod:
             conn.close()
 
     @staticmethod
+    def _delete_maven_artifact(cur, mod_id):
+        cur.execute(
+            """DELETE maven_versions FROM maven_versions
+               INNER JOIN maven_artifacts
+                   ON maven_versions.maven_artifact_id = maven_artifacts.id
+               WHERE maven_artifacts.mod_id = %s""",
+            (mod_id,),
+        )
+        cur.execute("DELETE FROM maven_artifacts WHERE mod_id = %s", (mod_id,))
+
+    @staticmethod
     def delete_mod(id, *, files=None):
         with transaction() as cur:
             cur.execute("SELECT name FROM mods WHERE id = %s FOR UPDATE", (id,))
@@ -236,14 +253,7 @@ class Mod:
                 (id, id),
             )
             cur.execute("DELETE FROM mod_bootstrap_settings WHERE mod_id = %s", (id,))
-            cur.execute(
-                """DELETE maven_versions FROM maven_versions
-                   INNER JOIN maven_artifacts
-                       ON maven_versions.maven_artifact_id = maven_artifacts.id
-                   WHERE maven_artifacts.mod_id = %s""",
-                (id,),
-            )
-            cur.execute("DELETE FROM maven_artifacts WHERE mod_id = %s", (id,))
+            Mod._delete_maven_artifact(cur, id)
             cur.execute("DELETE FROM mods WHERE id = %s", (id,))
 
         if files is not None:
@@ -389,11 +399,16 @@ class Mod:
             if cur.rowcount != 1:
                 conn.rollback()
                 return None
+            if provider == MAVEN:
+                MavenArtifact.attach_mod(cur, project_id, id)
             conn.commit()
         except IntegrityError as error:
             conn.rollback()
             if error.errno == errorcode.ER_DUP_ENTRY:
                 raise DuplicateModError(project_id) from error
+            raise
+        except Exception:
+            conn.rollback()
             raise
         finally:
             cur.close()
@@ -401,29 +416,68 @@ class Mod:
         return cls.get_by_id(id)
 
     @classmethod
-    def unlink_integration(cls, id, provider):
-        """Detach provider metadata while retaining local versions and builds."""
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        now = datetime.datetime.now()
-        try:
+    def unlink_integration(cls, id, provider, project_id, *, version=None):
+        """Detach one release or the whole project, keeping local packages and builds."""
+        provider = provider.upper()
+        with transaction() as cur:
+            # Recheck the link under lock so a concurrent relink is never removed.
+            cur.execute(
+                """SELECT integration_provider, integration_project_id
+                   FROM mods WHERE id = %s FOR UPDATE""", (id,),
+            )
+            mod = cur.fetchone()
+            if (
+                not mod or mod["integration_provider"] not in (None, provider)
+                or mod["integration_project_id"] != project_id
+            ):
+                return False
+
+            version_id = None
+            if version is not None:
+                version_id = version["id"]
+                cur.execute(
+                    """SELECT version, integration_version_id FROM modversions
+                       WHERE id = %s AND mod_id = %s FOR UPDATE""",
+                    (version_id, id),
+                )
+                current = cur.fetchone()
+                if not current or any(current[key] != version.get(key) for key in current):
+                    return False
+
+            # A tracking-only release can have a provider ID but no verified
+            # download source. Never remove manual overrides or other providers.
+            scope = (id, version_id, version_id)
+            cur.execute(
+                """DELETE sources, ids FROM modversions AS v
+                   LEFT JOIN modversion_download_sources AS sources
+                       ON sources.modversion_id = v.id AND sources.provider = %s
+                   LEFT JOIN modversion_provider_ids AS ids
+                       ON ids.modversion_id = v.id AND ids.provider = %s
+                   WHERE v.mod_id = %s AND (%s IS NULL OR v.id = %s)""",
+                (provider, provider, *scope),
+            )
+            if not mod["integration_provider"]:
+                return True
+            cur.execute(
+                """UPDATE modversions
+                   SET integration_version_id = NULL, updated_at = CURRENT_TIMESTAMP
+                   WHERE mod_id = %s AND (%s IS NULL OR id = %s)
+                     AND integration_version_id IS NOT NULL""",
+                scope,
+            )
+            if version is not None:
+                return True
+            if provider == MAVEN:
+                cls._delete_maven_artifact(cur, id)
             cur.execute(
                 """UPDATE mods
                    SET integration_provider = NULL,
                        integration_project_id = NULL,
-                       updated_at = %s
-                   WHERE id = %s AND integration_provider = %s""",
-                (now, id, str(provider).upper()),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (id,),
             )
-            changed = cur.rowcount == 1
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
-        return cls.get_by_id(id) if changed else None
+            return True
 
     @staticmethod
     def get_integration_project_ids(provider):

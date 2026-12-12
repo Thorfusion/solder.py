@@ -11,6 +11,7 @@ from .modpack import MODPACK_WITH_BOOTSTRAP_SQL, Modpack
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
 from .modversion import Modversion
+from .modversion_provider_id import ModversionProviderId
 
 
 _WRITABLE_FIELDS = {
@@ -787,8 +788,10 @@ class WriteApiStore:
             return cls._version_by_id(cur, modversion["id"])
 
     @classmethod
-    def link_modrinth_version(cls, mod, version, release_id, source):
-        """Commit the verified identity and download source together."""
+    def link_provider_version(
+        cls, mod, version, release_id, source, *, jar, tracking_only, r2_client, r2_bucket,
+    ):
+        """Commit the release, local JAR metadata and its delivery policy together."""
         with _transaction() as cur:
             cur.execute(
                 """SELECT name, modtype, integration_provider, integration_project_id
@@ -806,14 +809,35 @@ class WriteApiStore:
             if current.get("integration_version_id") not in (None, "", release_id):
                 raise WriteApiProblem("This version is already linked to a different release.", 409)
             try:
-                cls._update(cur, "modversions", version["id"], {"integration_version_id": release_id})
+                cls._update(cur, "modversions", version["id"], {
+                    "integration_version_id": release_id,
+                    "jarmd5": jar.hashes["md5"],
+                    "jarfilesize": jar.size,
+                })
             except IntegrityError as error:
                 if error.errno == errorcode.ER_DUP_ENTRY:
                     raise WriteApiProblem(
-                        "Another local version already uses this Modrinth release.", 409
+                        "Another local version already uses this release.", 409
                     ) from error
                 raise
-            Modversion._store_download_source(cur, version["id"], source)
+            provider = parent["integration_provider"]
+            if tracking_only:
+                ModversionProviderId.store(
+                    cur, version["id"], provider, parent["integration_project_id"], release_id
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM modversion_provider_ids WHERE modversion_id = %s AND provider = %s",
+                    (version["id"], provider),
+                )
+            if source and not tracking_only:
+                Modversion._store_download_source(cur, version["id"], source)
+            else:
+                cur.execute(
+                    "DELETE FROM modversion_download_sources WHERE modversion_id = %s AND provider = %s",
+                    (version["id"], provider),
+                )
+            jar.publish(r2_client, r2_bucket)
             return cls._version_by_id(cur, version["id"])
 
     @staticmethod

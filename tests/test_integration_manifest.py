@@ -94,6 +94,7 @@ class IntegrationManifestTests(unittest.TestCase):
             {"name": "GTNH", "url": "https://nexus.example/releases/"},
         )
         self.assertEqual(payload["mods"][1]["classifier"], "dev")
+        self.assertIs(payload["mods"][1]["append_repository_to_slug"], True)
         self.assertEqual(
             payload["mods"][1]["minecraft"],
             {"mode": "FIXED", "version": "1.7.10"},
@@ -103,6 +104,7 @@ class IntegrationManifestTests(unittest.TestCase):
         self.assertEqual(len(reparsed.mods), 2)
         self.assertEqual(reparsed.mods[0].metadata["author"], "CaffeineMC")
         self.assertEqual(reparsed.mods[1].artifact_id, "ExampleMod")
+        self.assertTrue(reparsed.mods[1].append_repository_to_slug)
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
 
@@ -227,7 +229,6 @@ class IntegrationManifestTests(unittest.TestCase):
             name="GTNH",
             base_url="https://nexus.example/releases/",
         )
-        artifact = SimpleNamespace(id=8, mod_id=None)
         with (
             patch(
                 "models.integration_manifest.MavenRepository.get_by_name",
@@ -242,17 +243,9 @@ class IntegrationManifestTests(unittest.TestCase):
                 return_value=None,
             ),
             patch(
-                "models.integration_manifest.MavenArtifact.new",
-                return_value=artifact,
-            ) as new_artifact,
-            patch("models.integration_manifest.MavenCatalog.refresh"),
-            patch(
-                "models.integration_manifest.ModIntegration.import_project",
-                return_value=(SimpleNamespace(id=9), True),
-            ),
-            patch(
-                "models.integration_manifest.MavenArtifact.attach_mod"
-            ) as attach,
+                "models.integration_manifest.ModIntegration.configure_maven",
+                return_value=(SimpleNamespace(id=8), [], True),
+            ) as configure,
         ):
             result = manifest.import_all(4)
 
@@ -260,9 +253,10 @@ class IntegrationManifestTests(unittest.TestCase):
         new_repository.assert_called_once_with(
             "GTNH", "https://nexus.example/releases/"
         )
-        self.assertEqual(new_artifact.call_args.args[9], None)
-        self.assertEqual(new_artifact.call_args.args[10], "ExampleArtifact")
-        attach.assert_called_once_with(8, 9)
+        self.assertEqual(configure.call_args.args, (4,))
+        self.assertEqual(configure.call_args.kwargs["repository_id"], 3)
+        self.assertEqual(configure.call_args.kwargs["title"], "ExampleArtifact")
+        self.assertFalse(configure.call_args.kwargs["append_repository_to_slug"])
 
 
 if __name__ == "__main__":

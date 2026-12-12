@@ -1,8 +1,9 @@
 """Build MCInstanceLoader archives from Solder builds."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -11,6 +12,7 @@ import stat
 import tempfile
 import zipfile
 
+from botocore.exceptions import ClientError
 import requests
 
 from .compatibility import (
@@ -21,6 +23,7 @@ from .compatibility import (
 from .database import Database
 from .mod import Mod, UploadVerificationError
 from .modversion import Modversion
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 from .repository_url import artifact_url
 
 
@@ -61,6 +64,62 @@ class _PreparedJarArtifact:
     staged_path: Path
     final_path: Path
     object_key: str
+
+
+@dataclass(frozen=True)
+class LinkJar:
+    hashes: dict[str, str]
+    size: int
+    missing: _PreparedJarArtifact | None
+    rollback: ExitStack
+
+    def publish(self, client, bucket):
+        if self.missing is None:
+            return
+        try:
+            # Staging is on the destination volume. Never replace an existing JAR.
+            os.link(self.missing.staged_path, self.missing.final_path)
+            self.rollback.callback(self._remove_local)
+            if client is not None and bucket:
+                self._publish_remote(client, bucket)
+        except MCInstanceJarError:
+            raise
+        except Exception as error:
+            raise MCInstanceJarError("Could not publish the extracted JAR.") from error
+
+    def _publish_remote(self, client, bucket):
+        key = self.missing.object_key
+        try:
+            with self.missing.staged_path.open("rb") as source:
+                result = client.put_object(
+                    Bucket=bucket, Key=key, Body=source, ContentType="application/jar",
+                    IfNoneMatch="*",
+                )
+        except ClientError as error:
+            if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
+                raise
+            # A bucket may already have the JAR even when the local volume does not.
+            existing = client.get_object(Bucket=bucket, Key=key)
+            with closing(existing["Body"]) as body:
+                if (
+                    existing["ContentLength"] != self.size
+                    or hashlib.file_digest(body, "sha512").hexdigest() != self.hashes["sha512"]
+                ):
+                    raise MCInstanceJarError("A different JAR already exists in S3/R2.") from error
+            return
+        if result.get("ETag"):
+            self.rollback.callback(self._remove_remote, client, bucket, key, result["ETag"])
+
+    def _remove_local(self):
+        if self.missing.final_path.is_file() and self.missing.final_path.samefile(self.missing.staged_path):
+            self.missing.final_path.unlink()
+
+    @staticmethod
+    def _remove_remote(client, bucket, key, etag):
+        try:
+            client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not roll back extracted JAR %r", key)
 
 
 @dataclass(frozen=True)
@@ -119,6 +178,7 @@ class MCInstancePackage:
     download_source_filesize: int | None = None
     curseforge_project_id: str | None = None
     curseforge_file_id: str | None = None
+    tracking_modrinth_project_id: str | None = None
 
     @property
     def mod_slug(self):
@@ -268,28 +328,40 @@ class MCInstanceJar:
         return destination_folder
 
     @classmethod
-    def existing_jar_hashes(cls, slug, version, repository_location, local_repo_root):
-        """Identify the existing payload without publishing a new JAR or changing the ZIP."""
+    @contextmanager
+    def prepare_link(cls, slug, version, repository_location, local_repo_root):
+        """Stage a missing JAR, but wait for provider and database checks before publishing."""
         root = Path(local_repo_root).resolve()
         folder = cls._destination_folder(root, slug)
         MCInstanceExport._validate_artifact_component(version["version"], "mod version")
         stem = f"{slug}-{version['version']}"
-        jar = folder / f"{stem}.jar"
+        existing = folder / f"{stem}.jar"
         package = folder / f"{stem}.zip"
         expected_md5 = MCInstanceExport._normal_hash(version.get("jarmd5"))
         try:
-            with tempfile.TemporaryDirectory(prefix=".solder-link-") as staging:
-                if jar.is_symlink() or package.is_symlink():
-                    raise MCInstanceJarError("Cannot verify linked repository files.")
-                if package.is_file() or repository_location or not (expected_md5 and jar.is_file()):
+            if existing.is_symlink() or package.is_symlink() or (root / slug).is_symlink():
+                raise MCInstanceJarError("Cannot verify linked repository files.")
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".solder-link-", dir=folder) as staging:
+                prepared = None
+                jar = existing
+                if package.is_file() or repository_location or not (expected_md5 and existing.is_file()):
                     # A native Modrinth download would silently omit any other ZIP payload.
-                    jar = cls._prepare_jar_artifact(
+                    prepared = cls._prepare_jar_artifact(
                         slug, version["id"], version["version"], version["md5"],
                         repository_location, root, Path(staging), require_only_jar=True,
-                    ).staged_path
+                    )
+                    if existing.is_file():
+                        if existing.stat().st_size != prepared.jar_filesize:
+                            raise MCInstanceJarError("The existing JAR differs from the stored ZIP.")
+                        Mod.verify_file_md5(existing, prepared.jar_md5, "the existing JAR")
+                        prepared = None
+                    else:
+                        jar = prepared.staged_path
                 digests = {
                     "md5": hashlib.md5(usedforsecurity=False),
                     "sha1": hashlib.sha1(usedforsecurity=False),
+                    "sha256": hashlib.sha256(),
                     "sha512": hashlib.sha512(),
                 }
                 size = 0
@@ -303,7 +375,13 @@ class MCInstanceJar:
                 hashes = {key: digest.hexdigest() for key, digest in digests.items()}
                 if expected_md5 and hashes["md5"] != expected_md5:
                     raise MCInstanceJarError("The local JAR does not match the stored JAR MD5.")
-                return hashes, size
+                if not size:
+                    raise MCInstanceJarError("The existing JAR is empty.")
+                with ExitStack() as rollback:
+                    yield LinkJar(hashes, size, prepared, rollback)
+                    rollback.pop_all()
+        except UploadVerificationError as error:
+            raise MCInstanceJarError(str(error)) from error
         except OSError as error:
             raise MCInstanceJarError("Could not read the existing mod package.") from error
 
@@ -593,7 +671,7 @@ class MCInstanceExport:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT builds.id AS build_id,
+                f"""SELECT builds.id AS build_id,
                           builds.version AS build_version,
                           builds.minecraft,
                           builds.forge,
@@ -610,8 +688,9 @@ class MCInstanceExport:
                           mods.description,
                           mods.side,
                           mods.modtype,
-                          mods.integration_provider,
-                          mods.integration_project_id,
+                          {DELIVERY_PROVIDER_COLUMNS},
+                          CASE WHEN tracking_link.provider = 'MODRINTH'
+                               THEN tracking_link.project_id END AS tracking_modrinth_project_id,
                           build_modversion.id AS membership_id,
                           modversions.id AS modversion_id,
                           modversions.version AS mod_version,
@@ -626,7 +705,6 @@ class MCInstanceExport:
                           modversions.md5,
                           modversions.jarmd5,
                           modversions.modloader,
-                          modversions.integration_version_id,
                           modversion_download_sources.provider
                               AS download_source_provider,
                           modversion_download_sources.url
@@ -651,16 +729,18 @@ class MCInstanceExport:
                    LEFT JOIN modversions
                        ON build_modversion.modversion_id = modversions.id
                    LEFT JOIN mods ON modversions.mod_id = mods.id
+                   {TRACKING_LINK_JOIN}
                    LEFT JOIN modversion_download_sources
                        ON modversion_download_sources.modversion_id =
                           modversions.id
                       AND modversion_download_sources.provider = 'MODRINTH'
+                      AND tracking_link.modversion_id IS NULL
                    LEFT JOIN modversion_provider_ids
                        ON modversion_provider_ids.modversion_id =
                           modversions.id
                       AND modversion_provider_ids.provider = 'CURSEFORGE'
                    WHERE builds.id = %s
-                   ORDER BY mods.name ASC, modversions.id ASC""",
+                   ORDER BY mods.name ASC, modversions.id ASC""",  # nosec B608
                 (build_id,),
             )
             rows = cur.fetchall()
@@ -719,6 +799,7 @@ class MCInstanceExport:
                 download_source_filesize=row.get("download_source_filesize"),
                 curseforge_project_id=row.get("curseforge_project_id"),
                 curseforge_file_id=row.get("curseforge_file_id"),
+                tracking_modrinth_project_id=row.get("tracking_modrinth_project_id"),
             )
             for row in rows
             if row["mod_id"] is not None

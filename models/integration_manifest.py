@@ -11,9 +11,9 @@ from .integration import IntegrationError, MAVEN, MODRINTH, ModIntegration
 from .maven import (
     DEFAULT_VERSION_PATTERN,
     MavenArtifact,
-    MavenCatalog,
     MavenError,
     MavenRepository,
+    maven_mod_slug,
     normalize_base_url,
     validate_coordinates,
     validate_version_rule,
@@ -50,6 +50,7 @@ class ManifestMod:
     author: str | None = None
     link: str | None = None
     side: str | None = None
+    append_repository_to_slug: bool = False
 
     @property
     def display_name(self):
@@ -89,6 +90,8 @@ class ManifestMod:
                 entry["classifier"] = self.classifier
             if self.modloader:
                 entry["modloader"] = self.modloader
+            if self.append_repository_to_slug:
+                entry["append_repository_to_slug"] = True
 
             minecraft = {"mode": self.version_mode}
             if self.version_mode == "EMBEDDED":
@@ -170,6 +173,7 @@ class IntegrationManifest:
                           mods.integration_provider,
                           mods.integration_project_id,
                           maven_artifacts.id AS maven_artifact_id,
+                          maven_artifacts.title AS maven_title,
                           maven_artifacts.group_id,
                           maven_artifacts.artifact_id,
                           maven_artifacts.classifier,
@@ -243,9 +247,19 @@ class IntegrationManifest:
                 raise IntegrationManifestError(
                     f'Maven mod "{metadata["name"]}" has no attached artifact.'
                 )
+            # The generated slug already records the suffix choice, including
+            # for older artifacts where it was always enabled.
+            try:
+                suffixed_slug = maven_mod_slug(
+                    row["repository_name"], row.get("maven_title") or metadata["name"],
+                    append_repository_to_slug=True,
+                )
+            except MavenError:
+                suffixed_slug = None
             mods.append(
                 ManifestMod(
                     provider=MAVEN,
+                    append_repository_to_slug=row["name"] == suffixed_slug,
                     repository_name=str(row["repository_name"]),
                     repository_url=str(row["repository_url"]),
                     group_id=str(row["group_id"]),
@@ -373,6 +387,9 @@ class IntegrationManifest:
             raise IntegrationManifestError(
                 "Maven mod artifacts must use the JAR extension."
             )
+        append_repository = entry.get("append_repository_to_slug", False)
+        if not isinstance(append_repository, bool):
+            raise IntegrationManifestError('"append_repository_to_slug" must be true or false.')
         mapping = entry.get("minecraft", {})
         if not isinstance(mapping, dict):
             raise IntegrationManifestError('"minecraft" must be an object.')
@@ -385,6 +402,7 @@ class IntegrationManifest:
             provider=provider,
             repository_name=repository_name,
             repository_url=repository_url,
+            append_repository_to_slug=append_repository,
             group_id=group_id,
             artifact_id=artifact_id,
             classifier=classifier,
@@ -396,11 +414,11 @@ class IntegrationManifest:
             **metadata,
         )
 
-    def import_all(self, user_id):
+    def import_all(self, user_id, *, can_link_existing=False):
         result = ManifestImportResult()
         for entry in self.mods:
             try:
-                created = self._import_entry(entry, user_id)
+                created = self._import_entry(entry, user_id, can_link_existing)
             except (
                 IntegrationError,
                 MavenError,
@@ -417,7 +435,7 @@ class IntegrationManifest:
         return result
 
     @staticmethod
-    def _import_entry(entry, user_id):
+    def _import_entry(entry, user_id, can_link_existing):
         if entry.provider == MODRINTH:
             _mod, created = ModIntegration.import_project(
                 MODRINTH,
@@ -445,36 +463,31 @@ class IntegrationManifest:
             entry.classifier,
             entry.extension,
         )
-        if artifact and artifact.mod_id:
-            return False
-
-        created_artifact = artifact is None
-        try:
-            if artifact is None:
-                artifact = MavenArtifact.new(
-                    repository.id,
-                    entry.group_id,
-                    entry.artifact_id,
-                    entry.classifier,
-                    entry.extension,
-                    entry.version_mode,
-                    entry.version_pattern,
-                    entry.fixed_minecraft,
-                    entry.modloader,
-                    None,
-                    entry.name or entry.artifact_id,
-                    entry.description or "",
-                    entry.author or "",
-                    entry.link or "",
-                    entry.side or "BOTH",
-                )
-                MavenCatalog.refresh(artifact)
-            mod, created = ModIntegration.import_project(
-                MAVEN, str(artifact.id), user_id
+        if artifact:
+            if artifact.mod_id:
+                return False
+            _, created = ModIntegration.import_project(
+                MAVEN, str(artifact.id), user_id, can_link_existing=can_link_existing
             )
-            MavenArtifact.attach_mod(artifact.id, mod.id)
             return created
-        except Exception:
-            if created_artifact and artifact is not None:
-                MavenArtifact.delete_unlinked(artifact.id)
-            raise
+
+        _, _, created = ModIntegration.configure_maven(
+            user_id,
+            can_link_existing=can_link_existing,
+            repository_id=repository.id,
+            group_id=entry.group_id,
+            artifact_id=entry.artifact_id,
+            classifier=entry.classifier,
+            extension=entry.extension,
+            version_mode=entry.version_mode,
+            version_pattern=entry.version_pattern,
+            fixed_minecraft=entry.fixed_minecraft,
+            modloader=entry.modloader,
+            title=entry.name or entry.artifact_id,
+            description=entry.description or "",
+            author=entry.author or "",
+            link=entry.link or "",
+            side=entry.side or "BOTH",
+            append_repository_to_slug=entry.append_repository_to_slug,
+        )
+        return created

@@ -18,11 +18,14 @@ from models.integration import (  # noqa: E402
     ExternalVersion,
     IntegrationError,
     MavenProvider,
+    ModIntegration,
     provider_for_user,
 )
 from models.maven import (  # noqa: E402
     MavenArtifact,
+    MavenConflict,
     MavenError,
+    MavenLinkPermissionError,
     MavenMetadataClient,
     MavenRepository,
     MavenVersion,
@@ -32,6 +35,7 @@ from models.maven import (  # noqa: E402
     split_maven_version,
     validate_version_rule,
 )
+from models.mod import Mod  # noqa: E402
 
 
 def bytes_response(content=b"", status=200, headers=None):
@@ -78,11 +82,80 @@ class MavenRuleTests(unittest.TestCase):
             ("FIXED", "{version}", "1.7.10"),
         )
 
-    def test_maven_slug_uses_repository_and_mod_names(self):
+    def test_maven_slug_uses_mod_name_with_optional_repository(self):
+        self.assertEqual(maven_mod_slug("GTNH Releases", "Example Mod"), "example-mod")
         self.assertEqual(
-            maven_mod_slug("GTNH Releases", "Example Mod"),
+            maven_mod_slug("GTNH Releases", "Example Mod", append_repository_to_slug=True),
             "example-mod-gtnh-releases",
         )
+        self.assertEqual(maven_mod_slug("🎮", "Café Mod"), "cafe-mod")
+
+    def test_maven_import_links_manual_mod_without_renaming_or_replacing(self):
+        local = SimpleNamespace(
+            id=8, name="legacy_mod", side="CLIENT", modtype="MOD",
+            integration_provider=None, integration_project_id=None,
+        )
+        configured = MavenArtifact(**vars(artifact(slug=local.name, mod_id=None)))
+        with (
+            patch.object(MavenArtifact, "get", return_value=configured),
+            patch.object(Mod, "get_by_integration", return_value=None),
+            patch.object(Mod, "get_by_name_api", return_value=local) as lookup,
+            patch.object(Mod, "link_integration", return_value=local) as link,
+            patch.object(Mod, "new") as create,
+        ):
+            with self.assertRaises(MavenLinkPermissionError):
+                ModIntegration.import_project(MAVEN, "7", 1)
+            link.assert_not_called()
+            lookup.reset_mock()
+            linked, created = ModIntegration.import_project(
+                MAVEN, "7", 1, target_mod_id=8, can_link_existing=True
+            )
+            lookup.assert_called_once_with("legacy_mod")
+            link.assert_called_once_with(8, MAVEN, "7", side=None)
+            self.assertIs(linked, local)
+            self.assertFalse(created)
+            with self.assertRaises(MavenConflict):
+                ModIntegration.import_project(MAVEN, "7", 1, target_mod_id=99)
+            create.assert_not_called()
+
+    def test_maven_conflict_precedes_artifact_insert_and_network(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        with (
+            patch.object(Database, "get_connection", return_value=connection),
+            patch.object(MavenRepository, "get", return_value=SimpleNamespace(name="Repo")),
+            patch("models.integration.MavenCatalog.refresh") as refresh,
+        ):
+            for modtype, provider in (("MOD", "MODRINTH"), ("MOD", MAVEN), ("CONFIG", None)):
+                cursor.fetchall.return_value = [
+                    dict(id=12, modtype=modtype, integration_provider=provider,
+                         integration_project_id="P" if provider else None)
+                ]
+                with self.assertRaises(MavenConflict):
+                    ModIntegration.configure_maven(
+                        1, repository_id=1, group_id="example", artifact_id="test",
+                        classifier="", extension="jar", version_mode="MANUAL",
+                        version_pattern=None, fixed_minecraft=None, modloader=None,
+                        title="Example", description="", author="", link="", side="BOTH",
+                    )
+                self.assertTrue(cursor.execute.call_args.args[0].startswith("SELECT"))
+            refresh.assert_not_called()
+            connection.commit.assert_not_called()
+
+    def test_failed_attachment_rolls_back_mod_link(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        def update(query, params):
+            cursor.rowcount = 1 if "UPDATE mods" in query else 0
+        cursor.execute.side_effect = update
+        with (
+            patch.object(Database, "get_connection", return_value=connection),
+            self.assertRaises(MavenConflict),
+        ):
+            Mod.link_integration(5, MAVEN, "8")
+        self.assertIn("UPDATE maven_artifacts", cursor.execute.call_args.args[0])
+        connection.commit.assert_not_called()
+        connection.rollback.assert_called_once()
 
     def test_embedded_rule_marks_the_minecraft_part(self):
         self.assertEqual(

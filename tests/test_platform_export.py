@@ -1823,6 +1823,22 @@ class PlatformPackExportTests(unittest.TestCase):
             (disabled_for_solder,),
         )
 
+    def test_forced_version_uses_local_file_even_with_global_sync_enabled(self):
+        selected = package(tracking_modrinth_project_id="unverified")
+        blocked = SimpleNamespace(modrinth_project_id="unverified")
+        other = SimpleNamespace(modrinth_project_id="another")
+        for mode in ("hybrid", "solder"):
+            with self.subTest(mode=mode):
+                active = PlatformPackExport._active_export_overrides(
+                    [blocked, other], mode, [selected]
+                )
+                self.assertEqual(active, (other,))
+                plan = PlatformPackExport._package_plan(
+                    build(), [selected], mode, launcher_handles_modrinth=True
+                )
+                self.assertEqual(plan.downloader_packages, (selected,))
+                self.assertEqual(plan.native_entries, ())
+
     def test_mrpack_solder_only_routes_every_mod_through_bundled_config(self):
         archive = PlatformPackExport.render_mrpack(
             build(),

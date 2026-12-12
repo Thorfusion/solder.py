@@ -1554,6 +1554,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Example Maven", response.data)
         self.assertIn(b'data-name="Example Maven"', response.data)
+        self.assertIn(b'name="append_repository_to_slug"', response.data)
 
     def test_modversion_management_page_shows_stored_metadata(self):
         with self.client.session_transaction() as flask_session:

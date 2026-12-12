@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import hashlib
 import logging
 import re
-import unicodedata
 from urllib.parse import quote, urljoin, urlparse
 
 from defusedxml import ElementTree
@@ -15,6 +14,7 @@ import requests
 from .compatibility import normalize_modloader
 from .database import Database
 from .release import USER_AGENT
+from .repository_url import repository_slug_part
 
 
 MAVEN = "MAVEN"
@@ -35,6 +35,17 @@ _CHECKSUM_LENGTHS = {"sha512": 128, "sha256": 64, "sha1": 40, "md5": 32}
 
 class MavenError(ValueError):
     """Raised when Maven configuration or metadata is invalid."""
+
+
+class MavenConflict(MavenError):
+    """A local slug or artifact is already in use."""
+
+
+class MavenLinkPermissionError(MavenError):
+    """Mod creation alone cannot authorize changes to existing mods."""
+
+    def __init__(self):
+        super().__init__("Mod management permission is required to link an existing mod.")
 
 
 def normalize_base_url(value):
@@ -137,18 +148,16 @@ def maven_version_id(artifact_id, upstream_version):
     return hashlib.sha256(value).hexdigest()
 
 
-def _slug_part(value):
-    value = unicodedata.normalize("NFKD", str(value or ""))
-    value = value.encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
-
-
-def maven_mod_slug(repository_name, mod_name):
-    """Build the stable mod-and-repository slug used by Maven mods."""
-    repository = _slug_part(repository_name)
-    mod = _slug_part(mod_name)
-    if not repository or not mod:
-        raise MavenError("Repository and mod names must produce a usable slug.")
+def maven_mod_slug(repository_name, mod_name, *, append_repository_to_slug=False):
+    """Use the mod name, optionally followed by its repository name."""
+    mod = repository_slug_part(mod_name)
+    if not mod:
+        raise MavenError("The mod name must produce a usable slug.")
+    if not append_repository_to_slug:
+        return mod[:255]
+    repository = repository_slug_part(repository_name)
+    if not repository:
+        raise MavenError("The repository name must produce a usable slug.")
     value = f"{mod}-{repository}"
     if len(value) <= 255:
         return value
@@ -333,7 +342,8 @@ class MavenArtifact:
     def new(
         cls, repository_id, group_id, artifact_id, classifier, extension,
         version_mode, version_pattern, fixed_minecraft, modloader,
-        slug, title, description, author, link, side,
+        title, description, author, link, side, *, append_repository_to_slug=False,
+        target_mod=None, can_link_existing=False,
     ):
         group_id, artifact_id, classifier, extension = validate_coordinates(
             group_id, artifact_id, classifier, extension
@@ -358,11 +368,34 @@ class MavenArtifact:
         repository = MavenRepository.get(repository_id)
         if repository is None:
             raise MavenError("The selected Maven repository does not exist.")
-        slug = maven_mod_slug(repository.name, title)
+        slug = target_mod["name"] if target_mod else maven_mod_slug(
+            repository.name, title, append_repository_to_slug=append_repository_to_slug
+        )
 
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
+            # Reject a conflict before creating a catalog or contacting Maven.
+            cur.execute(
+                """SELECT id, name, modtype, integration_provider, integration_project_id
+                   FROM mods WHERE name = %s LIMIT 2""",
+                (slug,),
+            )
+            matches = cur.fetchall()
+            if len(matches) > 1:
+                raise MavenConflict(f'Multiple mods have the slug "{slug}".')
+            if target_mod and (not matches or matches[0]["id"] != target_mod["id"]):
+                raise MavenConflict("The selected mod changed before it could be linked.")
+            if matches:
+                owner = matches[0]
+                if owner["integration_provider"] or owner["integration_project_id"]:
+                    raise MavenConflict(f'The mod "{slug}" already belongs to another integration.')
+                if owner["modtype"] != "MOD":
+                    raise MavenConflict(f'Only MOD entries can be linked to Maven. Check "{slug}".')
+                if not can_link_existing:
+                    raise MavenLinkPermissionError()
+                # A case-insensitive search can match an older mixed-case slug.
+                slug = owner["name"]
             cur.execute(
                 """INSERT INTO maven_artifacts
                           (repository_id, group_id, artifact_id, classifier,
@@ -453,21 +486,17 @@ class MavenArtifact:
             conn.close()
 
     @staticmethod
-    def attach_mod(artifact_db_id, mod_id):
-        conn = Database.get_connection()
-        cur = conn.cursor()
-        try:
-            cur.execute(
-                "UPDATE maven_artifacts SET mod_id = %s WHERE id = %s",
-                (mod_id, artifact_db_id),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
+    def attach_mod(cur, artifact_db_id, mod_id):
+        """Bind both ends in the same transaction as the mod insert or update."""
+        cur.execute(
+            """UPDATE maven_artifacts AS a
+               INNER JOIN mods AS m ON m.id = %s AND CAST(m.name AS BINARY) = CAST(a.slug AS BINARY)
+               SET a.mod_id = m.id, a.slug = m.name
+               WHERE a.id = %s AND a.mod_id IS NULL AND m.modtype = 'MOD'""",
+            (mod_id, artifact_db_id),
+        )
+        if cur.rowcount != 1:
+            raise MavenConflict("The selected artifact or mod changed while linking.")
 
     @staticmethod
     def delete_unlinked(artifact_db_id):

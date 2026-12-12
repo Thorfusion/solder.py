@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import tempfile
 from types import SimpleNamespace
-import unicodedata
 from urllib.parse import urljoin, urlparse
 import zipfile
 
@@ -38,17 +37,19 @@ from .maven import (
     MAVEN,
     MavenArtifact,
     MavenCatalog,
+    MavenConflict,
     MavenError,
+    MavenLinkPermissionError,
     MavenMetadataClient,
     MavenRepository,
     MavenVersion,
     artifact_file_url,
 )
-from .mcinstance import MCInstanceJar
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
 from .modversion import Modversion
 from .release import USER_AGENT
+from .repository_url import repository_slug_part
 
 
 logger = logging.getLogger(__name__)
@@ -617,27 +618,25 @@ class ModrinthProvider(ExternalProvider):
             raise IntegrationError("Modrinth returned a different version.")
         return version
 
-    def match_existing_jar(self, project_id, version_id, hashes, size):
-        """Resolve the primary release file and verify the local bytes in either mode."""
+    def match_existing_jar(self, project_id, version_id, jar):
+        """An explicit ID or hash lookup must resolve within the linked project."""
         if version_id:
             version = self._exact_version(version_id)
         else:
             version = self._version(self._request_json(
-                f"/version_file/{hashes['sha512']}", params={"algorithm": "sha512"}
+                f"/version_file/{jar.hashes['sha512']}", params={"algorithm": "sha512"}
             ))
         external_id(version.version_id)
         if version.project_id != project_id:
             raise IntegrationError("The selected version belongs to another Modrinth project.")
-        if (
-            size <= 0 or version.size != size
-            or version.hashes.get("sha512") != hashes["sha512"]
-            or version.hashes.get("sha1") != hashes["sha1"]
-        ):
-            raise IntegrationError("The existing JAR does not match the Modrinth release file.")
         self._validate_download_url(version.download_url)
         if urlparse(version.download_url).hostname != "cdn.modrinth.com":
             raise IntegrationError("Modrinth returned an unsupported download host.")
-        return version
+        return version, (
+            version.size == jar.size
+            and version.hashes.get("sha512") == jar.hashes["sha512"]
+            and version.hashes.get("sha1") == jar.hashes["sha1"]
+        )
 
     def get_version_by_id(self, version_id, minecraft, modloader=None):
         """Resolve a version when Modrinth omits its dependency project ID."""
@@ -940,12 +939,16 @@ class MavenProvider(ExternalProvider):
         )
         return [self._external_version(artifact, mapping) for mapping in mappings]
 
-    def get_version(self, project_id, version_id, minecraft, modloader=None):
+    def _mapping(self, project_id, version_id):
         artifact = self._artifact(project_id)
         version_id = external_id(version_id)
         mapping = MavenVersion.get_by_integration_id(artifact.id, version_id)
         if mapping is None or not mapping.enabled or not mapping.available:
             raise IntegrationError("The selected Maven version is not available.")
+        return artifact, mapping
+
+    def get_version(self, project_id, version_id, minecraft, modloader=None):
+        artifact, mapping = self._mapping(project_id, version_id)
         if mapping.minecraft != str(minecraft):
             raise IntegrationError(
                 "The selected Maven version does not support this Minecraft version."
@@ -955,6 +958,9 @@ class MavenProvider(ExternalProvider):
             raise IntegrationError(
                 "The selected Maven version does not support this modloader."
             )
+        return self._resolve_file(artifact, mapping)
+
+    def _resolve_file(self, artifact, mapping):
         metadata = MavenMetadataClient(
             self._repository(artifact), http=self.http
         )
@@ -972,6 +978,24 @@ class MavenProvider(ExternalProvider):
         return self._external_version(
             artifact, mapping, checksums, download_url=download_url
         )
+
+    def match_existing_jar(self, mod, version_id, jar, *, force):
+        artifact, mapping = self._mapping(mod["integration_project_id"], version_id)
+        if artifact.mod_id != mod["id"]:
+            raise IntegrationError("The selected artifact belongs to another mod.")
+        release = self._resolve_file(artifact, mapping)
+        # MavenMetadataClient selects the strongest published checksum.
+        for algorithm, digest in release.hashes.items():
+            return release, digest == jar.hashes[algorithm]
+        if force:
+            return release, False
+        # Repositories without checksum sidecars still support verified linking.
+        with tempfile.TemporaryDirectory(prefix=".solder-maven-") as directory:
+            path = Path(directory, "upstream.jar")
+            self.download(release, path)
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha512").hexdigest()
+        return release, digest == jar.hashes["sha512"]
 
     def _download_host_allowed(self, hostname):
         return bool(
@@ -1025,12 +1049,33 @@ class ModIntegration:
 
     @staticmethod
     def _slug(value):
-        value = unicodedata.normalize("NFKD", str(value or ""))
-        value = value.encode("ascii", "ignore").decode("ascii")
-        value = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
+        value = repository_slug_part(value)
         if not value:
             raise IntegrationError("The provider project has no usable mod slug.")
         return value[:255]
+
+    @classmethod
+    def configure_maven(
+        cls, user_id, *, target_mod=None, can_link_existing=False,
+        solderpy_loader_direct=False, **fields,
+    ):
+        """Fetch a new artifact's catalog before binding it to a library entry."""
+        artifact = MavenArtifact.new(
+            **fields, target_mod=target_mod, can_link_existing=can_link_existing,
+        )
+        try:
+            if solderpy_loader_direct:
+                artifact = MavenArtifact.update_solderpy_loader_direct(artifact.id, True)
+            versions = MavenCatalog.refresh(artifact)
+            _, created = cls.import_project(
+                MAVEN, str(artifact.id), user_id,
+                target_mod_id=target_mod["id"] if target_mod else None,
+                can_link_existing=can_link_existing,
+            )
+            return MavenArtifact.get(artifact.id), versions, created
+        except Exception:
+            MavenArtifact.delete_unlinked(artifact.id)
+            raise
 
     @classmethod
     def import_project(
@@ -1041,6 +1086,8 @@ class ModIntegration:
         *,
         http=None,
         metadata=None,
+        target_mod_id=None,
+        can_link_existing=False,
         _change_context=None,
     ):
         provider_name = normalize_provider(provider_name)
@@ -1059,6 +1106,8 @@ class ModIntegration:
 
         existing = Mod.get_by_integration(project.provider, project.project_id)
         if existing:
+            if target_mod_id is not None and existing.id != target_mod_id:
+                raise MavenConflict("The Maven artifact already belongs to another mod.")
             return existing, False
 
         metadata = metadata or {}
@@ -1069,13 +1118,16 @@ class ModIntegration:
         author = str(metadata.get("author") or project.author)[:255]
         link = str(metadata.get("link") or project.link)[:255]
         side = str(metadata.get("side") or project.side).upper()
-        slug = cls._slug(project.slug or title)
+        # A configured Maven artifact already has a server-generated slug or
+        # an explicitly selected local slug, which may contain underscores.
+        slug = project.slug if project.provider == MAVEN else cls._slug(project.slug or title)
 
-        # A manual Solder mod may predate its Modrinth integration. Link the
-        # existing row instead of forcing an administrator to delete it (and
-        # all of its locally hosted versions) before importing the project.
-        if project.provider == MODRINTH:
+        if project.provider in {MODRINTH, MAVEN}:
             existing_slug = Mod.get_by_name_api(slug)
+            if target_mod_id is not None and (
+                existing_slug is None or existing_slug.id != target_mod_id
+            ):
+                raise MavenConflict("The selected mod changed while loading Maven metadata.")
             if existing_slug is not None:
                 if (
                     existing_slug.integration_provider
@@ -1085,21 +1137,26 @@ class ModIntegration:
                         f'The local mod slug "{slug}" is already managed by '
                         "another integration."
                     )
+                if project.provider == MAVEN:
+                    if not can_link_existing:
+                        raise MavenLinkPermissionError()
+                    if existing_slug.modtype != "MOD":
+                        raise MavenConflict("Only MOD entries can be linked to Maven.")
                 try:
                     linked = Mod.link_integration(
                         existing_slug.id,
                         project.provider,
                         project.project_id,
-                        side=side,
+                        side=side if project.provider == MODRINTH else None,
                     )
                 except DuplicateModError as error:
                     mapped = Mod.get_by_integration(
                         project.provider, project.project_id
                     )
-                    if mapped:
+                    if mapped and (target_mod_id is None or mapped.id == target_mod_id):
                         return mapped, False
                     raise IntegrationError(
-                        "This Modrinth project is already linked to another mod."
+                        "This project is already linked to another mod."
                     ) from error
                 if linked is not None:
                     if _change_context is not None:
@@ -1248,35 +1305,37 @@ class ModIntegration:
         return linked, project
 
     @classmethod
-    def verify_modrinth_version(
-        cls, mod, row, version_id, repository_location, upload_folder, *, http=None,
-    ):
-        """Verify an existing Solder package before a short database transaction."""
-        if (
-            mod.get("integration_provider") != MODRINTH
-            or not mod.get("integration_project_id")
-            or mod.get("modtype") != "MOD"
-            or row["mod_id"] != mod["id"]
-        ):
-            raise IntegrationError("Link this MOD to its Modrinth project first.")
-        hashes, size = MCInstanceJar.existing_jar_hashes(
-            mod["name"], row, repository_location, upload_folder,
-        )
+    def verify_version_link(cls, mod, row, version_id, jar, *, force=False, http=None):
+        """Only identical, compatible releases may become upstream download sources."""
         try:
-            release = ModrinthProvider(http=http).match_existing_jar(
-                mod["integration_project_id"], version_id, hashes, size
-            )
-            release.validate_compatibility(
-                Modversion.minecraft_values_from_row(row), row.get("modloader")
-            )
+            if mod["integration_provider"] == MODRINTH:
+                release, matches = ModrinthProvider(http=http).match_existing_jar(
+                    mod["integration_project_id"], version_id, jar
+                )
+            elif mod["integration_provider"] == MAVEN:
+                release, matches = MavenProvider(http=http).match_existing_jar(
+                    mod, version_id, jar, force=force
+                )
+            else:
+                raise IntegrationError("This provider does not support manual version linking.")
+            try:
+                release.validate_compatibility(
+                    Modversion.minecraft_values_from_row(row), row.get("modloader")
+                )
+                if not matches:
+                    raise IntegrationError("The existing JAR does not match the upstream release.")
+            except IntegrationError:
+                if not force:
+                    raise
+                return release.version_id, None, True
             source = Modversion.normalize_download_source(
-                cls._provider_download_source(release, md5=hashes["md5"], filesize=size)
+                cls._provider_download_source(release, md5=jar.hashes["md5"], filesize=jar.size)
             )
         except IntegrationError:
             raise
         except ValueError as error:
             raise IntegrationError(str(error)) from error
-        return release.version_id, source
+        return release.version_id, source, False
 
     @staticmethod
     def list_versions(mod, build, user_id, *, http=None):

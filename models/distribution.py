@@ -9,6 +9,7 @@ from .repository_url import artifact_url
 
 from .database import Database
 from .modpack import Modpack
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 
 
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -190,7 +191,7 @@ class DistributionExport:
             raise DistributionExportError("The database is unavailable.")
         cursor = conn.cursor(dictionary=True)
         try:
-            query = """SELECT modversions.id,
+            query = f"""SELECT modversions.id,
                               build_modversion.id AS membership_id,
                               modversions.version,
                               modversions.md5,
@@ -201,9 +202,7 @@ class DistributionExport:
                               mods.description,
                               mods.side,
                               mods.modtype,
-                              mods.integration_provider,
-                              mods.integration_project_id,
-                              modversions.integration_version_id,
+                              {DELIVERY_PROVIDER_COLUMNS},
                               modversion_download_sources.provider
                                   AS download_source_provider,
                               modversion_download_sources.url
@@ -225,15 +224,17 @@ class DistributionExport:
                        INNER JOIN modversions
                            ON modversions.id = build_modversion.modversion_id
                        INNER JOIN mods ON mods.id = modversions.mod_id
+                       {TRACKING_LINK_JOIN}
                        LEFT JOIN modversion_download_sources
                            ON modversion_download_sources.modversion_id =
                               modversions.id
                           AND modversion_download_sources.provider = 'MODRINTH'
+                          AND tracking_link.modversion_id IS NULL
                        LEFT JOIN modversion_provider_ids
                            ON modversion_provider_ids.modversion_id =
                               modversions.id
                           AND modversion_provider_ids.provider = 'CURSEFORGE'
-                       WHERE build_modversion.build_id = %s"""
+                       WHERE build_modversion.build_id = %s"""  # nosec B608
             parameters = [build_id]
             if mod_slug is not None:
                 query += " AND mods.name = %s"

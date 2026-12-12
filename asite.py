@@ -521,7 +521,7 @@ def newmodversion(id):
         mod = Mod.get_by_id(id)
         if mod is None or mod.integration_provider not in {MODRINTH, GITHUB}:
             flash("This mod has no detachable integration.", "error")
-        elif Mod.unlink_integration(id, mod.integration_provider) is None:
+        elif not Mod.unlink_integration(id, mod.integration_provider, mod.integration_project_id):
             flash("The integration could not be disconnected.", "error")
         else:
             flash(
@@ -928,7 +928,10 @@ def import_integration_manifest():
                 raise IntegrationManifestError(
                     "Confirm permission to download and rehost Maven artifacts."
                 )
-        result = manifest.import_all(Session.get_user_id(session["token"]))
+        result = manifest.import_all(
+            Session.get_user_id(session["token"]),
+            can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage")),
+        )
     except IntegrationManifestError as error:
         flash(str(error), "error")
         return redirect(url_for("asite.integrations"))
@@ -1010,7 +1013,6 @@ def maven():
         return redirect(url_for("asite.index"))
 
     if request.method == "POST":
-        artifact = None
         try:
             if "add_repository" in request.form:
                 if not can_manage_repositories:
@@ -1038,42 +1040,34 @@ def maven():
                     raise MavenError(
                         "Confirm that this mod may be downloaded and rehosted."
                     )
-                artifact = MavenArtifact.new(
-                    request.form.get("repository_id"),
-                    request.form.get("group_id"),
-                    request.form.get("artifact_id"),
-                    request.form.get("classifier"),
-                    request.form.get("extension", "jar"),
-                    request.form.get("version_mode"),
-                    request.form.get("version_pattern"),
-                    request.form.get("fixed_minecraft"),
-                    request.form.get("modloader"),
-                    request.form.get("slug"),
-                    request.form.get("title"),
-                    request.form.get("description"),
-                    request.form.get("author"),
-                    request.form.get("link"),
-                    request.form.get("side"),
-                )
-                if request.form.get("solderpy_loader_direct") == "1":
-                    artifact = MavenArtifact.update_solderpy_loader_direct(
-                        artifact.id, True
-                    )
-                MavenCatalog.refresh(artifact)
-                mod, _created = ModIntegration.import_project(
-                    MAVEN, str(artifact.id),
+                artifact, _, created = ModIntegration.configure_maven(
                     Session.get_user_id(session["token"]),
+                    can_link_existing=can_manage_mods,
+                    repository_id=request.form.get("repository_id"),
+                    group_id=request.form.get("group_id"),
+                    artifact_id=request.form.get("artifact_id"),
+                    classifier=request.form.get("classifier"),
+                    extension=request.form.get("extension", "jar"),
+                    version_mode=request.form.get("version_mode"),
+                    version_pattern=request.form.get("version_pattern"),
+                    fixed_minecraft=request.form.get("fixed_minecraft"),
+                    modloader=request.form.get("modloader"),
+                    title=request.form.get("title"),
+                    description=request.form.get("description"),
+                    author=request.form.get("author"),
+                    link=request.form.get("link"),
+                    side=request.form.get("side"),
+                    append_repository_to_slug=request.form.get("append_repository_to_slug") == "1",
+                    solderpy_loader_direct=request.form.get("solderpy_loader_direct") == "1",
                 )
-                MavenArtifact.attach_mod(artifact.id, mod.id)
-                flash(f"added {artifact.title} from Maven", "success")
+                if created:
+                    flash(f"Added {artifact.title} from Maven.", "success")
+                else:
+                    flash(f"Linked existing mod {artifact.slug} to Maven.", "success")
                 return redirect(url_for("asite.maven_artifact", artifact_id=artifact.id))
         except (MavenError, IntegrationError, InvalidModloaderError) as error:
-            if artifact is not None:
-                MavenArtifact.delete_unlinked(artifact.id)
             flash(str(error), "error")
         except connector.IntegrityError:
-            if artifact is not None:
-                MavenArtifact.delete_unlinked(artifact.id)
             flash("That Maven repository, artifact, or mod already exists.", "error")
         return redirect(url_for("asite.maven"))
 

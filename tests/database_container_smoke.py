@@ -1075,6 +1075,12 @@ def exercise_maven_write_api(
             f"Write API did not create a Maven repository: {status} {repository}"
         )
 
+    mysql(database_container, """
+        INSERT INTO mods (name, pretty_name, modtype, side)
+        VALUES ('ci-maven-mod', 'Existing CI Mod', 'MOD', 'CLIENT');
+        INSERT INTO modversions (mod_id, version, md5)
+        VALUES (LAST_INSERT_ID(), 'legacy', MD5('existing package'));
+    """)
     status, artifact = write_request_json(
         f"{base_url}/api/integration/maven/artifact",
         token,
@@ -1082,7 +1088,7 @@ def exercise_maven_write_api(
             "repository_id": repository["repository"]["id"],
             "group_id": "example.group",
             "artifact_id": "ci-maven-mod",
-            "slug": "ci-maven-mod",
+            "slug": "ignored-slug",
             "title": "CI Maven Mod",
             "author": "CI",
             "side": "BOTH",
@@ -1097,8 +1103,17 @@ def exercise_maven_write_api(
         )
     artifact_id = artifact["artifact"]["id"]
     mod_slug = artifact["artifact"]["slug"]
-    if mod_slug != "ci-maven-mod-ci-maven":
-        raise AssertionError(f"Unexpected Maven mod/repository slug: {mod_slug}")
+    if mod_slug != "ci-maven-mod":
+        raise AssertionError(f"Unexpected Maven mod slug: {mod_slug}")
+    preserved = mysql(database_container, """
+        SELECT m.pretty_name, m.side, v.version
+        FROM mods m JOIN maven_artifacts a ON a.mod_id = m.id
+        JOIN modversions v ON v.mod_id = m.id
+        WHERE m.name = 'ci-maven-mod' AND m.integration_provider = 'MAVEN'
+          AND m.integration_project_id = a.id;
+    """)
+    if preserved != "Existing CI Mod\tCLIENT\tlegacy":
+        raise AssertionError(f"Matching a manual Maven slug lost existing data: {preserved}")
     mapping_id = artifact["versions"][0]["id"]
     integration_id = artifact["versions"][0]["integration_version_id"]
     status, mapped = write_request_json(
@@ -1171,7 +1186,7 @@ def exercise_maven_write_api(
         "modversions.mcversion, LENGTH(modversions.md5), "
         "LENGTH(modversions.jarmd5) FROM mods "
         "INNER JOIN modversions ON modversions.mod_id = mods.id "
-        f"WHERE mods.name = '{mod_slug}';",
+        f"WHERE mods.name = '{mod_slug}' AND modversions.integration_version_id IS NOT NULL;",
     )
     if stored != "MAVEN\t1.21.1-2.0-ci\t1.21.1\t32\t32":
         raise AssertionError(f"Unexpected stored Maven version: {stored}")
@@ -1358,7 +1373,7 @@ def exercise_write_api(base_url: str, database_container: str, token: str) -> No
         raise AssertionError(f"Write API did not revoke a token: {status} {revoked}")
 
 
-def exercise_modrinth_links(application_container: str, token: str) -> None:
+def exercise_provider_links(application_container: str, token: str) -> None:
     """Link existing repository files through the image's authenticated write API."""
     command = """
 import hashlib, io, sys, zipfile
@@ -1367,6 +1382,8 @@ from unittest.mock import patch
 from app import app
 from models.database import transaction
 from models.integration import ModrinthProvider
+from models.maven import MavenArtifact, MavenMetadataClient, MavenRepository, MavenVersion
+from models.modversion import Modversion
 
 root = Path('/app/mods/ci-link')
 root.mkdir()
@@ -1399,16 +1416,21 @@ responses = {
     '/version_file/' + hashes['sha512']: release,
 }
 client = app.test_client()
-def link(suffix, payload, status=200):
-    response = client.put('/api/integration/modrinth/mod/ci-link' + suffix,
-                          headers={'Authorization': 'Bearer ' + sys.argv[1]}, json=payload)
+def link(suffix, payload=None, status=200, provider='modrinth'):
+    response = client.open('/api/integration/' + provider + '/mod/ci-link' + suffix,
+                           method='DELETE' if payload is None else 'PUT',
+                           headers={'Authorization': 'Bearer ' + sys.argv[1]}, json=payload)
     assert response.status_code == status, (suffix, response.status_code, response.data)
     return response.get_json()
 
 with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
     assert link('', {'project_id': 'PROJECT'})['side'] == 'CLIENT'
-    assert link('/version/old', {'version_id': 'RELEASE'})['integration_version_id'] == 'RELEASE'
-    link('/version/old', {'match_by_hash': True})
+    link('', {}, status=409, provider='maven')
+    link('', status=409, provider='maven')
+    old_link = link('/version/old', {'version_id': 'RELEASE'})
+    assert old_link['integration_version_id'] == 'RELEASE' and old_link['jar_created']
+    assert old_link['jarmd5'] == jar_md5 and old_link['jarfilesize'] == len(jar)
+    assert not link('/version/old', {'match_by_hash': True})['jar_created']
     with patch('api_write.md5_repo_url', None):
         link('/version/copy', {'version_id': 'RELEASE'}, 409)
 
@@ -1419,9 +1441,65 @@ with transaction() as cur:
                    WHERE v.mod_id = 910 ORDER BY v.version''')
     copy, old = cur.fetchall()
 assert copy['integration_version_id'] is None and copy['provider'] is None, copy
-assert old == dict(version='old', integration_version_id='RELEASE', md5=zip_md5, jarmd5=None,
+assert old == dict(version='old', integration_version_id='RELEASE', md5=zip_md5, jarmd5=jar_md5,
                    provider='MODRINTH', url=url, filename='upstream.jar', raw_md5=jar_md5,
                    filesize=len(jar), **hashes), old
+originals[root / 'ci-link-old.jar'] = jar
+local_id = old_link['id']
+with transaction() as cur:
+    cur.execute('INSERT INTO build_modversion (modversion_id, build_id) VALUES (%s, 1)', (local_id,))
+    cur.execute('''INSERT INTO modversion_provider_ids (modversion_id, provider, project_id, version_id)
+                   VALUES (%s, 'CURSEFORGE', '123', '456')''', (local_id,))
+
+def verify_tracking(provider):
+    with transaction() as cur:
+        cur.execute("SELECT provider FROM modversion_provider_ids WHERE modversion_id = %s AND provider <> 'CURSEFORGE'", (local_id,))
+        assert cur.fetchall() == ([dict(provider=provider)] if provider else [])
+        cur.execute('SELECT provider FROM modversion_download_sources WHERE modversion_id = %s', (local_id,))
+        assert not cur.fetchall()
+
+release['files'][0]['hashes'] = dict(hashes, sha512='0'*128)
+with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
+    link('/version/old', {'version_id': 'RELEASE'}, 422)
+    forced = link('/version/old', {'version_id': 'RELEASE', 'force': True})
+    assert forced['tracking_only'] and Modversion.get_by_integration(910, 'RELEASE').id == local_id
+    verify_tracking('MODRINTH')
+    assert link('/version/old')['integration_version_id'] is None
+    verify_tracking(None)
+    assert link('')['integration_provider'] is None
+
+repository = MavenRepository.new('CI link', 'https://example.invalid/maven/')
+with patch.object(MavenMetadataClient, 'versions', return_value=['1.2', '1.3']):
+    catalog = link('', dict(repository_id=repository.id, group_id='test.group',
+                           artifact_id='different-name', redistribution_confirmed=True,
+                           version_mode='FIXED', fixed_minecraft='1.21.1'), provider='maven')
+artifact = catalog['artifact']
+assert artifact['slug'] == 'ci-link' and artifact['mod_id'] == 910, artifact
+mapping = next(row for row in catalog['versions'] if row['upstream_version'] == '1.2')
+with patch.object(MavenMetadataClient, 'checksums', return_value=hashes):
+    for selector in ({'mapping_id': mapping['id']}, {'upstream_version': '1.2'},
+                     {'version_id': mapping['integration_version_id']}):
+        result = link('/version/old', selector, provider='maven')
+        assert not result['tracking_only'] and not result['jar_created']
+        assert result['integration_version_id'] == mapping['integration_version_id']
+    assert link('/version/old', provider='maven')['integration_version_id'] is None
+    verify_tracking(None)
+    assert MavenArtifact.get(artifact['id'])
+with patch.object(MavenMetadataClient, 'checksums', return_value={'sha256': '0'*64}):
+    payload = {'upstream_version': '1.3'}
+    link('/version/old', payload, 422, 'maven')
+    assert link('/version/old', dict(payload, force=True), provider='maven')['tracking_only']
+    verify_tracking('MAVEN')
+assert link('', provider='maven')['integration_provider'] is None
+assert not MavenArtifact.get(artifact['id']) and not MavenVersion.get_all(artifact['id'])
+assert MavenRepository.get(repository.id) and not Modversion.get_integration_version_ids(910)
+verify_tracking(None)
+with transaction() as cur:
+    cur.execute('''SELECT ids.version_id FROM modversion_provider_ids ids
+                   JOIN build_modversion b ON b.modversion_id = ids.modversion_id
+                   WHERE b.build_id = 1 AND ids.modversion_id = %s AND ids.provider = 'CURSEFORGE' ''', (local_id,))
+    assert cur.fetchall() == [dict(version_id='456')]
+    cur.execute('DELETE FROM build_modversion WHERE build_id = 1 AND modversion_id = %s', (local_id,))
 assert originals == {path: path.read_bytes() for path in root.iterdir()}
 """
     docker("exec", "--interactive", application_container, "python", "-", token,
@@ -1502,6 +1580,64 @@ def exercise_mod_file_deletion(
         "SELECT id FROM mods WHERE id = 900; SELECT id FROM modversions WHERE mod_id = 900;",
     ):
         raise AssertionError("Management left the deleted mod or its versions in the database")
+
+
+def exercise_tracking_only_delivery(application_container: str) -> None:
+    """Check all three delivery queries with stale provider URLs and a manual override."""
+    command = """
+from models.bootstrap_manifest import BootstrapManifest
+from models.build import Build
+from models.database import transaction
+from models.distribution import DistributionExport
+from models.mcinstance import MCInstanceExport
+
+with transaction() as cur:
+    cur.execute("INSERT INTO builds (modpack_id, version) SELECT id, 'ci-tracking' FROM modpacks LIMIT 1")
+    build_id = cur.lastrowid
+    cur.execute("INSERT INTO maven_repositories (name, base_url) VALUES ('ci-tracking', 'https://provider.invalid/')")
+    cur.execute('''INSERT INTO maven_artifacts (repository_id, group_id, artifact_id, slug, title, solderpy_loader_direct)
+                   VALUES (%s, 'ci', 'test', 'ci-maven', 'CI Maven', 1)''', (cur.lastrowid,))
+    artifact_id = cur.lastrowid
+    for slug, provider in [('ci-maven', 'MAVEN'), ('ci-modrinth', 'MODRINTH'), ('ci-verified', 'MODRINTH')]:
+        project = str(artifact_id) if provider == 'MAVEN' else slug
+        cur.execute("INSERT INTO mods (name, integration_provider, integration_project_id) VALUES (%s, %s, %s)",
+                    (slug, provider, project))
+        mod_id = cur.lastrowid
+        if provider == 'MAVEN':
+            cur.execute("UPDATE maven_artifacts SET mod_id = %s WHERE id = %s", (mod_id, artifact_id))
+        cur.execute('''INSERT INTO modversions (mod_id, version, integration_version_id, md5, jarmd5)
+                       VALUES (%s, 'local', 'external', MD5('zip'), MD5('jar'))''', (mod_id,))
+        version_id = cur.lastrowid
+        cur.execute("INSERT INTO build_modversion (build_id, modversion_id) VALUES (%s, %s)", (build_id, version_id))
+        cur.execute('''INSERT INTO modversion_download_sources (modversion_id, provider, url, filename)
+                       VALUES (%s, %s, 'https://provider.invalid/file.jar', 'file.jar')''', (version_id, provider))
+        cur.execute('''INSERT INTO modversion_provider_ids (modversion_id, provider, project_id, version_id)
+                       VALUES (%s, %s, %s, 'external')''',
+                    (version_id, provider if slug != 'ci-verified' else 'CURSEFORGE', project))
+        cur.execute('''INSERT INTO modversion_download_overrides (modversion_id, jar_url)
+                       VALUES (%s, 'https://manual.invalid/file.jar')''', (version_id,))
+
+build = Build.get_by_id(build_id)
+bootstrap = build.get_modversions_api(include_download_overrides=True, include_download_sources=True)
+_, exported = MCInstanceExport.load(build_id)
+for rows in (bootstrap, exported, DistributionExport.load_packages(build_id)):
+    maven, modrinth, verified = rows
+    assert verified.integration_version_id == 'external' and verified.download_source_url
+    for local in (maven, modrinth):
+        assert not (local.integration_project_id or local.integration_provider or local.integration_version_id)
+        assert not local.download_source_url
+assert exported[1].tracking_modrinth_project_id == 'ci-modrinth'
+for local in bootstrap[:2]:
+    download = BootstrapManifest._download(local, 'https://local.invalid/mods/', 'MOD', {})
+    assert [s['provider'] for s in download['sources']] == ['override', 'solder']
+with transaction() as cur:
+    cur.execute("DELETE FROM modversion_provider_ids WHERE modversion_id = %s AND provider = 'MAVEN'", (bootstrap[0].id,))
+assert build.get_modversions_api(include_download_sources=True)[0].download_source_url
+with transaction() as cur:
+    cur.execute("UPDATE maven_artifacts SET solderpy_loader_direct = 0 WHERE id = %s", (artifact_id,))
+assert not build.get_modversions_api(include_download_sources=True)[0].download_source_url
+"""
+    docker("exec", "--interactive", application_container, "python", "-", input=command, timeout=60)
 
 
 def wait_for_application(container: str, endpoint: str) -> None:
@@ -2511,7 +2647,8 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             from deployment_smoke import exercise_split_deployment
 
             exercise_mod_file_deletion(base_url, database_container, application_container, write_token)
-            exercise_modrinth_links(application_container, write_token)
+            exercise_tracking_only_delivery(application_container)
+            exercise_provider_links(application_container, write_token)
             exercise_split_deployment(image, network, database_container, write_token)
         failed = False
         fixture_name = fixture.name if fixture is not None else "fresh database"

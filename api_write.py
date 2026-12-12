@@ -46,9 +46,12 @@ from models.maven import (
     MAVEN_VERSION_MODES,
     MavenArtifact,
     MavenCatalog,
+    MavenConflict,
     MavenError,
+    MavenLinkPermissionError,
     MavenRepository,
     MavenVersion,
+    maven_version_id,
 )
 from models.mcinstance import MCInstanceExportError, MCInstanceJar
 from models.mod import Mod, normalize_modtype
@@ -973,7 +976,21 @@ def list_maven_artifacts():
 @write_api_blueprint.post("/api/integration/maven/artifact")
 def create_maven_artifact():
     _permission("mods_create")
-    data = _payload()
+    return _create_maven_artifact(_payload())
+
+
+@write_api_blueprint.put("/api/integration/maven/mod/<slug>")
+def link_maven_mod(slug):
+    _permission("mods_manage")
+    mod = _mod(slug)
+    if mod.get("integration_provider") or mod.get("integration_project_id"):
+        raise ApiRequestProblem("This mod already belongs to an integration.", 409)
+    if mod.get("modtype") != "MOD":
+        raise ApiRequestProblem("Only MOD entries can be linked to Maven.")
+    return _create_maven_artifact(_payload(), mod=mod)
+
+
+def _create_maven_artifact(data, *, mod=None):
     confirmed = _boolean(data, "redistribution_confirmed", False)
     if not confirmed:
         _validation(
@@ -983,49 +1000,46 @@ def create_maven_artifact():
     repository_id = _integer(data, "repository_id", minimum=1)
     if repository_id is _MISSING:
         _validation("repository_id", "The repository_id field is required.")
-    artifact = None
+    append_repository = _boolean(data, "append_repository_to_slug", False)
+    if mod and append_repository:
+        _validation("append_repository_to_slug", "Linking keeps the existing mod slug.")
+    title = _string(data, "title", required=mod is None)
+    if title is _MISSING:
+        title = mod.get("pretty_name") or mod["name"]
     try:
-        artifact = MavenArtifact.new(
-            repository_id,
-            _string(data, "group_id", required=True),
-            _string(data, "artifact_id", required=True),
-            _optional_string(data, "classifier", 128),
-            _optional_string(data, "extension", 16) or "jar",
-            _enum(data, "version_mode", set(MAVEN_VERSION_MODES), "MANUAL"),
-            _optional_string(data, "version_pattern") or DEFAULT_VERSION_PATTERN,
-            _optional_string(data, "fixed_minecraft") or None,
-            _loader(data, default=None),
-            _optional_string(data, "slug"),
-            _string(data, "title", required=True),
-            _optional_string(data, "description"),
-            _optional_string(data, "author"),
-            None if (link := _url(data, "link")) is _MISSING else link,
-            _enum(data, "side", _SIDES, "BOTH"),
+        artifact, versions, _ = ModIntegration.configure_maven(
+            g.write_principal.user_id,
+            target_mod=mod,
+            can_link_existing=g.write_principal.allows("mods_manage"),
+            repository_id=repository_id,
+            group_id=_string(data, "group_id", required=True),
+            artifact_id=_string(data, "artifact_id", required=True),
+            classifier=_optional_string(data, "classifier", 128),
+            extension=_optional_string(data, "extension", 16) or "jar",
+            version_mode=_enum(data, "version_mode", set(MAVEN_VERSION_MODES), "MANUAL"),
+            version_pattern=_optional_string(data, "version_pattern") or DEFAULT_VERSION_PATTERN,
+            fixed_minecraft=_optional_string(data, "fixed_minecraft") or None,
+            modloader=_loader(data, default=None),
+            title=title,
+            description=_optional_string(data, "description"),
+            author=_optional_string(data, "author"),
+            link=None if (link := _url(data, "link")) is _MISSING else link,
+            side=_enum(data, "side", _SIDES, mod.get("side") if mod else "BOTH"),
+            append_repository_to_slug=append_repository,
+            solderpy_loader_direct=_boolean(data, "solderpy_loader_direct", False),
         )
-        if _boolean(data, "solderpy_loader_direct", False):
-            artifact = MavenArtifact.update_solderpy_loader_direct(
-                artifact.id, True
-            )
-        versions = MavenCatalog.refresh(artifact)
-        mod, _created = ModIntegration.import_project(
-            MAVEN, str(artifact.id), g.write_principal.user_id
-        )
-        MavenArtifact.attach_mod(artifact.id, mod.id)
-        artifact = MavenArtifact.get(artifact.id)
+    except MavenLinkPermissionError as error:
+        raise ApiRequestProblem(str(error), 403) from error
+    except MavenConflict as error:
+        raise ApiRequestProblem(str(error), 409) from error
     except IntegrityError as error:
-        if artifact is not None:
-            MavenArtifact.delete_unlinked(artifact.id)
         raise ApiRequestProblem("Maven artifact or mod already exists.", 409) from error
-    except Exception:
-        if artifact is not None:
-            MavenArtifact.delete_unlinked(artifact.id)
-        raise
     return _written(
         {
             "artifact": _maven_artifact_json(artifact),
             "versions": [_maven_version_json(item) for item in versions],
         },
-        201,
+        200 if mod else 201,
     )
 
 
@@ -1179,26 +1193,60 @@ def link_modrinth_mod(slug):
     return _written(_mod_json(_mod(slug)))
 
 
-@write_api_blueprint.put("/api/integration/modrinth/mod/<slug>/version/<version>")
-def link_modrinth_version(slug, version):
+def _link_version_id(provider, mod, data, force):
+    by_hash = _boolean(data, "match_by_hash", default=False)
+    if by_hash:
+        if provider != MODRINTH or force or "version_id" in data:
+            _validation("match_by_hash", "Hash lookup requires Modrinth without force or version_id.")
+        return None
+    if provider == MAVEN:
+        keys = {"version_id", "mapping_id", "upstream_version"}.intersection(data)
+        if len(keys) != 1:
+            _validation("version_id", "Provide one of version_id, mapping_id or upstream_version.")
+        artifact_id = mod["integration_project_id"]
+        if not str(artifact_id).isdigit():
+            raise ApiRequestProblem("The Maven artifact identifier is invalid.")
+        if "upstream_version" in data:
+            return maven_version_id(artifact_id, _string(data, "upstream_version", required=True))
+        if "mapping_id" in data:
+            mapping = MavenVersion.get_by_id(_integer(data, "mapping_id", minimum=1), artifact_id)
+            if mapping is None:
+                raise ApiRequestProblem("Maven version mapping not found for this artifact.", 404)
+            return mapping.integration_version_id
+    return external_id(_string(data, "version_id", required=True, maximum=64))
+
+
+@write_api_blueprint.put(
+    "/api/integration/<any(modrinth,maven):provider>/mod/<slug>/version/<version>"
+)
+def link_provider_version(provider, slug, version):
     _permission("mods_manage")
     data = _payload()
-    by_hash = _boolean(data, "match_by_hash", default=False)
-    if by_hash and "version_id" in data:
-        _validation("version_id", "Choose either version_id or match_by_hash.")
-    version_id = None if by_hash else external_id(
-        _string(data, "version_id", required=True, maximum=64)
-    )
+    force = _boolean(data, "force", default=False)
     mod = _mod(slug)
+    provider = provider.upper()
+    if (
+        mod.get("integration_provider") != provider
+        or not mod.get("integration_project_id")
+        or mod.get("modtype") != "MOD"
+    ):
+        raise ApiRequestProblem(f"Link this MOD to its {provider.title()} project first.")
+    version_id = _link_version_id(provider, mod, data, force)
     current = _modversion(mod, version)
     existing = current.get("integration_version_id")
     if existing and version_id and existing != version_id:
         raise ApiRequestProblem("This version is already linked to a different release.", 409)
-    release_id, source = ModIntegration.verify_modrinth_version(
-        mod, current, version_id, md5_repo_url, UPLOAD_FOLDER
-    )
-    linked = WriteApiStore.link_modrinth_version(mod, current, release_id, source)
-    return _written(_modversion_json(linked))
+    with MCInstanceJar.prepare_link(mod["name"], current, md5_repo_url, UPLOAD_FOLDER) as jar:
+        release_id, source, tracking_only = ModIntegration.verify_version_link(
+            mod, current, version_id, jar, force=force
+        )
+        linked = WriteApiStore.link_provider_version(
+            mod, current, release_id, source, jar=jar, tracking_only=tracking_only,
+            r2_client=R2, r2_bucket=R2_BUCKET,
+        )
+    result = _modversion_json(linked)
+    result.update(tracking_only=tracking_only, jar_created=jar.missing is not None)
+    return _written(result)
 
 
 @write_api_blueprint.get(
@@ -1226,6 +1274,26 @@ def list_integration_versions(slug, version, mod_slug):
             ]
         }
     )
+
+
+@write_api_blueprint.delete("/api/integration/<any(modrinth,maven):provider>/mod/<slug>")
+@write_api_blueprint.delete(
+    "/api/integration/<any(modrinth,maven):provider>/mod/<slug>/version/<version>"
+)
+def unlink_integration(provider, slug, version=None):
+    _permission("mods_manage")
+    mod = _mod(slug)
+    provider = provider.upper()
+    if mod.get("integration_provider") not in (None, provider):
+        raise ApiRequestProblem("This mod is linked to another provider.", 409)
+    current = _modversion(mod, version) if version is not None else None
+    if not Mod.unlink_integration(
+        mod["id"], provider, mod.get("integration_project_id"), version=current
+    ):
+        raise ApiRequestProblem("The integration changed during unlinking.", 409)
+    if version is not None:
+        return _written(_modversion_json(_modversion(mod, version)))
+    return _written(_mod_json(_mod(slug)))
 
 
 @write_api_blueprint.post("/api/mod/<slug>/<version>/mcil-jar")
