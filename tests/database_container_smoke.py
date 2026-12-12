@@ -956,8 +956,11 @@ def request_json_with_status(endpoint: str) -> tuple[int, dict]:
         return error.code, json.load(error)
 
 
-def request_json(endpoint: str) -> dict:
-    status, payload = request_json_with_status(endpoint)
+def request_json(endpoint: str, *, token: str | None = None) -> dict:
+    if token is None:
+        status, payload = request_json_with_status(endpoint)
+    else:
+        status, payload = write_request_json(endpoint, token, method="GET")
     if status != 200:
         raise AssertionError(f"{endpoint} returned HTTP {status}: {payload}")
     return payload
@@ -1661,7 +1664,7 @@ def wait_for_application(container: str, endpoint: str) -> None:
     raise TimeoutError(f"solder.py did not become ready: {last_error}")
 
 
-def exercise_database_api(base_url: str) -> None:
+def exercise_database_api(base_url: str, token: str) -> None:
     key = request_json(f"{base_url}/api/verify/ci-api-key-not-a-secret")
     if key.get("valid") != "Key validated." or key.get("name") != "CI key":
         raise AssertionError(f"API key fixture was not readable: {key}")
@@ -1783,9 +1786,16 @@ def exercise_database_api(base_url: str) -> None:
     ]:
         raise AssertionError(f"Dependencies were missing from manifest: {server_only}")
 
-    comparison = request_json(
-        f"{variant_url}/latest?target=server&from=previous"
-    ).get("changes", {})
+    comparison_url = f"{variant_url}/latest?target=server&from=previous"
+    for endpoint in (
+        f"{base_url}/api/mod",
+        f"{base_url}/api/mod/ci-example-mod?cid={client}&k=ci-api-key-not-a-secret",
+        f"{base_url}/api/mod/ci-example-mod/1.0",
+        comparison_url,
+    ):
+        if request_json_with_status(endpoint)[0] != 401:
+            raise AssertionError(f"Management read did not require a bearer token: {endpoint}")
+    comparison = request_json(comparison_url, token=token).get("changes", {})
     if [mod["name"] for mod in comparison.get("added", [])] != [
         "ci-server-only"
     ]:
@@ -1799,22 +1809,22 @@ def exercise_database_api(base_url: str) -> None:
     ]:
         raise AssertionError(f"Server removals were incorrect: {comparison}")
 
-    mods = request_json(f"{base_url}/api/mod")
+    mods = request_json(f"{base_url}/api/mod", token=token)
     if mods.get("mods", {}).get("ci-example-mod") != "CI Example Mod":
         raise AssertionError(f"Mod catalogue was not readable: {mods}")
 
-    private_note_mod = request_json(f"{base_url}/api/mod/ci-example-mod")
+    private_note_mod = request_json(f"{base_url}/api/mod/ci-example-mod", token=token)
     if "notes" in private_note_mod:
         raise AssertionError("Private management notes were exposed by the read API")
 
-    server_mod = request_json(f"{base_url}/api/mod/ci-server-only")
+    server_mod = request_json(f"{base_url}/api/mod/ci-server-only", token=token)
     if server_mod.get("side") != "SERVER" or server_mod.get("modtype") != "MOD":
         raise AssertionError(f"Mod extension metadata was missing: {server_mod}")
     if [dependency["id"] for dependency in server_mod.get("dependencies", [])] != [1]:
         raise AssertionError(f"Mod dependencies were missing: {server_mod}")
 
     optional_server_version = request_json(
-        f"{base_url}/api/mod/ci-optional-server/1.0"
+        f"{base_url}/api/mod/ci-optional-server/1.0", token=token
     )
     optional_memberships = optional_server_version.get("builds", [])
     if len(optional_memberships) != 1 or not optional_memberships[0].get("optional"):
@@ -1823,26 +1833,15 @@ def exercise_database_api(base_url: str) -> None:
             f"{optional_server_version}"
         )
 
-    mod_version = request_json(f"{base_url}/api/mod/ci-example-mod/1.0")
+    mod_version = request_json(f"{base_url}/api/mod/ci-example-mod/1.0", token=token)
     expected_url = "https://example.invalid/mods/ci-example-mod/ci-example-mod-1.0.zip"
     if mod_version.get("url") != expected_url:
         raise AssertionError(f"Mod-version URL was incorrect: {mod_version}")
-    public_build_ids = [build["id"] for build in mod_version.get("builds", [])]
-    if public_build_ids != [1, 20, 22]:
+    # A full-access token sees private memberships, but never unpublished build 24.
+    published_ids = [build["id"] for build in mod_version.get("builds", [])]
+    if published_ids != [1, 20, 21, 22, 23]:
         raise AssertionError(
-            f"Mod-version public build memberships were incorrect: {mod_version}"
-        )
-
-    mod_version_with_cid = request_json(
-        f"{base_url}/api/mod/ci-example-mod/1.0?cid={client}"
-    )
-    client_build_ids = [
-        build["id"] for build in mod_version_with_cid.get("builds", [])
-    ]
-    if client_build_ids != [1, 20, 21, 22, 23]:
-        raise AssertionError(
-            "Mod-version CID build memberships were incorrect: "
-            f"{mod_version_with_cid}"
+            f"Mod-version published build memberships were incorrect: {mod_version}"
         )
 
 
@@ -2630,7 +2629,7 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             "ON DUPLICATE KEY UPDATE value = '1';",
         )
         verify_api_only_distribution_files(image, network)
-        exercise_database_api(base_url)
+        exercise_database_api(base_url, write_token)
         legacy_jar_md5 = stage_legacy_mcil_package(
             application_container, database_container
         )

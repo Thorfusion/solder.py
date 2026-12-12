@@ -1,9 +1,8 @@
 # solder.py API reference
 
-This document describes the public read API exposed by solder.py.
-The standard routes and their default responses remain compatible with Technic
-Solder. solder.py-specific behavior is additive and uses query arguments or
-additional JSON fields.
+This document describes the solder.py read API. Technic clients and bootstrap
+loaders can fetch public packs and their builds without a personal token.
+Library queries and build comparisons for management require a token.
 
 ## Base URL and format
 
@@ -30,22 +29,34 @@ Values placed in a path or query string must be URL encoded.
 
 ## Authentication and visibility
 
-The read API supports the Technic-style credentials below on modpack, build
-and mod-version requests.
+### Protected reads
+
+Send `Authorization: Bearer {id}|{secret}` on these requests.
+
+| Route | Required user permissions |
+| --- | --- |
+| `GET /api/mod`, `/api/mod/{name}`, `/api/mod/{name}/{version}` | `mods_manage` |
+| `GET /api/modpack/{slug}/{build}?from=…` for client or server | `modpacks_manage` and access to that modpack |
+
+Users with `solder_full` qualify for both. A client ID or Solder API key alone
+cannot authorize these requests. Create personal tokens under **Settings >
+API Tokens** on a trusted management instance with `WRITE_API=True`. The
+protected reads also work on a read-only API instance with `WRITE_API=False`.
+Keep tokens out of distributed packs and loader configurations.
+
+### Modpack visibility
+
+The following Technic credentials control visibility on modpack, build and
+mod-version requests.
 
 | Argument | Meaning |
 | --- | --- |
 | `cid` | A launcher/client UUID. It grants access to private modpacks associated with that client. |
 | `k` | A configured Solder API key. A valid key grants read access to private modpacks and private published builds. |
 
-When `WRITE_API=True`, a personal token can also be sent in the
-`Authorization: Bearer {id}|{secret}` header. It grants read access to the
-modpacks assigned to that token's user, matching current Technic Solder.
-Users with `solder_full` access can read every published build. Invalid bearer
-credentials do not make otherwise-public read requests fail; they simply add
-no private access.
-
-If both are supplied and `k` is valid, API-key access is used.
+On otherwise public routes, `WRITE_API=True` also allows a personal bearer
+token to grant access to its user's assigned modpacks. Users with `solder_full`
+can read every published build. An invalid token adds no private access.
 
 Visibility is enforced as follows:
 
@@ -197,7 +208,7 @@ The route accepts the following arguments in addition to `cid` and `k`:
 | `include` | `mods` | none | Add descriptive and solder.py metadata to each mod entry. |
 | `target` | `client`, `server` | `client` | Select the machine for which the manifest is being produced. |
 | `optional` | Boolean | `false` | Include optional packages compatible with the selected target. |
-| `from` | Build version, `recommended`, or `latest` | none | Include a package-level comparison from another accessible build. |
+| `from` | Build version, `recommended`, or `latest` | none | Compare packages with another accessible build. Requires a bearer token. |
 
 Boolean arguments accept `true`, `false`, `1`, `0`, `yes`, `no`, `on`, and
 `off`, case-insensitively.
@@ -350,10 +361,11 @@ the HTTP `ETag` header.
 
 ### Compare builds for a server update
 
-Pass the server's installed build in `from`:
+Pass the installed build in `from` and authenticate as a manager of the pack.
 
 ```http
 GET /api/modpack/example-pack/latest?target=server&from=2.0
+Authorization: Bearer {id}|{secret}
 ```
 
 The target response gains a `changes` object:
@@ -428,7 +440,8 @@ The modpack-wide `update_policy.always_hash_files` value also defaults to
 cache and verify the contents of enforced Loader-owned and launcher-owned files
 on every launch.
 
-The route supports `cid`, `k`, `target`, and `from`, as documented in the
+Bootstrap clients can use `from` without a bearer token. Both builds must be
+visible to the client. The route supports `cid`, `k`, `target`, and `from`, as documented in the
 [dedicated bootstrap API guide](bootstrap-api.md). It returns an `ETag` and
 honors `If-None-Match`. Clients must discover `bootstrap_manifest` and support
 the reported `bootstrap_schema` before using it. The ordinary
@@ -442,6 +455,7 @@ configuration. See the bootstrap guide for canonicalization and verification.
 
 ```http
 GET /api/mod
+Authorization: Bearer {id}|{secret}
 ```
 
 Example response:
@@ -458,6 +472,7 @@ Example response:
 
 ```http
 GET /api/mod/{name}
+Authorization: Bearer {id}|{secret}
 ```
 
 Example response:
@@ -493,10 +508,11 @@ Private mod management notes are never returned by the read API.
 
 ```http
 GET /api/mod/{name}/{version}
+Authorization: Bearer {id}|{secret}
 ```
 
-The route accepts `cid` and `k`; these arguments determine which build
-memberships may be disclosed.
+Only published build memberships visible to the token owner are returned.
+Supplying `cid` or `k` can grant visibility to additional private memberships.
 
 Example response:
 
@@ -590,6 +606,8 @@ Common status codes:
 | --- | --- |
 | `200` | Successful request. The key-verification routes also currently use this for an invalid or omitted key. |
 | `400` | Invalid `target`/`optional` value or conflicting build variant arguments. |
+| `401` | Missing or invalid bearer token on a protected route. |
+| `403` | Token owner lacks the required permission or modpack assignment. |
 | `404` | Resource absent or inaccessible, comparison build absent, or requested pack capability disabled. |
 | `405` | HTTP method is not supported by the route. |
 | `422` | Stored data cannot be represented by the bootstrap manifest contract. |
@@ -615,7 +633,8 @@ receive their JSON body each time.
 3. Request `/api/modpack/{slug}/recommended?target=server`.
 4. Persist the resolved `version`, `manifest_hash`, and installed package/file
    ownership after a successful update.
-5. On a later check, request the desired channel with
+5. On a later check, fetch the channel again and compare the manifest hash.
+   A trusted server with a manager token can request a comparison using
    `target=server&from={installed_version}`.
 6. Download packages from the target manifest, validate their `filesize` and
    required Technic MD5, and apply the reported package changes.

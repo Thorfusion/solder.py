@@ -49,15 +49,42 @@ def _cache_key(*path_parts):
     )
 
 
-def _read_principal():
-    """Authenticate Technic-style read requests when write API is enabled."""
-    if not current_app.config.get("WRITE_API", write_api):
-        return None
+def _read_principal(*, required=False):
+    """Protected reads also work on SELECT-only deployments without the write API."""
     if not hasattr(g, "read_api_principal"):
+        if not required and not current_app.config.get("WRITE_API", write_api):
+            return None
         g.read_api_principal = ApiToken.authenticate(
             request.headers.get("Authorization"), touch=False
         )
     return g.read_api_principal
+
+
+@api.before_request
+def authorize_management_read():
+    """Check the current token and permissions before any response cache lookup."""
+    if request.method == "OPTIONS":
+        return
+    if request.endpoint in {"api.mod", "api.mod_name", "api.mod_name_version"}:
+        permission = "mods_manage"
+    elif request.endpoint == "api.modpack_slug_build" and "from" in request.args:
+        permission = "modpacks_manage"
+    else:
+        return
+    g.protected_read = True
+    principal = _read_principal(required=True)
+    if principal is None:
+        return jsonify(error="Unauthenticated."), 401, {"WWW-Authenticate": "Bearer"}
+    if not principal.allows(permission):
+        return jsonify(error="Permission denied."), 403
+
+
+@api.after_request
+def prevent_shared_caching(response):
+    if getattr(g, "protected_read", False):
+        response.cache_control.private = True
+        response.cache_control.no_store = True
+    return response
 
 
 def _has_valid_api_key():
@@ -416,7 +443,10 @@ def modpack_slug_build(slugstring: str, buildstring: str):
     if not current_modpack:
         return jsonify({"error": "Modpack does not exist"}), 404
 
-    privileged = api_key or _principal_can_access(principal, current_modpack)
+    assigned = _principal_can_access(principal, current_modpack)
+    if "from" in request.args and not assigned:
+        return jsonify(error="Permission denied."), 403
+    privileged = api_key or assigned
     build, buildtag = _get_requested_build(
         current_modpack, buildstring, cid, privileged
     )

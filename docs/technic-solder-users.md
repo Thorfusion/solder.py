@@ -10,8 +10,8 @@ familiar with Technic Solder.
 
 ## What remains compatible
 
-- The standard `/api/`, `/api/modpack`, `/api/mod`, and build routes retain
-  their Technic-compatible defaults.
+- Technic discovery, modpack and build requests keep their usual defaults.
+  The `/api/mod` library routes require a [personal bearer token](api.md#protected-reads).
 - Solder package names remain `<slug>-<version>.zip`, with MD5 and file size in
   the database.
 - `latest` and `recommended`, published/private state, API keys, clients,

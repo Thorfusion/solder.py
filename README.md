@@ -287,11 +287,14 @@ build-specific optional status and declared dependencies:
 GET /api/modpack/example-pack/recommended?target=server
 ```
 
-Supplying an installed build in `from` also returns package-level additions,
-updates and removals:
+Trusted updaters can request package additions, updates and removals using
+`from`. This comparison requires a personal token with `modpacks_manage`
+and access to the pack. The dedicated bootstrap route still accepts `from`
+without a personal token.
 
-```text
+```http
 GET /api/modpack/example-pack/latest?target=server&from=1.0
+Authorization: Bearer {id}|{secret}
 ```
 
 The comparison describes Solder packages. A server updater remains responsible
