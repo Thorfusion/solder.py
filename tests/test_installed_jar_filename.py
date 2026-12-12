@@ -121,11 +121,17 @@ class InstalledJarFilenameTests(unittest.TestCase):
                     ["mods/mixins/mixins-1.7.10-1.0.zip", "mods/mixins/mixins-1.7.10-1.0.jar"],
                 )
 
+    def test_portable_names_keep_case_punctuation_and_internal_spaces(self):
+        for name in ("+unimixins.jar", "![Core] Mod_1.2-3 (Forge).JaR", "a" + " " * 249 + "b.jar"):
+            with self.subTest(name=name):
+                self.assertEqual(Modversion.normalize_installed_jar_filename(name), name)
+
     def test_unsafe_names_are_rejected_before_preview_or_import(self):
         mod = SimpleNamespace(id=7, name="mixins", integration_provider=MAVEN, integration_project_id="P")
         for filename in (
             "../other.jar", "mods/file.jar", "x\\file.jar", "file.jar\n", "..jar",
             "name.zip", "C:other.jar", "NUL.jar", "con.foo.jar", "a" * 252 + ".jar", 3,
+            "a" + " " * 249 + "b.jax", "mod\tname.jar", "mød.jar", ".jar", "COM1 .jar",
         ):
             with self.subTest(filename=filename), self.assertRaisesRegex(IntegrationError, "filename"):
                 ModIntegration.preview_for_management(

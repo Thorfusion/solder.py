@@ -7,6 +7,7 @@ import ipaddress
 from pathlib import Path
 import re
 import socket
+from string import ascii_letters, digits
 import threading
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -25,6 +26,9 @@ from .database import Database, transaction
 from .mod_integration_settings import ModIntegrationSettings, VersionNameTaken
 from .mod_dependency import ModDependency
 from .repository_url import is_repository_component
+
+
+_JAR_FILENAME_CHARS = frozenset(ascii_letters + digits + "._ ()+![]-")
 
 
 class ModDeletionError(ValueError):
@@ -865,7 +869,8 @@ class Modversion:
             or len(value) > 255
             or value != value.strip()
             or value.startswith(".")
-            or not re.fullmatch(r"[A-Za-z0-9._ ()+!\[\]-]+\.jar", value, re.IGNORECASE | re.ASCII)
+            or not value.lower().endswith(".jar")
+            or not _JAR_FILENAME_CHARS.issuperset(value)
             or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", value.split(".", 1)[0].rstrip(), re.I)
         ):
             raise ValueError("Enter a valid installed JAR filename such as +unimixins.jar, without a path.")
