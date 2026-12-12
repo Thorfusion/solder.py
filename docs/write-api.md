@@ -45,6 +45,7 @@ Tokens may also manage the authenticated user's own tokens:
 | `POST` | `/api/modpack/{slug}/build` | `modpacks_manage` + access | Create or clone a build. |
 | `PUT` | `/api/modpack/{slug}/{version}` | `modpacks_manage` + access | Update a build. |
 | `DELETE` | `/api/modpack/{slug}/{version}` | `modpacks_manage` + access | Delete a build. |
+| `GET`, `POST` | `/api/modpack/{slug}/{version}/updates` | `modpacks_manage` + `mods_manage` + access | Check, preview or apply build updates. |
 | `POST` | `/api/modpack/{slug}/{version}/mod` | `modpacks_manage` + access | Add a mod version. |
 | `PUT` | `/api/modpack/{slug}/{version}/mod/{modSlug}` | `modpacks_manage` + access | Change its version or optional state. |
 | `DELETE` | `/api/modpack/{slug}/{version}/mod/{modSlug}` | `modpacks_manage` + access | Remove a mod. |
@@ -123,6 +124,57 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
   -H "Content-Type: application/json" \
   -d '{"mod_slug":"example-mod","mod_version":"1.20.1-2.0","optional":true}'
 ```
+
+## Check and apply build updates
+
+Use the exact build version. Both requests require a personal bearer token
+and `WRITE_API=True`, including for public builds.
+
+```http
+GET /api/modpack/example/1.0/updates
+Authorization: Bearer 12|TOKEN_SECRET
+```
+
+This checks the build against compatible stored versions, Modrinth releases,
+Maven mappings and GitHub config tags. Local candidates without a Minecraft
+version are skipped. The response lists each proposed change in `updates`
+with `mod_slug`, `current_version`, `available_version`, `provider` and
+`integration_version_id`. The last two are null for a local update.
+
+To preview selected mods and their Modrinth dependencies, send a POST.
+GET and previews fetch metadata without saving Maven catalog changes,
+downloading packages or editing the build.
+
+```http
+POST /api/modpack/example/1.0/updates
+Authorization: Bearer 12|TOKEN_SECRET
+Content-Type: application/json
+```
+
+```json
+{
+  "mods": ["angelica", "example-mod"],
+  "dry_run": true,
+  "dependency_overrides": {
+    "angelica": {"projectId": "local-fork", "otherId": null}
+  }
+}
+```
+
+POST defaults to a preview. Set `dry_run` to `false` to apply. Omit `mods` to
+include the entire build. For example, `{"dry_run":false}` updates all mods.
+Each request checks again, so a newer release can appear after a preview.
+
+Overrides are keyed by the selected Modrinth mod's slug, then by dependency
+project ID. A local slug substitutes a dependency and `null` skips it. Omit
+the map to reuse saved choices. To skip dependency resolution altogether,
+set `resolve_dependencies` to `false` and omit overrides.
+
+Check `errors` even on HTTP 200. A failed provider lookup or import skips
+that mod while other updates can proceed. `checked` counts selected mods
+and `updated` counts changed build entries. A concurrent change to a selected
+version can return `409`. Build changes roll back together on a conflict or
+dependency failure. Any releases already imported remain in the library.
 
 ## solder.py integration routes
 

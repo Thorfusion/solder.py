@@ -16,6 +16,8 @@ from models.build import (
     InvalidJavaRuntimeError,
     normalize_java_runtime,
 )
+from models.build_modversion import BuildUpdateConflict, Build_modversion
+from models.build_updates import prepare_build_updates
 from models.cache_revision import CacheRevision
 from models.common import (
     R2_ACCESS_KEY,
@@ -39,6 +41,7 @@ from models.integration import (
     IntegrationError,
     IntegrationLinkPermissionError,
     MAVEN,
+    MAX_MODRINTH_DEPENDENCY_PROJECTS,
     MODRINTH,
     ModIntegration,
     external_id,
@@ -363,7 +366,7 @@ def authenticate_write_request():
     # record token use only on apply, so a dry run never mutates the database.
     g.deferred_token_touch = request.endpoint in {
         "write_api.import_library_version", "write_api.batch_library_versions",
-        "write_api.import_integration_manifest",
+        "write_api.import_integration_manifest", "write_api.build_updates",
     }
     principal = ApiToken.authenticate(
         request.headers.get("Authorization"),
@@ -530,17 +533,21 @@ def delete_build(slug, version):
     return _written({"success": "Build deleted."})
 
 
-def _release_options(data):
-    resolve = _boolean(data, "resolve_dependencies", True)
-    overrides = data.get("dependency_overrides", {})
-    if not isinstance(overrides, dict) or any(
-        not isinstance(project, str) or not _SLUG.fullmatch(project)
+def _dependency_overrides(overrides, resolve):
+    if not isinstance(overrides, dict) or len(overrides) > MAX_MODRINTH_DEPENDENCY_PROJECTS or any(
+        not isinstance(project, str) or len(project) > 64 or not _SLUG.fullmatch(project)
         or (slug is not None and (not isinstance(slug, str) or not _SLUG.fullmatch(slug)))
         for project, slug in overrides.items()
     ):
         _validation("dependency_overrides", "Map Modrinth project IDs to local mod slugs or null.")
     if overrides and not resolve:
         _validation("dependency_overrides", "Overrides require dependency resolution.")
+    return overrides
+
+
+def _release_options(data):
+    resolve = _boolean(data, "resolve_dependencies", True)
+    overrides = _dependency_overrides(data.get("dependency_overrides", {}), resolve)
     try:
         filename = Modversion.normalize_installed_jar_filename(data.get("installed_jar_filename"))
     except ValueError as error:
@@ -1325,6 +1332,70 @@ def _dry_run(data, default):
     if len(request.args.getlist("dry_run")) + int("dry_run" in data) > 1:
         _validation("dry_run", "Specify dry_run once, in the URL or the request body.")
     return _boolean(request.args if "dry_run" in request.args else data, "dry_run", default)
+
+
+def _build_update_selection(entries, data):
+    for field in data.keys() - {"mods", "dry_run", "resolve_dependencies", "dependency_overrides"}:
+        _validation(field, "Unknown build update option.")
+    requested = _array(data, "mods")
+    if requested is not _MISSING:
+        if not requested or any(not isinstance(slug, str) or not slug.strip() for slug in requested):
+            _validation("mods", "Supply a non-empty array of mod slugs.")
+        selected = set(requested)
+        if len(selected) != len(requested):
+            _validation("mods", "Specify each mod only once.")
+        entries = [item for item in entries if item["name"] in selected]
+        if selected.difference(item["name"] for item in entries):
+            _validation("mods", "Every selected mod must belong to the build.")
+    if len({item["modid"] for item in entries}) != len(entries):
+        raise ApiRequestProblem("A selected mod has multiple entries in this build.", 409)
+
+    resolve = _boolean(data, "resolve_dependencies", True)
+    overrides = data.get("dependency_overrides", {})
+    modrinth = {item["name"] for item in entries if item["integration_provider"] == MODRINTH}
+    if not isinstance(overrides, dict) or overrides.keys() - modrinth:
+        _validation("dependency_overrides", "Provide overrides by selected Modrinth mod slug.")
+    if overrides and not resolve:
+        _validation("dependency_overrides", "Overrides require dependency resolution.")
+    for rules in overrides.values():
+        _dependency_overrides(rules, resolve)
+    return entries, resolve, overrides
+
+
+@write_api_blueprint.route("/api/modpack/<slug>/<version>/updates", methods=["GET", "POST"])
+def build_updates(slug, version):
+    _permission("mods_manage")
+    modpack = _modpack(slug, "modpacks_manage")
+    build = Build(**_build(modpack, version))
+    post = request.method == "POST"
+    if request.args.keys() - ({"dry_run"} if post else set()):
+        raise ApiRequestProblem("Send build update options in the POST body.")
+    data = _payload() if post else {}
+    dry_run = _dry_run(data, True)
+    entries, resolve, overrides = _build_update_selection(
+        Build_modversion.get_update_candidates(build.id), data
+    )
+    updates, errors, replacements, expected = prepare_build_updates(
+        entries, build, g.write_principal.user_id, dry_run=dry_run,
+        preview_dependencies=post, resolve_dependencies=resolve, overrides=overrides,
+        upload_folder=UPLOAD_FOLDER, r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET,
+    )
+    result = {
+        "modpack": slug, "build": build.version, "checked": len(entries),
+        "dry_run": dry_run, "updates": updates, "errors": errors, "updated": 0,
+    }
+    if dry_run:
+        return _response(result)
+    try:
+        if replacements:
+            result["updated"] = Build_modversion.update_all_compatible(
+                build.id, replacements, expected_versions=expected, resolve_dependencies=resolve,
+            )
+    except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
+        # Provider imports may already be stored even if the build transaction rolled back.
+        result["error"] = str(error)
+        return _written(result, 409 if isinstance(error, BuildUpdateConflict) else 422)
+    return _written(result)
 
 
 @write_api_blueprint.post("/api/mod/<slug>/integration-versions")

@@ -14,6 +14,7 @@ from models.build import (
 )
 from models.build_export import BuildCsvExport, BuildExportError
 from models.build_modversion import Build_modversion
+from models.build_updates import latest_provider_version, update_candidate
 from models.api_token import ApiToken
 from models.client import Client
 from models.client_modpack import Client_modpack
@@ -214,16 +215,17 @@ def _selected_integration_version(value):
     return external_id(value[len(prefix):])
 
 
-def _latest_provider_versions(integrated_mods, build, user_id):
+def _latest_provider_versions(integrated_mods, build, user_id, *, read_only=False):
     """Return newest compatible provider metadata without importing files."""
     latest = {}
     errors = []
     for integrated_mod in integrated_mods or ():
         try:
-            mod = Mod.get_by_id(integrated_mod["id"])
-            versions = ModIntegration.list_versions(mod, build, user_id)
-            if versions:
-                latest[int(integrated_mod["id"])] = versions[0]
+            _, release = latest_provider_version(
+                integrated_mod["id"], build, user_id, read_only=read_only
+            )
+            if release:
+                latest[int(integrated_mod["id"])] = release
         except IntegrationError as error:
             errors.append(f'{integrated_mod["pretty_name"]}: {error}')
         except Exception as error:
@@ -1991,20 +1993,6 @@ def modpackbuild(id):
         return redirect(url_for("asite.modpacklibrary"))
 
     if request.args.get("check_updates") == "1":
-        update_memberships = set()
-        for combo in editor.buildlist:
-            compatible = [
-                version
-                for version in (combo.get("versions") or [])
-                if str(version.get("mcversion") or "").strip()
-            ]
-            if (
-                compatible
-                and int(compatible[0]["id"]) != int(combo["modverid"])
-            ):
-                update_memberships.add(int(combo["id"]))
-                combo["available_version"] = compatible[0]["version"]
-
         integrated_mods = Build_modversion.get_integrated_mods(id)
         integration_errors = []
         latest_versions = {}
@@ -2019,30 +2007,20 @@ def modpackbuild(id):
                 integrated_mods,
                 editor.packbuild,
                 Session.get_user_id(session["token"]),
+                read_only=True,
             )
 
+        update_count = 0
         for combo in editor.buildlist:
-            if not combo.get("integration_provider"):
-                continue
-            latest = latest_versions.get(int(combo["modid"]))
-            if latest is None:
-                continue
-            membership_id = int(combo["id"])
-            if str(combo.get("integration_version_id") or "") == str(
-                latest.version_id
-            ):
-                update_memberships.discard(membership_id)
-                combo.pop("available_version", None)
-            else:
-                update_memberships.add(membership_id)
-                combo["available_version"] = latest.version_number
+            candidate = update_candidate(combo, latest_versions.get(int(combo["modid"])))
+            combo["update_available"] = candidate is not None
+            if candidate:
+                combo["available_version"] = candidate[0]
+                update_count += 1
 
-        for combo in editor.buildlist:
-            combo["update_available"] = int(combo["id"]) in update_memberships
-
-        if update_memberships:
+        if update_count:
             flash(
-                f"{len(update_memberships)} mod update(s) available.",
+                f"{update_count} mod update(s) available.",
                 "success",
             )
         elif not integration_errors:

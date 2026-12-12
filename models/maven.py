@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import logging
 import re
@@ -692,7 +692,7 @@ class MavenArtifact:
 
 @dataclass(frozen=True)
 class MavenVersion:
-    id: int
+    id: int | None
     maven_artifact_id: int
     upstream_version: str
     integration_version_id: str
@@ -783,8 +783,44 @@ class MavenVersion:
             cur.close()
             conn.close()
 
-    @staticmethod
-    def sync(artifact, upstream_versions):
+    @classmethod
+    def _rule_mappings(cls, artifact, upstream_versions):
+        """Derive the same version identities and mappings for previews and imports."""
+        for order, upstream_version in enumerate(upstream_versions):
+            upstream_version = str(upstream_version or "").strip()
+            if not _VERSION_PATTERN.fullmatch(upstream_version):
+                continue
+            minecraft, mod_version = split_maven_version(
+                upstream_version, artifact.version_mode,
+                artifact.version_pattern, artifact.fixed_minecraft,
+            )
+            enabled = bool(minecraft and mod_version)
+            yield cls(
+                None, artifact.id, upstream_version, maven_version_id(artifact.id, upstream_version),
+                minecraft, mod_version, artifact.modloader, "RULE" if enabled else "UNMAPPED",
+                enabled, True, order,
+            )
+
+    @classmethod
+    def preview_compatible(cls, artifact, upstream_versions, minecraft, modloader):
+        """Apply the sync rules in memory, including saved manual overrides."""
+        modloader = normalize_modloader(modloader)
+        manual = {
+            row.upstream_version: row for row in cls.get_all(artifact.id)
+            if row.mapping_source == "MANUAL"
+        }
+        compatible = []
+        for row in cls._rule_mappings(artifact, upstream_versions):
+            if row.upstream_version in manual:
+                row = replace(manual[row.upstream_version], available=True, metadata_order=row.metadata_order)
+            if (row.enabled and row.minecraft == str(minecraft)
+                    and (not modloader or not row.modloader or row.modloader == modloader)):
+                compatible.append(row)
+        compatible.reverse()
+        return compatible
+
+    @classmethod
+    def sync(cls, artifact, upstream_versions):
         conn = Database.get_connection()
         cur = conn.cursor()
         try:
@@ -792,25 +828,14 @@ class MavenVersion:
                 "UPDATE maven_versions SET available = 0 WHERE maven_artifact_id = %s",
                 (artifact.id,),
             )
-            rows = []
-            for order, upstream_version in enumerate(upstream_versions):
-                upstream_version = str(upstream_version or "").strip()
-                if not _VERSION_PATTERN.fullmatch(upstream_version):
-                    continue
-                minecraft, mod_version = split_maven_version(
-                    upstream_version, artifact.version_mode,
-                    artifact.version_pattern, artifact.fixed_minecraft,
+            rows = [
+                (
+                    row.maven_artifact_id, row.upstream_version, row.integration_version_id,
+                    row.minecraft, row.mod_version, row.modloader, row.mapping_source,
+                    int(row.enabled), row.metadata_order,
                 )
-                enabled = int(bool(minecraft and mod_version))
-                source = "RULE" if enabled else "UNMAPPED"
-                integration_id = maven_version_id(artifact.id, upstream_version)
-                rows.append(
-                    (
-                        artifact.id, upstream_version, integration_id,
-                        minecraft, mod_version, artifact.modloader, source,
-                        enabled, order,
-                    )
-                )
+                for row in cls._rule_mappings(artifact, upstream_versions)
+            ]
             if rows:
                 cur.executemany(
                     """INSERT INTO maven_versions
@@ -1100,14 +1125,18 @@ class MavenMetadataClient:
 
 class MavenCatalog:
     @staticmethod
-    def refresh(artifact, *, http=None):
+    def upstream_versions(artifact, *, http=None):
         repository = MavenRepository(
             artifact.repository_id,
             artifact.repository_name,
             artifact.repository_url,
         )
-        versions = MavenMetadataClient(repository, http=http).versions(
+        return MavenMetadataClient(repository, http=http).versions(
             artifact.group_id, artifact.artifact_id
         )
+
+    @classmethod
+    def refresh(cls, artifact, *, http=None):
+        versions = cls.upstream_versions(artifact, http=http)
         MavenVersion.sync(artifact, versions)
         return MavenVersion.get_all(artifact.id)

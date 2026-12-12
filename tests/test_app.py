@@ -1952,7 +1952,8 @@ class ApplicationSmokeTests(unittest.TestCase):
             optional_mode=0,
         )
 
-        def provider_versions(mod, _build, _user_id):
+        def provider_versions(mod, _build, _user_id, *, read_only):
+            self.assertTrue(read_only)
             if mod.id == 9:
                 return [
                     SimpleNamespace(

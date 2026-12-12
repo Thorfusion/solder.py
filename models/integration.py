@@ -1009,15 +1009,17 @@ class MavenProvider(ExternalProvider):
             integration_label=artifact.repository_name,
         )
 
-    def list_versions(self, project_id, minecraft, modloader=None):
+    def list_versions(self, project_id, minecraft, modloader=None, *, read_only=False):
         artifact = self._artifact(project_id)
         try:
-            MavenCatalog.refresh(artifact, http=self.http)
+            if read_only:
+                versions = MavenCatalog.upstream_versions(artifact, http=self.http)
+                mappings = MavenVersion.preview_compatible(artifact, versions, minecraft, modloader)
+            else:
+                MavenCatalog.refresh(artifact, http=self.http)
+                mappings = MavenVersion.get_compatible(artifact.id, minecraft, modloader)
         except MavenError as error:
             raise IntegrationError(str(error)) from error
-        mappings = MavenVersion.get_compatible(
-            artifact.id, minecraft, modloader
-        )
         return [self._external_version(artifact, mapping) for mapping in mappings]
 
     def list_all_versions(self, project_id):
@@ -1051,7 +1053,7 @@ class MavenProvider(ExternalProvider):
                 "The selected Maven version does not support this Minecraft version."
             )
         normalized_loader = normalize_modloader(modloader)
-        if mapping.modloader and normalized_loader != mapping.modloader:
+        if normalized_loader and mapping.modloader and normalized_loader != mapping.modloader:
             raise IntegrationError(
                 "The selected Maven version does not support this modloader."
             )
@@ -1450,7 +1452,7 @@ class ModIntegration:
         return release.version_id, source, False
 
     @staticmethod
-    def list_versions(mod, build, user_id, *, http=None):
+    def list_versions(mod, build, user_id, *, http=None, read_only=False):
         if not mod.integration_provider or not mod.integration_project_id:
             return []
         provider = provider_for_user(mod.integration_provider, user_id, http=http)
@@ -1459,11 +1461,10 @@ class ModIntegration:
             raise IntegrationError(
                 "This provider no longer permits this project to be imported."
             )
-        return provider.list_versions(
-            mod.integration_project_id,
-            build.minecraft,
-            build.modloader,
-        )
+        lookup = (mod.integration_project_id, build.minecraft, build.modloader)
+        if read_only and provider.provider == MAVEN:
+            return provider.list_versions(*lookup, read_only=True)
+        return provider.list_versions(*lookup)
 
     @staticmethod
     def list_unimported_versions(mod, user_id, *, http=None):

@@ -1240,6 +1240,25 @@ def exercise_maven_write_api(
             f"Maven version was not materialized into the build: "
             f"{status} {membership}"
         )
+    # An upstream Maven release can reappear after an earlier catalog refresh.
+    # A preview must see it without changing availability or the build.
+    build_url = f"{base_url}/api/modpack/ci-example-pack/1.0"
+    status, previous = write_request_json(
+        f"{build_url}/mod/{mod_slug}", token, method="PUT", payload={"mod_version": "legacy"}
+    )
+    if status != 200:
+        raise AssertionError(f"Could not select the legacy Maven version: {status} {previous}")
+    mysql(database_container, f"UPDATE maven_versions SET available = 0 WHERE id = {int(mapping_id)}")
+    for preview in (True, False):
+        status, result = write_request_json(
+            f"{build_url}/updates", token, payload={"mods": [mod_slug], "dry_run": preview},
+        )
+        if (status != 200 or result["errors"] or result["updated"] != int(not preview)
+                or [row["integration_version_id"] for row in result["updates"]] != [integration_id]):
+            raise AssertionError(f"Maven update failed: {status} {result}")
+        available = mysql(database_container, f"SELECT available FROM maven_versions WHERE id = {int(mapping_id)}")
+        if available != ("0" if preview else "1"):
+            raise AssertionError("The Maven catalog should refresh only when applying updates")
     stored = mysql(
         database_container,
         "SELECT mods.integration_provider, modversions.version, "
@@ -1264,6 +1283,52 @@ def exercise_maven_write_api(
         )
         if result.returncode != 0:
             raise AssertionError(f"Maven materialization did not create {filename}")
+
+
+def exercise_build_updates(base_url: str, database_container: str, token: str, build_id: int) -> None:
+    """Check, preview and update two local mods in the private write API pack."""
+    endpoint = f"{base_url}/api/modpack/ci-write-pack/1.0/updates"
+    if request_json_with_status(endpoint)[0] != 401:
+        raise AssertionError("Checking for updates must require a bearer token")
+
+    # Library version 5 has no Minecraft version. The pack uses Fabric.
+    mysql(database_container, f"""
+        INSERT INTO build_modversion (build_id, modversion_id, optional)
+        VALUES ({build_id}, 2, 1), ({build_id}, 3, 0);
+        INSERT INTO modversions (mod_id, version, mcversion, modloader, md5)
+        VALUES (3, 'ci-fabric', '1.21.1', 'FABRIC', MD5('fabric')),
+               (3, 'ci-forge', '1.21.1', 'FORGE', MD5('forge'));
+    """)
+    membership = f"""SELECT GROUP_CONCAT(CONCAT(v.version, ':', b.optional) ORDER BY v.mod_id)
+                     FROM build_modversion b JOIN modversions v ON v.id = b.modversion_id
+                     WHERE b.build_id = {build_id}"""
+
+    def updates(payload=None):
+        method = "GET" if payload is None else "POST"
+        status, result = write_request_json(endpoint, token, method=method, payload=payload)
+        if status != 200 or result["errors"]:
+            raise AssertionError(f"Build update failed: {status} {result}")
+        return result
+
+    check = updates()
+    available = {item["mod_slug"]: item["available_version"] for item in check["updates"]}
+    if available != {"ci-required-library": "1.21.1-2.0", "ci-parent-mod": "ci-fabric"}:
+        raise AssertionError(f"Incorrect compatible versions: {check}")
+    selected = {"mods": ["ci-required-library"]}
+    preview = updates({**selected, "dry_run": True})
+    if not preview["dry_run"] or [item["mod_slug"] for item in preview["updates"]] != selected["mods"]:
+        raise AssertionError(f"Incorrect selected update preview: {preview}")
+    if mysql(database_container, membership) != "1.21.1-1.0:1,1.21.1-1.0:0":
+        raise AssertionError("Checking or previewing changed the build")
+    applied = updates({**selected, "dry_run": False})
+    if applied["updated"] != 1 or mysql(database_container, membership) != "1.21.1-2.0:1,1.21.1-1.0:0":
+        raise AssertionError(f"Selected update changed unexpected memberships: {applied}")
+    if updates({"dry_run": False})["updated"] != 1 or updates()["updates"]:
+        raise AssertionError("Updating the remaining mod did not leave the build up to date")
+    mysql(database_container, f"""
+        DELETE FROM build_modversion WHERE build_id = {build_id};
+        DELETE FROM modversions WHERE mod_id = 3 AND version IN ('ci-fabric', 'ci-forge');
+    """)
 
 
 def exercise_write_api(base_url: str, database_container: str, token: str) -> None:
@@ -1395,6 +1460,8 @@ def exercise_write_api(base_url: str, database_container: str, token: str) -> No
     ).split(",")
     if str(created_pack["id"]) not in permission_scope:
         raise AssertionError("Write API did not update Technic modpack permissions")
+
+    exercise_build_updates(base_url, database_container, token, int(created_build["id"]))
 
     status, created_client = write_request_json(
         f"{base_url}/api/client",
