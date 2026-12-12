@@ -109,6 +109,18 @@ class IntegrationManifestTests(unittest.TestCase):
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
 
+    def test_description_limit_is_utf8_bytes_and_other_fields_keep_their_limits(self):
+        entry = {"provider": "modrinth", "project_id": "applecore", "description": "ø" * 32767 + "a"}
+        payload = {"format": "solder.py-integration-manifest", "version": 1, "mods": [entry]}
+        parsed = IntegrationManifest.parse(upload(payload))
+        self.assertEqual(parsed.mods[0].description, entry["description"])
+        entry["description"] += "a"
+        with self.assertRaisesRegex(IntegrationManifestError, "65535 UTF-8 bytes"):
+            IntegrationManifest.parse(upload(payload))
+        entry.update(description="valid", author="a" * 256)
+        with self.assertRaisesRegex(IntegrationManifestError, '"author".*255'):
+            IntegrationManifest.parse(upload(payload))
+
     def test_export_rejects_an_empty_integration_catalog(self):
         connection = Mock()
         connection.cursor.return_value.fetchall.return_value = []

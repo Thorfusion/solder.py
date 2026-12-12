@@ -34,6 +34,7 @@ from models.compatibility import (
     normalize_modloader,
     normalize_modloaders,
 )
+from models.database import MYSQL_TEXT_MAX_BYTES, fits_mysql_text
 from models.integration import (
     IntegrationError,
     IntegrationLinkPermissionError,
@@ -663,11 +664,13 @@ def _mod_values(data, *, partial=False):
         _string(data, "pretty_name", required=not partial),
     )
     for field, maximum in (
-        ("description", 255),
+        ("description", MYSQL_TEXT_MAX_BYTES),
         ("author", 255),
         ("notes", 65535),
     ):
         value = _string(data, field, nullable=True, maximum=maximum)
+        if field == "description" and isinstance(value, str) and not fits_mysql_text(value):
+            _validation(field, f"The description may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.")
         _include(values, field, value)
     _include(values, "link", _url(data, "link"))
     _include(
@@ -1074,7 +1077,7 @@ def _create_maven_artifact(data, *, mod=None):
             fixed_minecraft=_optional_string(data, "fixed_minecraft") or None,
             modloader=_loader(data, default=None),
             title=title,
-            description=_optional_string(data, "description"),
+            description=_optional_string(data, "description", maximum=MYSQL_TEXT_MAX_BYTES),
             author=_optional_string(data, "author"),
             link=None if (link := _url(data, "link")) is _MISSING else link,
             side=_enum(data, "side", _SIDES, mod.get("side") if mod else "BOTH"),

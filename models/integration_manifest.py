@@ -6,7 +6,7 @@ import json
 from mysql.connector import IntegrityError
 
 from .compatibility import InvalidModloaderError, normalize_modloader
-from .database import Database
+from .database import Database, MYSQL_TEXT_MAX_BYTES, fits_mysql_text
 from .integration import IntegrationError, MAVEN, MODRINTH, ModIntegration
 from .maven import (
     DEFAULT_VERSION_PATTERN,
@@ -134,6 +134,11 @@ def _text(data, field_name, *, required=False, maximum=255):
 
 
 def _metadata(data):
+    description = _text(data, "description", maximum=MYSQL_TEXT_MAX_BYTES)
+    if description and not fits_mysql_text(description):
+        raise IntegrationManifestError(
+            f'"description" may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.'
+        )
     side = _text(data, "side", maximum=16)
     if side:
         side = side.upper()
@@ -151,7 +156,7 @@ def _metadata(data):
             ) from error
     return {
         "name": _text(data, "name"),
-        "description": _text(data, "description"),
+        "description": description,
         "author": _text(data, "author"),
         "link": link,
         "side": side,

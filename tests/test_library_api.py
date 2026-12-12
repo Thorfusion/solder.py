@@ -132,6 +132,22 @@ class LibraryApiTests(unittest.TestCase):
         self.assertEqual(response.json["version"]["integration_version_id"], "release")
         self.managed.assert_not_called()
 
+    def test_manifest_round_trip_preserves_long_technic_descriptions(self):
+        description = "AppleCore " + "ø" * 335
+        with patch("models.integration_manifest.Database.get_connection") as connect:
+            connect.return_value.cursor.return_value.fetchall.return_value = [{
+                "name": "applecore", "pretty_name": "AppleCore",
+                "integration_provider": "MODRINTH", "integration_project_id": "project",
+                "description": description,
+            }]
+            response = self.client.get(MANIFEST)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.json["mods"][0]["description"], description)
+        with patch("models.integration_manifest.ModIntegration.import_project", return_value=(None, True)) as add:
+            imported = self.client.post(MANIFEST, json=response.json)
+        self.assertEqual(imported.status_code, 200)
+        self.assertEqual(add.call_args.kwargs["metadata"]["description"], description)
+
     def test_manifest_validation_and_apply(self):
         data = {"format": MANIFEST_FORMAT, "version": MANIFEST_VERSION,
                 "mods": [{"provider": "modrinth", "project_id": "project"}]}

@@ -498,12 +498,13 @@ class MaterializationTests(unittest.TestCase):
         )
 
     def test_import_links_metadata_without_downloading_files(self):
+        description = "A" * 345
         project = ExternalProject(
             MODRINTH,
             "PROJECT",
             "example-mod",
             "Example Mod",
-            "Description",
+            description,
             "Author",
             "https://modrinth.com/mod/example-mod",
         )
@@ -523,6 +524,7 @@ class MaterializationTests(unittest.TestCase):
 
         self.assertIs(mod, stored)
         self.assertTrue(created)
+        self.assertEqual(new.call_args.args[1], description)
         self.assertEqual(new.call_args.kwargs["integration_provider"], MODRINTH)
         self.assertEqual(new.call_args.kwargs["integration_project_id"], "PROJECT")
         provider.download.assert_not_called()
