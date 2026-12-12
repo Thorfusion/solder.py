@@ -2,6 +2,21 @@
   max-width: max-content;
 }
 
+.wrapper:has(.upstream-versions) {
+  grid-template-columns: minmax(min-content, 1fr) minmax(0, 10fr) max(20vw, 12em);
+}
+
+.upstream-versions {
+  max-height: clamp(20rem, 55vh, 50rem);
+  overflow-y: auto;
+  scroll-padding-top: 6rem;
+}
+
+.upstream-versions td:first-child {
+  overflow-wrap: anywhere;
+  min-width: 12rem;
+}
+
 .sticky {
   position: sticky;
   top: 0;
