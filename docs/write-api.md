@@ -53,11 +53,19 @@ Tokens may also manage the authenticated user's own tokens:
 | `DELETE` | `/api/mod/{slug}` | `mods_delete` | Delete a mod and its versions. |
 | `POST` | `/api/mod/{slug}/version` | `mods_manage` | Create a mod version. |
 | `PUT` | `/api/mod/{slug}/{version}` | `mods_manage` | Update a mod version. |
-| `DELETE` | `/api/mod/{slug}/{version}` | `mods_manage` | Delete an unused mod version. |
+| `DELETE` | `/api/mod/{slug}/{version}` | `mods_manage` + `mods_delete` for files | Delete an unused mod version. |
 | `POST` | `/api/client` | `solder_clients` | Create a launcher client. |
 | `PUT` | `/api/client/{uuid}` | `solder_clients` | Update its name or replace its modpack IDs. |
 | `DELETE` | `/api/client/{uuid}` | `solder_clients` | Delete a client. |
 | `POST` | `/api/minecraft/refresh` | authenticated | Compatibility no-op; solder.py uses free-form version fields. |
+
+`DELETE /api/mod/{slug}` and `DELETE /api/mod/{slug}/{version}` remove matching
+ZIP and JAR files from the local repository and configured S3/R2 bucket by
+default. Append `?delete_files=false` to keep the files. Tokens with only
+`mods_manage` must specify this option to delete an unused version. A successful
+response includes a `warning` if another version still uses the files or
+storage cleanup failed after the database deletion. If multiple rows match
+a version, the API returns `409`. Select the exact row in management.
 
 Create-build requests require `version` and `minecraft`. They may include
 `forge`, `modloader`, `is_published`, `private`, `min_java`, `java_runtime`,

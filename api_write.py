@@ -53,7 +53,8 @@ from models.maven import (
 from models.mcinstance import MCInstanceExportError, MCInstanceJar
 from models.mod import Mod, normalize_modtype
 from models.mod_dependency import ModDependency
-from models.modversion import Modversion
+from models.mod_files import ModFiles
+from models.modversion import ModDeletionError, Modversion
 from models.write_api import WriteApiProblem, WriteApiStore
 
 
@@ -362,6 +363,7 @@ def handle_request_problem(error):
 
 
 @write_api_blueprint.errorhandler(WriteApiProblem)
+@write_api_blueprint.errorhandler(ModDeletionError)
 def handle_write_problem(error):
     return jsonify({"error": str(error)}), error.status
 
@@ -651,12 +653,26 @@ def update_mod(slug):
     return _written(_mod_json(row))
 
 
+def _deletion_files():
+    if not _boolean(request.args, "delete_files", default=True):
+        return None
+    _permission("mods_delete")
+    return ModFiles(UPLOAD_FOLDER, R2, R2_BUCKET)
+
+
+def _deleted(message, warning):
+    result = {"success": message}
+    if warning:
+        result["warning"] = warning
+    return _written(result)
+
+
 @write_api_blueprint.delete("/api/mod/<slug>")
 def delete_mod(slug):
     _permission("mods_delete")
     mod = _mod(slug)
-    WriteApiStore.delete_mod(mod["id"])
-    return _written({"success": "Mod deleted."})
+    warning = WriteApiStore.delete_mod(mod["id"], files=_deletion_files())
+    return _deleted("Mod deleted.", warning)
 
 
 def _modversion_values(data, *, partial=False):
@@ -749,10 +765,11 @@ def update_modversion(slug, version):
 @write_api_blueprint.delete("/api/mod/<slug>/<version>")
 def delete_modversion(slug, version):
     _permission("mods_manage")
+    files = _deletion_files()
     mod = _mod(slug)
     current = _modversion(mod, version)
-    WriteApiStore.delete_modversion(current["id"])
-    return _written({"success": "Mod version deleted."})
+    warning = WriteApiStore.delete_modversion(current["id"], files=files)
+    return _deleted("Mod version deleted.", warning)
 
 
 def _client_values(data, *, partial=False):

@@ -313,7 +313,13 @@ user-added files in `mods/` should be removed during pack updates.
 
 ## Delete with care
 
-Removing a mod from one build only removes that build membership. Deleting a
-mod version affects every build that selected it. Deleting the mod removes all
-of its versions, dependencies, and related integration configuration from the
-database; repository files should be treated as separately backed-up user data.
+Removing a mod from a build only removes that build membership. In the mod
+library, **Delete** removes a version from every build that uses it. **Delete Mod**
+removes all its versions, dependencies and integration settings.
+
+By default, deleting a mod or version also removes its matching ZIP and JAR
+files from the local `mods/` folder and configured S3/R2 bucket. Uncheck
+**Also delete ZIP and JAR files** to keep the files. Files still used by
+another version are always kept.
+If storage cleanup fails, the library deletion still takes effect and the
+server log identifies the failed files.

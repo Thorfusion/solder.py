@@ -715,8 +715,9 @@ R2_ACCESS_KEY=
 R2_SECRET_KEY=
 ```
 
-Object storage is enabled when `R2_BUCKET` is set. Keep credentials in the
-deployment `.env`, never in `compose.yml` or source control.
+Object storage is enabled when `R2_BUCKET` is set. To delete repository files
+from the mod library, grant the storage account `s3:DeleteObject` on `mods/*`.
+Keep credentials in the deployment `.env`, never in `compose.yml` or source control.
 
 ### Reverse proxy
 

@@ -323,6 +323,33 @@ class WriteApiRouteTests(unittest.TestCase):
         self.assertEqual(response.get_json()["jarfilesize"], 456)
         self.assertEqual(values["modloader"], "FORGE")
 
+    def test_file_deletion_requires_delete_permission_even_for_version_managers(self):
+        manager = ApiPrincipal(1, 7, {"mods_manage": True})
+        with (
+            patch("api_write.ApiToken.authenticate", return_value=manager),
+            patch("api_write.WriteApiStore.get_mod", return_value=mod_row()),
+            patch("api_write.WriteApiStore.get_modversion", return_value=version_row()),
+            patch("api_write.WriteApiStore.delete_modversion", return_value=None) as delete,
+        ):
+            url = "/api/mod/example-mod/1.0"
+            for query in ("", "?delete_files=true"):
+                response = self.client.delete(url + query, headers=self.headers)
+                self.assertEqual(response.status_code, 403)
+            delete.assert_not_called()
+            response = self.client.delete(url + "?delete_files=false", headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            delete.assert_called_once_with(5, files=None)
+
+    def test_delete_mod_reports_storage_warning_after_database_success(self):
+        with (
+            patch("api_write.WriteApiStore.get_mod", return_value=mod_row()),
+            patch("api_write.WriteApiStore.delete_mod", return_value="S3 cleanup failed.") as delete,
+        ):
+            response = self.client.delete("/api/mod/example-mod", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["warning"], "S3 cleanup failed.")
+        self.assertIsNotNone(delete.call_args.kwargs["files"])
+
     def test_modversion_rejects_an_invalid_md5(self):
         with patch("api_write.WriteApiStore.get_mod", return_value=mod_row()):
             response = self.client.post(

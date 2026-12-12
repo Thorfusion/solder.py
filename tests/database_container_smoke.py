@@ -1358,6 +1358,82 @@ def exercise_write_api(base_url: str, database_container: str, token: str) -> No
         raise AssertionError(f"Write API did not revoke a token: {status} {revoked}")
 
 
+def exercise_mod_file_deletion(
+    base_url: str, database_container: str, application_container: str, token: str
+) -> None:
+    """Exercise both deletion entry points against the actual repository volume."""
+    from deployment_smoke import login, post_form
+
+    mysql(
+        database_container,
+        """INSERT INTO mods (id, name) VALUES (900, 'ci-delete');
+           INSERT INTO modversions (id, mod_id, version, md5, jarmd5) VALUES
+               (900, 900, '1.0', MD5('fixture'), MD5('fixture')),
+               (901, 900, '1.0', MD5('fixture'), MD5('fixture')),
+               (902, 900, '2.0', MD5('fixture'), MD5('fixture')),
+               (903, 900, 'keep', MD5('fixture'), MD5('fixture')),
+               (904, 900, 'manual', MD5('fixture'), MD5('fixture'));
+           INSERT INTO build_modversion (modversion_id, build_id) VALUES (902, 1);""",
+    )
+    directory = "/app/mods/ci-delete"
+    retained = {"ci-delete-keep.jar", "ci-delete-keep.zip", "ci-delete-manual.jar",
+                "ci-delete-manual.zip", "unrelated.zip"}
+    second = {"ci-delete-2.0.jar", "ci-delete-2.0.zip"}
+    originals = retained | second | {"ci-delete-1.0.jar", "ci-delete-1.0.zip"}
+    with tempfile.TemporaryDirectory() as staging:
+        for filename in originals:
+            Path(staging, filename).write_bytes(b"fixture")
+        docker("cp", staging, f"{application_container}:{directory}")
+
+    def check_files(expected):
+        result = docker("exec", application_container, "ls", "-1A", directory, capture_output=True)
+        actual = set(result.stdout.splitlines())
+        if actual != expected:
+            raise AssertionError(f"Expected repository files {expected}, found {actual}")
+
+    def delete_version(path, expected_status):
+        status, result = write_request_json(
+            f"{base_url}/api/mod/ci-delete/{path}", token, method="DELETE"
+        )
+        if status != expected_status:
+            raise AssertionError(f"Deleting {path} returned HTTP {status}: {result}")
+
+    delete_version("1.0?delete_files=true", 409)
+    delete_version("2.0?delete_files=true", 409)
+    delete_version("keep?delete_files=false", 200)
+    browser, csrf = login(base_url)
+    form_url = f"{base_url}/modversion/900"
+    with browser.open(form_url, timeout=5) as response:
+        if not re.search(rb'<input[^>]*name="delete_files"[^>]*\bchecked\b', response.read()):
+            raise AssertionError("File deletion was not checked by default")
+    # Unchecked checkboxes are omitted from the browser's submission.
+    post_form(browser, form_url, {
+        "_csrf_token": csrf, "deleteversion_submit": "1", "delete_id": "904",
+    })
+    # Another database row still refers to the same pair of 1.0 files.
+    post_form(browser, form_url, {
+        "_csrf_token": csrf, "deleteversion_submit": "1", "delete_id": "900", "delete_files": "1",
+    })
+    check_files(originals)
+    version_ids = mysql(
+        database_container, "SELECT id FROM modversions WHERE mod_id = 900 ORDER BY id;"
+    ).splitlines()
+    if version_ids != ["901", "902"]:
+        raise AssertionError(f"Unexpected surviving mod versions: {version_ids}")
+
+    delete_version("1.0", 200)
+    check_files(retained | second)
+    post_form(browser, form_url, {
+        "_csrf_token": csrf, "deletemod_submit": "1", "mod_delete_id": "900", "delete_files": "1",
+    })
+    check_files(retained)
+    if mysql(
+        database_container,
+        "SELECT id FROM mods WHERE id = 900; SELECT id FROM modversions WHERE mod_id = 900;",
+    ):
+        raise AssertionError("Management left the deleted mod or its versions in the database")
+
+
 def wait_for_application(container: str, endpoint: str) -> None:
     deadline = time.monotonic() + 60
     last_error: Exception | None = None
@@ -2364,6 +2440,7 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
         if fixture is None:
             from deployment_smoke import exercise_split_deployment
 
+            exercise_mod_file_deletion(base_url, database_container, application_container, write_token)
             exercise_split_deployment(image, network, database_container, write_token)
         failed = False
         fixture_name = fixture.name if fixture is not None else "fresh database"

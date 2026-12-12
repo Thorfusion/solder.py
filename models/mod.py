@@ -7,9 +7,9 @@ import re
 from mysql.connector import IntegrityError, errorcode
 from werkzeug.utils import secure_filename
 
-from .database import Database
+from .database import Database, transaction
 from .mod_bootstrap_settings import ModBootstrapSettings
-from .modversion import Modversion
+from .modversion import ModDeletionError, Modversion
 import zipfile
 
 
@@ -219,74 +219,35 @@ class Mod:
             conn.close()
 
     @staticmethod
-    def delete_mod(id):
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        cur.execute("SELECT * FROM modversions WHERE mod_id = %s", (id,))
-        modversions = cur.fetchall()
-        if modversions:
-            from .advanced_optional import AdvancedOptional
-
-            AdvancedOptional.delete_modversion_memberships(
-                cur, [mv["id"] for mv in modversions]
+    def delete_mod(id, *, files=None):
+        with transaction() as cur:
+            cur.execute("SELECT name FROM mods WHERE id = %s FOR UPDATE", (id,))
+            mod = cur.fetchone()
+            if mod is None:
+                raise ModDeletionError("Mod not found.", 404)
+            cur.execute(
+                "SELECT id, version FROM modversions WHERE mod_id = %s FOR UPDATE",
+                (id,),
             )
-            for mv in modversions:
-                cur.execute("DELETE FROM build_modversion WHERE modversion_id = %s", (mv["id"],))
-        cur.execute(
-            "DELETE FROM mod_dependencies WHERE mod_id = %s OR dependency_mod_id = %s",
-            (id, id),
-        )
-        cur.execute(
-            "DELETE FROM mod_bootstrap_settings WHERE mod_id = %s", (id,)
-        )
-        cur.execute(
-            """DELETE maven_versions FROM maven_versions
-               INNER JOIN maven_artifacts
-                   ON maven_versions.maven_artifact_id = maven_artifacts.id
-               WHERE maven_artifacts.mod_id = %s""",
-            (id,),
-        )
-        cur.execute("DELETE FROM maven_artifacts WHERE mod_id = %s", (id,))
-        cur.execute(
-            """DELETE modversion_download_overrides
-               FROM modversion_download_overrides
-               INNER JOIN modversions
-                   ON modversions.id =
-                      modversion_download_overrides.modversion_id
-               WHERE modversions.mod_id = %s""",
-            (id,),
-        )
-        cur.execute(
-            """DELETE modversion_download_sources
-               FROM modversion_download_sources
-               INNER JOIN modversions
-                   ON modversions.id =
-                      modversion_download_sources.modversion_id
-               WHERE modversions.mod_id = %s""",
-            (id,),
-        )
-        cur.execute(
-            """DELETE modversion_provider_ids
-               FROM modversion_provider_ids
-               INNER JOIN modversions
-                   ON modversions.id =
-                      modversion_provider_ids.modversion_id
-               WHERE modversions.mod_id = %s""",
-            (id,),
-        )
-        cur.execute(
-            """DELETE modversion_minecraft_versions
-               FROM modversion_minecraft_versions
-               INNER JOIN modversions
-                   ON modversions.id =
-                      modversion_minecraft_versions.modversion_id
-               WHERE modversions.mod_id = %s""",
-            (id,),
-        )
-        cur.execute("DELETE FROM modversions WHERE mod_id = %s", (id,))
-        cur.execute("DELETE FROM mods WHERE id=%s", (id,))
-        conn.commit()
-        return None
+            versions = cur.fetchall()
+            Modversion.delete_rows(cur, [row["id"] for row in versions])
+            cur.execute(
+                "DELETE FROM mod_dependencies WHERE mod_id = %s OR dependency_mod_id = %s",
+                (id, id),
+            )
+            cur.execute("DELETE FROM mod_bootstrap_settings WHERE mod_id = %s", (id,))
+            cur.execute(
+                """DELETE maven_versions FROM maven_versions
+                   INNER JOIN maven_artifacts
+                       ON maven_versions.maven_artifact_id = maven_artifacts.id
+                   WHERE maven_artifacts.mod_id = %s""",
+                (id,),
+            )
+            cur.execute("DELETE FROM maven_artifacts WHERE mod_id = %s", (id,))
+            cur.execute("DELETE FROM mods WHERE id = %s", (id,))
+
+        if files is not None:
+            return files.delete(mod["name"], [row["version"] for row in versions])
 
     @classmethod
     def get_by_id(cls, id):

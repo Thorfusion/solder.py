@@ -1,3 +1,4 @@
+from contextlib import closing, contextmanager
 from os import getenv
 import os
 
@@ -38,6 +39,22 @@ CORE_TABLES = {
 
 class DatabaseUnavailable(ServiceUnavailable):
     description = "Database unavailable"
+
+
+@contextmanager
+def transaction():
+    conn = Database.get_connection()
+    if conn is None:
+        raise DatabaseUnavailable()
+    try:
+        with closing(conn.cursor(dictionary=True)) as cur:
+            yield cur
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 class Database:

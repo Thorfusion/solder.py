@@ -1,13 +1,12 @@
 """Transactional persistence used by the optional authenticated write API."""
 
-from contextlib import contextmanager
-
 from mysql.connector import IntegrityError, errorcode
 
 from .compatibility import minecraft_version_storage, version_is_compatible
 from .advanced_optional import AdvancedOptional
 from .build import Build
-from .database import Database
+from .database import Database, transaction as _transaction
+from .mod import Mod
 from .modpack import MODPACK_WITH_BOOTSTRAP_SQL, Modpack
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
@@ -53,21 +52,6 @@ class WriteApiProblem(ValueError):
         super().__init__(message)
 
 
-@contextmanager
-def _transaction():
-    conn = Database.get_connection()
-    cur = conn.cursor(dictionary=True)
-    try:
-        yield cur
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-
 class WriteApiStore:
     @staticmethod
     def _one(query, parameters=()):
@@ -75,7 +59,13 @@ class WriteApiStore:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(query, parameters)
-            return cur.fetchone()
+            rows = cur.fetchall()
+            if len(rows) > 1:
+                raise WriteApiProblem(
+                    "Multiple records match this request. Select the exact record in management.",
+                    409,
+                )
+            return rows[0] if rows else None
         finally:
             cur.close()
             conn.close()
@@ -119,7 +109,7 @@ class WriteApiStore:
                    ON modversion_download_overrides.modversion_id =
                       modversions.id
                WHERE modversions.mod_id = %s
-                 AND modversions.version = %s""",
+                 AND modversions.version = %s LIMIT 2""",
             (mod_id, version),
         )
         return Modversion.hydrate_minecraft_row(row)
@@ -566,74 +556,8 @@ class WriteApiStore:
             cls._duplicate(error, "A mod with that slug already exists.")
 
     @staticmethod
-    def delete_mod(mod_id):
-        with _transaction() as cur:
-            cur.execute("SELECT id FROM modversions WHERE mod_id = %s", (mod_id,))
-            version_ids = [row["id"] for row in (cur.fetchall() or [])]
-            if version_ids:
-                AdvancedOptional.delete_modversion_memberships(cur, version_ids)
-                placeholders = ", ".join(["%s"] * len(version_ids))
-                # Only the number of bound placeholders is dynamic.
-                cur.execute(
-                    f"DELETE FROM build_modversion WHERE modversion_id IN ({placeholders})",  # nosec B608
-                    tuple(version_ids),
-                )
-            cur.execute(
-                """DELETE modversion_download_overrides
-                   FROM modversion_download_overrides
-                   INNER JOIN modversions
-                       ON modversions.id =
-                          modversion_download_overrides.modversion_id
-                   WHERE modversions.mod_id = %s""",
-                (mod_id,),
-            )
-            cur.execute(
-                """DELETE modversion_download_sources
-                   FROM modversion_download_sources
-                   INNER JOIN modversions
-                       ON modversions.id =
-                          modversion_download_sources.modversion_id
-                   WHERE modversions.mod_id = %s""",
-                (mod_id,),
-            )
-            cur.execute(
-                """DELETE modversion_provider_ids
-                   FROM modversion_provider_ids
-                   INNER JOIN modversions
-                       ON modversions.id =
-                          modversion_provider_ids.modversion_id
-                   WHERE modversions.mod_id = %s""",
-                (mod_id,),
-            )
-            cur.execute(
-                """DELETE modversion_minecraft_versions
-                   FROM modversion_minecraft_versions
-                   INNER JOIN modversions
-                       ON modversions.id =
-                          modversion_minecraft_versions.modversion_id
-                   WHERE modversions.mod_id = %s""",
-                (mod_id,),
-            )
-            cur.execute("DELETE FROM modversions WHERE mod_id = %s", (mod_id,))
-            cur.execute(
-                "DELETE FROM mod_dependencies WHERE mod_id = %s OR dependency_mod_id = %s",
-                (mod_id, mod_id),
-            )
-            cur.execute(
-                "DELETE FROM mod_bootstrap_settings WHERE mod_id = %s",
-                (mod_id,),
-            )
-            cur.execute(
-                """DELETE maven_versions FROM maven_versions
-                   INNER JOIN maven_artifacts
-                       ON maven_versions.maven_artifact_id = maven_artifacts.id
-                   WHERE maven_artifacts.mod_id = %s""",
-                (mod_id,),
-            )
-            cur.execute(
-                "DELETE FROM maven_artifacts WHERE mod_id = %s", (mod_id,)
-            )
-            cur.execute("DELETE FROM mods WHERE id = %s", (mod_id,))
+    def delete_mod(mod_id, *, files=None):
+        return Mod.delete_mod(mod_id, files=files)
 
     @staticmethod
     def _sync_dependencies(cur, mod_id, identifiers):
@@ -896,39 +820,10 @@ class WriteApiStore:
             return Modversion.hydrate_minecraft_row(cur.fetchone())
 
     @staticmethod
-    def delete_modversion(modversion_id):
-        with _transaction() as cur:
-            cur.execute(
-                "SELECT COUNT(*) AS count FROM build_modversion WHERE modversion_id = %s",
-                (modversion_id,),
-            )
-            count = cur.fetchone()["count"]
-            if count:
-                raise WriteApiProblem(
-                    f"Mod version is in use by {count} build(s) and cannot be deleted.",
-                    409,
-                )
-            cur.execute(
-                "DELETE FROM modversion_download_overrides "
-                "WHERE modversion_id = %s",
-                (modversion_id,),
-            )
-            cur.execute(
-                "DELETE FROM modversion_download_sources "
-                "WHERE modversion_id = %s",
-                (modversion_id,),
-            )
-            cur.execute(
-                "DELETE FROM modversion_provider_ids "
-                "WHERE modversion_id = %s",
-                (modversion_id,),
-            )
-            cur.execute(
-                "DELETE FROM modversion_minecraft_versions "
-                "WHERE modversion_id = %s",
-                (modversion_id,),
-            )
-            cur.execute("DELETE FROM modversions WHERE id = %s", (modversion_id,))
+    def delete_modversion(modversion_id, *, files=None):
+        return Modversion.delete_modversion(
+            modversion_id, require_unused=True, files=files
+        )
 
     @classmethod
     def create_client(cls, values):

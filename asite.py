@@ -87,9 +87,10 @@ from models.maven import (
 from models.mod import DuplicateModError, Mod, UploadVerificationError
 from models.mod_bootstrap_settings import ModBootstrapSettings
 from models.mod_dependency import DependencyError, ModDependency
+from models.mod_files import ModFiles
 from models.modpack import Modpack
 from models.modpack_bootstrap_settings import ModpackBootstrapSettings
-from models.modversion import IncompatibleModVersionError, MissingDependencyVersionError, Modversion
+from models.modversion import IncompatibleModVersionError, MissingDependencyVersionError, ModDeletionError, Modversion
 from models.modversion_provider_id import (
     ModversionProviderId,
     ModversionProviderIdError,
@@ -333,6 +334,7 @@ def modversion(id):
         upstream_error=upstream_error,
         legacy_modversion_adding=legacy_modversion_adding,
         enforce=ModBootstrapSettings.get(id),
+        bucket_enabled=bool(R2_BUCKET),
     )
 
 
@@ -642,14 +644,34 @@ def newmodversion(id):
         clear_api_caches()
         flash("updated " + id, "success")
         return redirect(url_for("asite.modversion", id=id))
-    if "deleteversion_submit" in request.form:
+    if "deleteversion_submit" in request.form or "deletemod_submit" in request.form:
         if User.get_permission_token(session["token"], "mods_delete") == 0:
-                return _redirect_back()
-        if "delete_id" not in request.form:
-            return redirect(url_for("asite.modversion", id=id))
-        Modversion.delete_modversion(request.form["delete_id"])
-        flash("deleted " + id, "success")
-        return redirect(url_for("asite.modversion", id=id))
+            return _redirect_back()
+        files = None
+        if request.form.get("delete_files") == "1":
+            files = ModFiles(UPLOAD_FOLDER, R2, R2_BUCKET)
+        destination = url_for("asite.modversion", id=id)
+        try:
+            if "deleteversion_submit" in request.form:
+                version_id = request.form.get("delete_id", type=int)
+                if not version_id:
+                    return redirect(destination)
+                warning = Modversion.delete_modversion(version_id, mod_id=id, files=files)
+                message = "Mod version deleted."
+            else:
+                if request.form.get("mod_delete_id") != id or not id.isdecimal():
+                    return redirect(destination)
+                warning = Mod.delete_mod(int(id), files=files)
+                message = "Mod deleted."
+                destination = url_for("asite.modlibrary")
+        except ModDeletionError as error:
+            flash(str(error), "error")
+        else:
+            if warning:
+                flash(f"{message} {warning}", "warning")
+            else:
+                flash(message, "success")
+        return redirect(destination)
     if "addtoselbuild_submit" in request.form:
         if User.get_permission_token(session["token"], "modpacks_manage") == 0:
                 return _redirect_back()
@@ -665,14 +687,6 @@ def newmodversion(id):
             message += " with required dependencies: " + ", ".join(added_dependencies)
         flash(message, "success")
         return redirect(url_for("asite.modversion", id=id))
-    if "deletemod_submit" in request.form:
-        if User.get_permission_token(session["token"], "mods_delete") == 0:
-                return _redirect_back()
-        if "mod_delete_id" not in request.form:
-            return redirect(url_for("asite.modversion", id=id))
-        Mod.delete_mod(request.form["mod_delete_id"])
-        flash("deleted mod" + id, "success")
-        return redirect(url_for('asite.modlibrary'))
     if "newmodvermanual_submit" in request.form:
         if not legacy_modversion_adding:
             flash(

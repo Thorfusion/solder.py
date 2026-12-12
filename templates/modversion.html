@@ -18,7 +18,7 @@
     <div class="card mb-3">
         <div class="card-body">
             <h5 class="card-title">Link existing mod to Modrinth</h5>
-            <p class="card-text text-muted">Use this when the local Solder slug differs from the Modrinth slug. Existing versions and build assignments are preserved.</p>
+            <p class="card-text text-muted">Link a different Modrinth slug and apply its client/server side. Local versions and build assignments are preserved.</p>
             <form method="post" action="" class="row g-2">
                 <div class="col-md-9">
                     <label for="modrinth_reference" class="form-label">Modrinth URL, slug, or project ID</label>
@@ -250,7 +250,8 @@
                 <td>
                     <div class="maxcont">
                         <a class="btn btn-primary buttonwidth" href="{{url_for('asite.manage_modversion', mod_id=mod.id, version_id=versions.id)}}">Manage</a>
-                        <button type="button" class="btn btn-danger" onclick="submitbuttonpress('delete_id', '{{versions.id}}', 'deleteversion_submit')">Delete</button>
+                        <button type="button" class="btn btn-danger" data-bs-toggle="modal" data-bs-target="#delete_dialog"
+                                data-version-id="{{versions.id}}" data-version="{{versions.version}}">Delete</button>
                         <button type="button" class="btn btn-secondary" onclick="submitbuttonpress('addtoselbuild_id', '{{versions.id}}', 'addtoselbuild_submit')">AddToMarked</button>
                     </div>
                 </td>
@@ -300,10 +301,31 @@
                 <button class="btn btn-success" type="submit" name="adddependency_submit" id="adddependency_submit" value="1" disabled>Add dependency</button>
             </form>
             {%endif%}
-    <form method="post" action="">
-        <input type="text" class="form-control invisible" name="delete_id" id="delete_id" readonly>
-        <input class="btn btn-danger invisible" type="submit" name="deleteversion_submit" id="deleteversion_submit" value="Delete">
-    </form>
+    <div class="modal fade" id="delete_dialog" tabindex="-1" aria-labelledby="delete_title" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <form method="post" class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title text-break" id="delete_title">Delete {{mod.name}}<span id="delete_version"></span>?</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p id="delete_scope"></p>
+                    <input type="hidden" name="delete_id" id="delete_id">
+                    <input type="hidden" name="mod_delete_id" value="{{mod.id}}">
+                    <div class="form-check">
+                        <input type="checkbox" class="form-check-input" id="delete_files" name="delete_files" value="1" checked>
+                        <label class="form-check-label" for="delete_files">
+                            Also delete ZIP and JAR files from the local mods folder{% if bucket_enabled %} and S3/R2 bucket{% endif %}.
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-danger" id="confirm_delete" value="1">Delete</button>
+                </div>
+            </form>
+        </div>
+    </div>
     <form method="post" action="">
         <input type="text" class="form-control invisible" name="addtoselbuild_id" id="addtoselbuild_id" readonly>
         <input class="btn btn-danger invisible" type="submit" name="addtoselbuild_submit" id="addtoselbuild_submit" value="Delete">
@@ -420,12 +442,24 @@
             <textarea name="notes" id="notes" class="form-control" rows="5">{{ mod.notes }}</textarea>
         </div>
         <input class="btn btn-success" type="submit" value="Save changes" name="form-submit" id="form-submit">
-        <button type="button" id="deletemod" class="btn btn-danger" disabled onclick="submitbuttonpress('mod_delete_id', '{{ mod.id }}', 'deletemod_submit')">Delete Mod</button> <input class="form-check-input" type="checkbox" value="1" id="delete_disable" name="delete_disable" onchange="undisable('deletemod')">
-    </form>
-    <form method="post" action="">
-        <input type="text" class="form-control invisible" name="mod_delete_id" id="mod_delete_id" readonly>
-        <input class="btn btn-danger invisible" type="submit" name="deletemod_submit" id="deletemod_submit" value="Delete">
+        <button type="button" class="btn btn-danger" data-bs-toggle="modal" data-bs-target="#delete_dialog">Delete Mod</button>
     </form>
 </div>
 <script src="{{ url_for('static',filename='js/solderpy.js') }}"></script>
+{% endblock %}
+{% block scripts %}
+<script>
+    const deleteDialog = document.getElementById("delete_dialog");
+    document.body.appendChild(deleteDialog);
+    deleteDialog.addEventListener("show.bs.modal", function (event) {
+        const {versionId, version} = event.relatedTarget.dataset;
+        deleteDialog.querySelector("form").reset();
+        document.getElementById("delete_id").value = versionId || "";
+        document.getElementById("delete_version").textContent = versionId ? " " + version : "";
+        document.getElementById("delete_scope").textContent = versionId
+            ? "This removes the version from the library and every build that uses it."
+            : "This removes the mod and all its versions from the library and every build.";
+        document.getElementById("confirm_delete").name = versionId ? "deleteversion_submit" : "deletemod_submit";
+    });
+</script>
 {% endblock %}

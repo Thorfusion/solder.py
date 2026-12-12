@@ -21,7 +21,14 @@ from .compatibility import (
     resolved_minecraft_versions,
     version_is_compatible,
 )
-from .database import Database
+from .database import Database, transaction
+from .repository_url import is_repository_component
+
+
+class ModDeletionError(ValueError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
 
 
 class MissingDependencyVersionError(ValueError):
@@ -1018,32 +1025,57 @@ class Modversion:
             conn.close()
 
     @staticmethod
-    def delete_modversion(id):
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
+    def delete_rows(cur, version_ids):
+        """Delete versions and their related rows in the caller's transaction."""
         from .advanced_optional import AdvancedOptional
 
-        AdvancedOptional.delete_modversion_memberships(cur, [id])
+        if not version_ids:
+            return
+        AdvancedOptional.delete_modversion_memberships(cur, version_ids)
+        placeholders = ", ".join(["%s"] * len(version_ids))
+        for table in (
+            "build_modversion",
+            "modversion_download_overrides",
+            "modversion_download_sources",
+            "modversion_provider_ids",
+            "modversion_minecraft_versions",
+        ):
+            cur.execute(
+                f"DELETE FROM {table} WHERE modversion_id IN ({placeholders})",  # nosec B608
+                tuple(version_ids),
+            )
         cur.execute(
-            "DELETE FROM modversion_download_overrides WHERE modversion_id = %s",
-            (id,),
+            f"DELETE FROM modversions WHERE id IN ({placeholders})",  # nosec B608
+            tuple(version_ids),
         )
-        cur.execute(
-            "DELETE FROM modversion_download_sources WHERE modversion_id = %s",
-            (id,),
-        )
-        cur.execute(
-            "DELETE FROM modversion_provider_ids WHERE modversion_id = %s",
-            (id,),
-        )
-        cur.execute(
-            "DELETE FROM modversion_minecraft_versions WHERE modversion_id = %s",
-            (id,),
-        )
-        cur.execute("DELETE FROM modversions WHERE id=%s", (id,))
-        cur.execute("DELETE FROM build_modversion WHERE modversion_id = %s", (id,))
-        conn.commit()
-        return None
+
+    @staticmethod
+    def delete_modversion(id, *, mod_id=None, require_unused=False, files=None):
+        with transaction() as cur:
+            cur.execute(
+                """SELECT mods.name, modversions.version, modversions.mod_id
+                   FROM modversions INNER JOIN mods ON mods.id = modversions.mod_id
+                   WHERE modversions.id = %s FOR UPDATE""",
+                (id,),
+            )
+            row = cur.fetchone()
+            if row is None or (mod_id is not None and str(row["mod_id"]) != str(mod_id)):
+                raise ModDeletionError("Mod version not found.", 404)
+            if require_unused:
+                cur.execute(
+                    "SELECT id FROM build_modversion WHERE modversion_id = %s FOR UPDATE",
+                    (id,),
+                )
+                count = len(cur.fetchall())
+                if count:
+                    raise ModDeletionError(
+                        f"Mod version is in use by {count} build(s) and cannot be deleted.",
+                        409,
+                    )
+            Modversion.delete_rows(cur, [id])
+
+        if files is not None:
+            return files.delete(row["name"], [row["version"]])
 
     @classmethod
     def get_by_id(cls, id):
@@ -1308,10 +1340,7 @@ class Modversion:
     @staticmethod
     def _repository_component(component, label):
         component = "" if component is None else str(component)
-        if (
-            component in {".", ".."}
-            or re.fullmatch(r"[^/\\\x00-\x1f]+", component) is None
-        ):
+        if not is_repository_component(component):
             raise ValueError(f"Invalid repository {label}.")
         return component
 
