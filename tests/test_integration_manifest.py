@@ -109,13 +109,13 @@ class IntegrationManifestTests(unittest.TestCase):
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
 
-    def test_description_limit_is_utf8_bytes_and_other_fields_keep_their_limits(self):
-        entry = {"provider": "modrinth", "project_id": "applecore", "description": "ø" * 32767 + "a"}
+    def test_import_allows_255_description_characters_and_rejects_256(self):
+        entry = {"provider": "modrinth", "project_id": "applecore", "description": "ø" * 255}
         payload = {"format": "solder.py-integration-manifest", "version": 1, "mods": [entry]}
         parsed = IntegrationManifest.parse(upload(payload))
         self.assertEqual(parsed.mods[0].description, entry["description"])
         entry["description"] += "a"
-        with self.assertRaisesRegex(IntegrationManifestError, "65535 UTF-8 bytes"):
+        with self.assertRaisesRegex(IntegrationManifestError, '"description".*255'):
             IntegrationManifest.parse(upload(payload))
         entry.update(description="valid", author="a" * 256)
         with self.assertRaisesRegex(IntegrationManifestError, '"author".*255'):

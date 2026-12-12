@@ -322,9 +322,10 @@ and `side` (`BOTH`, `CLIENT`, or `SERVER`) for new mods. When a manual mod
 matches a Modrinth slug, the manifest's `side` takes precedence over the
 project's side. All other local metadata is preserved.
 
-Each description can contain up to 65,535 UTF-8 bytes, matching Technic
-Solder's `TEXT` column. The complete file is limited to 512 KiB and is
-validated before provider calls begin.
+Manifest imports and Maven forms accept descriptions up to 255 characters.
+Automatic provider imports and manifest exports use the first 255 characters
+of longer descriptions. Exporting leaves the original database text intact.
+The complete file is limited to 512 KiB and is validated before provider calls begin.
 
 Maven entries require `mods_create`, `solder_env`, and the form's
 redistribution confirmation because they may add a trusted repository URL.

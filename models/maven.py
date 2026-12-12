@@ -12,7 +12,7 @@ from defusedxml import ElementTree
 import requests
 
 from .compatibility import normalize_modloader
-from .database import Database, MYSQL_TEXT_MAX_BYTES, fits_mysql_text
+from .database import Database
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
 
@@ -372,8 +372,8 @@ class MavenArtifact:
         side = str(side or "BOTH").strip().upper()
         if not title or len(title) > 255:
             raise MavenError("Mod name must contain 1 to 255 characters.")
-        if not fits_mysql_text(description):
-            raise MavenError(f"Mod description may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.")
+        if len(description) > 255:
+            raise MavenError("Mod description may not exceed 255 characters.")
         if len(author) > 255 or len(link) > 255:
             raise MavenError("Maven mod metadata is too long.")
         if side not in {"CLIENT", "SERVER", "BOTH"}:

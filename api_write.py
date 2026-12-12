@@ -671,7 +671,7 @@ def _mod_values(data, *, partial=False):
         _string(data, "pretty_name", required=not partial),
     )
     for field, maximum in (
-        ("description", MYSQL_TEXT_MAX_BYTES),
+        ("description", MYSQL_TEXT_MAX_BYTES if partial else 255),
         ("author", 255),
         ("notes", 65535),
     ):
@@ -1084,7 +1084,7 @@ def _create_maven_artifact(data, *, mod=None):
             fixed_minecraft=_optional_string(data, "fixed_minecraft") or None,
             modloader=_loader(data, default=None),
             title=title,
-            description=_optional_string(data, "description", maximum=MYSQL_TEXT_MAX_BYTES),
+            description=_optional_string(data, "description"),
             author=_optional_string(data, "author"),
             link=None if (link := _url(data, "link")) is _MISSING else link,
             side=_enum(data, "side", _SIDES, mod.get("side") if mod else "BOTH"),

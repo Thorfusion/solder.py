@@ -6,7 +6,7 @@ import json
 from mysql.connector import IntegrityError
 
 from .compatibility import InvalidModloaderError, normalize_modloader
-from .database import Database, MYSQL_TEXT_MAX_BYTES, fits_mysql_text
+from .database import Database
 from .integration import IntegrationError, MAVEN, MODRINTH, ModIntegration
 from .maven import (
     DEFAULT_VERSION_PATTERN,
@@ -134,11 +134,6 @@ def _text(data, field_name, *, required=False, maximum=255):
 
 
 def _metadata(data):
-    description = _text(data, "description", maximum=MYSQL_TEXT_MAX_BYTES)
-    if description and not fits_mysql_text(description):
-        raise IntegrationManifestError(
-            f'"description" may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.'
-        )
     side = _text(data, "side", maximum=16)
     if side:
         side = side.upper()
@@ -156,7 +151,7 @@ def _metadata(data):
             ) from error
     return {
         "name": _text(data, "name"),
-        "description": description,
+        "description": _text(data, "description"),
         "author": _text(data, "author"),
         "link": link,
         "side": side,
@@ -225,7 +220,8 @@ class IntegrationManifest:
                 "name": cls._export_text(
                     row.get("pretty_name") or row.get("name")
                 ),
-                "description": cls._export_text(row.get("description")),
+                # Older Technic descriptions can exceed the import limit.
+                "description": cls._export_text(row.get("description"), maximum=255),
                 "author": cls._export_text(row.get("author")),
                 "link": cls._export_text(row.get("link")),
                 "side": cls._export_text(row.get("side")) or "BOTH",
@@ -290,10 +286,10 @@ class IntegrationManifest:
         return cls(mods)
 
     @staticmethod
-    def _export_text(value):
+    def _export_text(value, *, maximum=None):
         if value is None:
             return None
-        return str(value).strip() or None
+        return str(value).strip()[:maximum] or None
 
     def payload(self):
         return {

@@ -89,7 +89,9 @@ launcher-owned file during verification. Modpack updates preserve either
 policy when its field is omitted, and clones inherit both unless the clone
 request supplies a different value.
 
-Create-mod requests require `name` and `pretty_name`. They may include
+Create-mod requests require `name` and `pretty_name`. New mods, Maven artifacts
+and integration manifest imports accept descriptions up to 255 characters.
+Create-mod requests may include
 `author`, `description`, `link`, private management `notes`, `side`, `modtype`,
 `enforce`, and `dependencies`.
 `enforce` is a mod-wide boolean that defaults to `true`;
