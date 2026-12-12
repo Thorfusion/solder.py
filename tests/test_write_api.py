@@ -1,8 +1,11 @@
 from dataclasses import replace
+import hashlib
+import tempfile
 from types import SimpleNamespace
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 from flask import Flask
 
@@ -13,7 +16,7 @@ configure_test_environment()
 
 from api_write import write_api_blueprint  # noqa: E402
 from models.api_token import ApiPrincipal, ApiToken, TOKENABLE_TYPE  # noqa: E402
-from models.integration import MAVEN, MODRINTH, ExternalVersion  # noqa: E402
+from models.integration import MAVEN, MODRINTH, ExternalVersion, ModrinthProvider  # noqa: E402
 from models.maven import MavenArtifact, MavenRepository, MavenVersion  # noqa: E402
 from models.modversion import Modversion  # noqa: E402
 from models.write_api import WriteApiStore  # noqa: E402
@@ -596,6 +599,115 @@ class WriteApiRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 201)
         import_project.assert_called_once_with(MODRINTH, "PROJECT", 7)
+
+    def test_project_link_uses_local_slug_and_manual_link_rules(self):
+        path = "/api/integration/modrinth/mod/example-mod"
+        local = SimpleNamespace(id=4, name="example-mod")
+        linked = mod_row(integration_provider=MODRINTH, integration_project_id="PROJECT", side="CLIENT")
+        reference = "https://modrinth.com/mod/different-name"
+        with (
+            patch("api_write.WriteApiStore.get_mod", side_effect=[mod_row(), linked, linked]),
+            patch("api_write.Mod.get_by_id", return_value=local),
+            patch("api_write.ModIntegration.link_existing") as link,
+            patch("api_write.ModDependency.get_by_mod_api", return_value=[]),
+        ):
+            response = self.client.put(path, json={"project_id": reference})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["side"], "CLIENT")
+            self.assertEqual(response.json["name"], "example-mod")
+            repeated = self.client.put(path, json={"project_id": "PROJECT"})
+            self.assertEqual(repeated.json, response.json)
+            link.assert_called_once_with(local, MODRINTH, reference, 7)
+
+    def test_manual_links_require_manage_permission_before_lookups(self):
+        path = "/api/integration/modrinth/mod/example-mod"
+        with (
+            patch("api_write.ApiToken.authenticate", return_value=ApiPrincipal(1, 7, {"mods_create": True})),
+            patch("api_write.WriteApiStore.get_mod") as lookup,
+        ):
+            for suffix in ("", "/version/1.0"):
+                self.assertEqual(self.client.put(path + suffix, json={}).status_code, 403)
+            lookup.assert_not_called()
+
+    def test_link_rejects_malformed_urls_and_conflicting_release_requests(self):
+        path = "/api/integration/modrinth/mod/example-mod"
+        linked = mod_row(integration_provider=MODRINTH, integration_project_id="PROJECT")
+        with (
+            patch("api_write.WriteApiStore.get_mod", return_value=linked),
+            patch("api_write.WriteApiStore.get_modversion", return_value=version_row(integration_version_id="OLD")),
+            patch("api_write.ModIntegration.verify_modrinth_version") as verify,
+        ):
+            self.assertEqual(self.client.put(path, json={"project_id": "https://["}).status_code, 422)
+            for payload, expected in (
+                ({}, 422), ({"version_id": "bad/../id"}, 422),
+                ({"version_id": "OLD", "match_by_hash": True}, 422),
+                ({"version_id": "NEW"}, 409),
+            ):
+                response = self.client.put(path + "/version/1.0", json=payload)
+                self.assertEqual(response.status_code, expected, response.json)
+            verify.assert_not_called()
+
+    def test_modrinth_link_verifies_legacy_zip_before_saving(self):
+        slug = "example-mod"
+        path = f"/api/integration/modrinth/mod/{slug}/version/old+1"
+        jar = b"existing file"
+        hashes = {
+            "sha1": hashlib.sha1(jar, usedforsecurity=False).hexdigest(),
+            "sha512": hashlib.sha512(jar).hexdigest(),
+        }
+        file = dict(filename="file.jar", url="https://cdn.modrinth.com/file.jar", size=len(jar), hashes=hashes)
+        release = dict(id="RELEASE", project_id="PROJECT", files=[file],
+                       game_versions=["1.20", "1.20.1"], loaders=["forge", "fabric"])
+        mod = mod_row(integration_provider=MODRINTH, integration_project_id="PROJECT")
+        with (
+            tempfile.TemporaryDirectory() as local,
+            tempfile.TemporaryDirectory() as repo,
+            patch("api_write.UPLOAD_FOLDER", local),
+            patch("api_write.md5_repo_url", repo),
+            patch("api_write.WriteApiStore.get_mod", return_value=mod),
+            patch("api_write.WriteApiStore.get_modversion") as get_version,
+            patch.object(ModrinthProvider, "_request_json", return_value=release) as lookup,
+            patch("api_write.WriteApiStore.link_modrinth_version") as save,
+        ):
+            archive = Path(repo, slug, f"{slug}-old+1.zip")
+            archive.parent.mkdir()
+            with zipfile.ZipFile(archive, "w") as package:
+                package.writestr("mods/old name.jar", jar)
+            row = version_row(
+                version="old+1", md5=hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest(),
+                mcversion="MULTI", minecraft_versions_csv="1.20,1.20.1", modloader="FORGE,FABRIC",
+            )
+            get_version.return_value = row
+            save.return_value = dict(row, integration_version_id="RELEASE")
+            response = self.client.put(path, json={"match_by_hash": True})
+            self.assertEqual(response.status_code, 200, response.json)
+            lookup.assert_called_once_with("/version_file/" + hashes["sha512"], params={"algorithm": "sha512"})
+            self.assertEqual(save.call_args.args[:3], (mod, row, "RELEASE"))
+            self.assertEqual(save.call_args.args[3]["url"], file["url"])
+            self.assertIsNone(response.json["jarmd5"])
+            self.assertFalse(list(Path(local).iterdir()))
+            save.reset_mock()
+            for changes in (
+                {"project_id": "OTHER"}, {"id": "OTHER"}, {"loaders": ["forge"]},
+                {"game_versions": ["1.20"]}, {"files": [dict(file, size=99)]},
+                {"files": [dict(file, hashes=dict(hashes, sha512="0" * 128))]},
+                {"files": [dict(file, url="https://example.invalid/file.jar")]},
+            ):
+                with self.subTest(changes=changes):
+                    lookup.return_value = dict(release, **changes)
+                    response = self.client.put(path, json={"version_id": "RELEASE"})
+                    self.assertEqual(response.status_code, 422, response.json)
+            lookup.reset_mock()
+            with zipfile.ZipFile(archive, "a") as package:
+                package.writestr("config/custom.cfg", "keep this")
+            row["md5"] = hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest()
+            response = self.client.put(path, json={"match_by_hash": True})
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("other than", response.json["error"])
+            mod.update(integration_provider=MAVEN)
+            self.assertEqual(self.client.put(path, json={"match_by_hash": True}).status_code, 422)
+            lookup.assert_not_called()
+            save.assert_not_called()
 
     def test_maven_repository_can_be_created_through_write_api(self):
         repository = MavenRepository(

@@ -1358,6 +1358,76 @@ def exercise_write_api(base_url: str, database_container: str, token: str) -> No
         raise AssertionError(f"Write API did not revoke a token: {status} {revoked}")
 
 
+def exercise_modrinth_links(application_container: str, token: str) -> None:
+    """Link existing repository files through the image's authenticated write API."""
+    command = """
+import hashlib, io, sys, zipfile
+from pathlib import Path
+from unittest.mock import patch
+from app import app
+from models.database import transaction
+from models.integration import ModrinthProvider
+
+root = Path('/app/mods/ci-link')
+root.mkdir()
+buffer = io.BytesIO()
+with zipfile.ZipFile(buffer, 'w') as archive:
+    archive.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0')
+jar = buffer.getvalue()
+hashes = {name: hashlib.new(name, jar).hexdigest() for name in ('sha1', 'sha512')}
+jar_md5 = hashlib.md5(jar, usedforsecurity=False).hexdigest()
+with zipfile.ZipFile(root / 'ci-link-old.zip', 'w') as archive:
+    archive.writestr('mods/local-name.jar', jar)
+(root / 'ci-link-copy.jar').write_bytes(jar)
+originals = {path: path.read_bytes() for path in root.iterdir()}
+zip_md5 = hashlib.md5(originals[root / 'ci-link-old.zip'], usedforsecurity=False).hexdigest()
+with transaction() as cur:
+    cur.execute("INSERT INTO mods (id, name, side) VALUES (910, 'ci-link', 'SERVER')")
+    cur.execute('''INSERT INTO modversions (mod_id, version, mcversion, md5, jarmd5)
+                   VALUES (910, 'old', '1.21.1', %s, NULL), (910, 'copy', '1.21.1', %s, %s)''',
+                (zip_md5, zip_md5, jar_md5))
+
+url = 'https://cdn.modrinth.com/data/PROJECT/versions/RELEASE/upstream.jar'
+release = {'project_id': 'PROJECT', 'id': 'RELEASE', 'game_versions': ['1.21.1'],
+           'loaders': ['fabric'], 'files': [{'filename': 'upstream.jar', 'url': url,
+           'primary': True, 'size': len(jar), 'hashes': hashes}]}
+responses = {
+    '/project/PROJECT': {'id': 'PROJECT', 'slug': 'different-slug', 'project_type': 'mod',
+                         'client_side': 'required', 'server_side': 'unsupported'},
+    '/project/PROJECT/members': [{'user': {'username': 'CI'}}],
+    '/version/RELEASE': release,
+    '/version_file/' + hashes['sha512']: release,
+}
+client = app.test_client()
+def link(suffix, payload, status=200):
+    response = client.put('/api/integration/modrinth/mod/ci-link' + suffix,
+                          headers={'Authorization': 'Bearer ' + sys.argv[1]}, json=payload)
+    assert response.status_code == status, (suffix, response.status_code, response.data)
+    return response.get_json()
+
+with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
+    assert link('', {'project_id': 'PROJECT'})['side'] == 'CLIENT'
+    assert link('/version/old', {'version_id': 'RELEASE'})['integration_version_id'] == 'RELEASE'
+    link('/version/old', {'match_by_hash': True})
+    with patch('api_write.md5_repo_url', None):
+        link('/version/copy', {'version_id': 'RELEASE'}, 409)
+
+with transaction() as cur:
+    cur.execute('''SELECT v.version, v.integration_version_id, v.md5, v.jarmd5,
+                          s.provider, s.url, s.filename, s.md5 AS raw_md5, s.sha1, s.sha512, s.filesize
+                   FROM modversions v LEFT JOIN modversion_download_sources s ON s.modversion_id = v.id
+                   WHERE v.mod_id = 910 ORDER BY v.version''')
+    copy, old = cur.fetchall()
+assert copy['integration_version_id'] is None and copy['provider'] is None, copy
+assert old == dict(version='old', integration_version_id='RELEASE', md5=zip_md5, jarmd5=None,
+                   provider='MODRINTH', url=url, filename='upstream.jar', raw_md5=jar_md5,
+                   filesize=len(jar), **hashes), old
+assert originals == {path: path.read_bytes() for path in root.iterdir()}
+"""
+    docker("exec", "--interactive", application_container, "python", "-", token,
+           input=command, timeout=90)
+
+
 def exercise_mod_file_deletion(
     base_url: str, database_container: str, application_container: str, token: str
 ) -> None:
@@ -2441,6 +2511,7 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             from deployment_smoke import exercise_split_deployment
 
             exercise_mod_file_deletion(base_url, database_container, application_container, write_token)
+            exercise_modrinth_links(application_container, write_token)
             exercise_split_deployment(image, network, database_container, write_token)
         failed = False
         fixture_name = fixture.name if fixture is not None else "fresh database"

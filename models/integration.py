@@ -44,6 +44,7 @@ from .maven import (
     MavenVersion,
     artifact_file_url,
 )
+from .mcinstance import MCInstanceJar
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
 from .modversion import Modversion
@@ -143,6 +144,19 @@ class ExternalVersion:
             (loader for loader in SUPPORTED_LOADERS if loader in normalized_loaders),
             None,
         )
+
+    def validate_compatibility(self, minecraft, modloaders):
+        if self.game_versions and set(compatibility_values(minecraft)).difference(self.game_versions):
+            raise IntegrationError(
+                "The selected upstream version does not support every selected Minecraft version."
+            )
+        if self.loaders and any(
+            self.loader_for_build(loader) is None
+            for loader in compatibility_values(modloaders, modloaders=True)
+        ):
+            raise IntegrationError(
+                "The selected upstream version does not support every selected modloader."
+            )
 
     def management_json(self):
         return {
@@ -451,7 +465,10 @@ class ModrinthProvider(ExternalProvider):
     def project_reference(value):
         value = str(value or "").strip()
         if "://" in value:
-            parsed = urlparse(value)
+            try:
+                parsed = urlparse(value)
+            except ValueError as error:
+                raise IntegrationError("Enter a valid Modrinth project URL.") from error
             if (
                 parsed.scheme != "https"
                 or (parsed.hostname or "").lower()
@@ -593,10 +610,38 @@ class ModrinthProvider(ExternalProvider):
         )
         return versions
 
-    def get_version_by_id(self, version_id, minecraft, modloader=None):
-        """Resolve a version when Modrinth omits its dependency project ID."""
+    def _exact_version(self, version_id):
         version_id = external_id(version_id)
         version = self._version(self._request_json(f"/version/{version_id}"))
+        if version.version_id != version_id:
+            raise IntegrationError("Modrinth returned a different version.")
+        return version
+
+    def match_existing_jar(self, project_id, version_id, hashes, size):
+        """Resolve the primary release file and verify the local bytes in either mode."""
+        if version_id:
+            version = self._exact_version(version_id)
+        else:
+            version = self._version(self._request_json(
+                f"/version_file/{hashes['sha512']}", params={"algorithm": "sha512"}
+            ))
+        external_id(version.version_id)
+        if version.project_id != project_id:
+            raise IntegrationError("The selected version belongs to another Modrinth project.")
+        if (
+            size <= 0 or version.size != size
+            or version.hashes.get("sha512") != hashes["sha512"]
+            or version.hashes.get("sha1") != hashes["sha1"]
+        ):
+            raise IntegrationError("The existing JAR does not match the Modrinth release file.")
+        self._validate_download_url(version.download_url)
+        if urlparse(version.download_url).hostname != "cdn.modrinth.com":
+            raise IntegrationError("Modrinth returned an unsupported download host.")
+        return version
+
+    def get_version_by_id(self, version_id, minecraft, modloader=None):
+        """Resolve a version when Modrinth omits its dependency project ID."""
+        version = self._exact_version(version_id)
         if str(minecraft) not in version.game_versions:
             raise IntegrationError("The selected version does not support this Minecraft version.")
         normalized_loader = normalize_modloader(modloader)
@@ -1201,6 +1246,37 @@ class ModIntegration:
         if linked is None:
             raise IntegrationError("The mod could not be linked safely.")
         return linked, project
+
+    @classmethod
+    def verify_modrinth_version(
+        cls, mod, row, version_id, repository_location, upload_folder, *, http=None,
+    ):
+        """Verify an existing Solder package before a short database transaction."""
+        if (
+            mod.get("integration_provider") != MODRINTH
+            or not mod.get("integration_project_id")
+            or mod.get("modtype") != "MOD"
+            or row["mod_id"] != mod["id"]
+        ):
+            raise IntegrationError("Link this MOD to its Modrinth project first.")
+        hashes, size = MCInstanceJar.existing_jar_hashes(
+            mod["name"], row, repository_location, upload_folder,
+        )
+        try:
+            release = ModrinthProvider(http=http).match_existing_jar(
+                mod["integration_project_id"], version_id, hashes, size
+            )
+            release.validate_compatibility(
+                Modversion.minecraft_values_from_row(row), row.get("modloader")
+            )
+            source = Modversion.normalize_download_source(
+                cls._provider_download_source(release, md5=hashes["md5"], filesize=size)
+            )
+        except IntegrationError:
+            raise
+        except ValueError as error:
+            raise IntegrationError(str(error)) from error
+        return release.version_id, source
 
     @staticmethod
     def list_versions(mod, build, user_id, *, http=None):
@@ -1917,28 +1993,7 @@ class ModIntegration:
             raise IntegrationError("The selected version does not support this modloader.")
         stored_minecraft = _stored_minecraft or build.minecraft
         stored_modloader = _stored_modloader or selected_loader
-        if external.game_versions:
-            unsupported_minecraft = set(
-                compatibility_values(stored_minecraft)
-            ).difference(external.game_versions)
-            if unsupported_minecraft:
-                raise IntegrationError(
-                    "The selected upstream version does not support every "
-                    "selected Minecraft version."
-                )
-        if external.loaders:
-            unsupported_loaders = {
-                loader
-                for loader in compatibility_values(
-                    stored_modloader, modloaders=True
-                )
-                if external.loader_for_build(loader) is None
-            }
-            if unsupported_loaders:
-                raise IntegrationError(
-                    "The selected upstream version does not support every "
-                    "selected modloader."
-                )
+        external.validate_compatibility(stored_minecraft, stored_modloader)
 
         if mod.integration_provider == MODRINTH:
             project_id = external_id(mod.integration_project_id)

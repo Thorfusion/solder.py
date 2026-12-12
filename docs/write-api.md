@@ -127,7 +127,9 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
 | Method | Route | Action |
 | --- | --- | --- |
 | `GET` | `/api/integration/modrinth/search?q={query}` | Search Modrinth. |
-| `POST` | `/api/integration/modrinth/mod` | Link `project_id` without downloading releases. |
+| `POST` | `/api/integration/modrinth/mod` | Import `project_id` or link a matching manual slug. |
+| `PUT` | `/api/integration/modrinth/mod/{slug}` | Link an existing local mod to a Modrinth project. |
+| `PUT` | `/api/integration/modrinth/mod/{slug}/version/{version}` | Link an existing local version by Modrinth ID or JAR hash. |
 | `GET`, `POST` | `/api/integration/maven/repository` | List or create standard Maven repository roots. |
 | `DELETE` | `/api/integration/maven/repository/{id}` | Delete a repository that has no configured artifacts. |
 | `GET`, `POST` | `/api/integration/maven/artifact` | List or create Maven-managed mods. |
@@ -140,6 +142,46 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
 To add or update a provider-managed mod in a build, send
 `integration_version_id` instead of `mod_version`. solder.py downloads,
 verifies and packages that one release on demand before changing the build.
+
+### Link a library you already host
+
+Both `PUT` routes require `mods_manage`. Use the local slug and version in the
+path, even when the Modrinth names differ. First link the existing `MOD` entry
+using a Modrinth project ID, slug, or HTTPS project URL.
+
+```http
+PUT /api/integration/modrinth/mod/my-omniconfig
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{"project_id":"n8Lpf41o"}
+```
+
+The first link sets **Side** from Modrinth's client and server support.
+Repeating the same link keeps later edits. For each existing version, choose
+automatic matching or send a specific Modrinth release ID.
+
+```http
+PUT /api/integration/modrinth/mod/my-omniconfig/version/1.12.2-1.0.1
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{"match_by_hash":true}
+```
+
+For an explicit match, replace the body with `{"version_id":"2GxzUGJa"}`.
+Both modes verify the existing JAR against the project's primary release file
+and check the declared Minecraft versions and loaders. Automatic matching
+sends the JAR's SHA-512 hash to Modrinth. The files stay in your repository.
+
+solder.py checks the local ZIP against its stored MD5 and expects one JAR under
+`mods/` with no other files. If the ZIP is absent, solder.py reads it from
+`MD5_REPO_LOCATION`. With neither configured repository nor local ZIP, it can
+use a local JAR with a stored MD5. Linking saves the Modrinth version ID and
+download metadata. It leaves files, builds, and dependencies unchanged.
+It returns `422` for a mismatch and `409` for conflicting links.
+
+### Maven
 
 Creating a Maven artifact requires `repository_id`, `group_id`, `artifact_id`,
 `title`, and `redistribution_confirmed: true`. The Solder slug is generated

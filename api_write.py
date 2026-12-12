@@ -1159,6 +1159,48 @@ def import_modrinth_mod():
     return _written(_mod_json(row), 201 if created else 200)
 
 
+@write_api_blueprint.put("/api/integration/modrinth/mod/<slug>")
+def link_modrinth_mod(slug):
+    _permission("mods_manage")
+    reference = _string(_payload(), "project_id", required=True)
+    mod = _mod(slug)
+    if mod.get("integration_provider") or mod.get("integration_project_id"):
+        if mod.get("integration_provider") == MODRINTH:
+            provider = provider_for_user(MODRINTH, g.write_principal.user_id)
+            project_id = provider.project_reference(reference)
+            if project_id == mod["integration_project_id"] or (
+                provider.get_project(project_id).project_id == mod["integration_project_id"]
+            ):
+                return _response(_mod_json(mod))
+        raise ApiRequestProblem("This mod is already linked to another project.", 409)
+    ModIntegration.link_existing(
+        Mod.get_by_id(mod["id"]), MODRINTH, reference, g.write_principal.user_id
+    )
+    return _written(_mod_json(_mod(slug)))
+
+
+@write_api_blueprint.put("/api/integration/modrinth/mod/<slug>/version/<version>")
+def link_modrinth_version(slug, version):
+    _permission("mods_manage")
+    data = _payload()
+    by_hash = _boolean(data, "match_by_hash", default=False)
+    if by_hash and "version_id" in data:
+        _validation("version_id", "Choose either version_id or match_by_hash.")
+    version_id = None if by_hash else external_id(
+        _string(data, "version_id", required=True, maximum=64)
+    )
+    mod = _mod(slug)
+    current = _modversion(mod, version)
+    existing = current.get("integration_version_id")
+    if existing and version_id and existing != version_id:
+        raise ApiRequestProblem("This version is already linked to a different release.", 409)
+    release_id, source = ModIntegration.verify_modrinth_version(
+        mod, current, version_id, md5_repo_url, UPLOAD_FOLDER
+    )
+    linked = WriteApiStore.link_modrinth_version(mod, current, release_id, source)
+    return _written(_modversion_json(linked))
+
+
 @write_api_blueprint.get(
     "/api/modpack/<slug>/<version>/mod/<mod_slug>/integration-versions"
 )

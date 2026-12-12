@@ -268,6 +268,46 @@ class MCInstanceJar:
         return destination_folder
 
     @classmethod
+    def existing_jar_hashes(cls, slug, version, repository_location, local_repo_root):
+        """Identify the existing payload without publishing a new JAR or changing the ZIP."""
+        root = Path(local_repo_root).resolve()
+        folder = cls._destination_folder(root, slug)
+        MCInstanceExport._validate_artifact_component(version["version"], "mod version")
+        stem = f"{slug}-{version['version']}"
+        jar = folder / f"{stem}.jar"
+        package = folder / f"{stem}.zip"
+        expected_md5 = MCInstanceExport._normal_hash(version.get("jarmd5"))
+        try:
+            with tempfile.TemporaryDirectory(prefix=".solder-link-") as staging:
+                if jar.is_symlink() or package.is_symlink():
+                    raise MCInstanceJarError("Cannot verify linked repository files.")
+                if package.is_file() or repository_location or not (expected_md5 and jar.is_file()):
+                    # A native Modrinth download would silently omit any other ZIP payload.
+                    jar = cls._prepare_jar_artifact(
+                        slug, version["id"], version["version"], version["md5"],
+                        repository_location, root, Path(staging), require_only_jar=True,
+                    ).staged_path
+                digests = {
+                    "md5": hashlib.md5(usedforsecurity=False),
+                    "sha1": hashlib.sha1(usedforsecurity=False),
+                    "sha512": hashlib.sha512(),
+                }
+                size = 0
+                with jar.open("rb") as source:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        if size > _MAX_PACKAGE_SIZE:
+                            raise MCInstanceJarError("The stored JAR exceeds the verification limit.")
+                        for digest in digests.values():
+                            digest.update(chunk)
+                hashes = {key: digest.hexdigest() for key, digest in digests.items()}
+                if expected_md5 and hashes["md5"] != expected_md5:
+                    raise MCInstanceJarError("The local JAR does not match the stored JAR MD5.")
+                return hashes, size
+        except OSError as error:
+            raise MCInstanceJarError("Could not read the existing mod package.") from error
+
+    @classmethod
     def _prepare_jar_artifact(
         cls,
         mod_name,
@@ -309,16 +349,18 @@ class MCInstanceJar:
 
         try:
             Mod.verify_file_md5(staged_zip, expected_zip_md5, "the stored ZIP")
+            # Legacy versions can include spaces and '+' in their repository
+            # names. Only the temporary extraction target needs a simple name.
+            staged_jar = staging_directory / "verified.jar"
             Mod.extract_jar_from_zip(
                 staged_zip,
-                output_name=jar_filename,
+                output_name=staged_jar.name,
                 require_only_jar=require_only_jar,
                 allow_any_jar=allow_any_jar,
             )
         except UploadVerificationError as error:
             raise MCInstanceJarError(str(error)) from error
 
-        staged_jar = staging_directory / jar_filename
         return _PreparedJarArtifact(
             version_id=int(version_id),
             jar_md5=Mod.file_md5(staged_jar),

@@ -45,6 +45,16 @@ _MOD_WITH_BOOTSTRAP_SQL = """SELECT mods.*,
    LEFT JOIN mod_bootstrap_settings
        ON mod_bootstrap_settings.mod_id = mods.id"""
 
+_MODVERSION_SQL = """SELECT modversions.*,
+          modversion_download_overrides.jar_url AS jar_url_override,
+          (SELECT GROUP_CONCAT(compatibility.minecraft_version
+                               ORDER BY compatibility.minecraft_version SEPARATOR ',')
+             FROM modversion_minecraft_versions compatibility
+            WHERE compatibility.modversion_id = modversions.id) AS minecraft_versions_csv
+   FROM modversions
+   LEFT JOIN modversion_download_overrides
+       ON modversion_download_overrides.modversion_id = modversions.id"""
+
 
 class WriteApiProblem(ValueError):
     def __init__(self, message, status=422):
@@ -94,25 +104,18 @@ class WriteApiStore:
     @classmethod
     def get_modversion(cls, mod_id, version):
         row = cls._one(
-            """SELECT modversions.*,
-                      modversion_download_overrides.jar_url
-                          AS jar_url_override,
-                      (SELECT GROUP_CONCAT(
-                                  compatibility.minecraft_version
-                                  ORDER BY compatibility.minecraft_version
-                                  SEPARATOR ',')
-                         FROM modversion_minecraft_versions compatibility
-                        WHERE compatibility.modversion_id = modversions.id)
-                          AS minecraft_versions_csv
-               FROM modversions
-               LEFT JOIN modversion_download_overrides
-                   ON modversion_download_overrides.modversion_id =
-                      modversions.id
-               WHERE modversions.mod_id = %s
-                 AND modversions.version = %s LIMIT 2""",
+            _MODVERSION_SQL + " WHERE modversions.mod_id = %s AND modversions.version = %s LIMIT 2",
             (mod_id, version),
         )
         return Modversion.hydrate_minecraft_row(row)
+
+    @staticmethod
+    def _version_by_id(cur, version_id, *, lock=False):
+        cur.execute(
+            _MODVERSION_SQL + " WHERE modversions.id = %s" + (" FOR UPDATE" if lock else ""),
+            (version_id,),
+        )
+        return Modversion.hydrate_minecraft_row(cur.fetchone())
 
     @classmethod
     def get_client(cls, uuid):
@@ -672,25 +675,7 @@ class WriteApiStore:
                 Modversion.promote_parent_mod_for_jar_md5(
                     cur, mod_id, values.get("jarmd5")
                 )
-                cur.execute(
-                    """SELECT modversions.*,
-                              modversion_download_overrides.jar_url
-                                  AS jar_url_override,
-                              (SELECT GROUP_CONCAT(
-                                          compatibility.minecraft_version
-                                          ORDER BY compatibility.minecraft_version
-                                          SEPARATOR ',')
-                                 FROM modversion_minecraft_versions compatibility
-                                WHERE compatibility.modversion_id = modversions.id)
-                                  AS minecraft_versions_csv
-                       FROM modversions
-                       LEFT JOIN modversion_download_overrides
-                           ON modversion_download_overrides.modversion_id =
-                              modversions.id
-                       WHERE modversions.id = %s""",
-                    (version_id,),
-                )
-                return Modversion.hydrate_minecraft_row(cur.fetchone())
+                return cls._version_by_id(cur, version_id)
         except IntegrityError as error:
             cls._duplicate(error, "Version already exists for this mod.")
 
@@ -799,25 +784,37 @@ class WriteApiStore:
             Modversion.promote_parent_mod_for_jar_md5(
                 cur, modversion["mod_id"], values.get("jarmd5")
             )
+            return cls._version_by_id(cur, modversion["id"])
+
+    @classmethod
+    def link_modrinth_version(cls, mod, version, release_id, source):
+        """Commit the verified identity and download source together."""
+        with _transaction() as cur:
             cur.execute(
-                """SELECT modversions.*,
-                          modversion_download_overrides.jar_url
-                              AS jar_url_override,
-                          (SELECT GROUP_CONCAT(
-                                      compatibility.minecraft_version
-                                      ORDER BY compatibility.minecraft_version
-                                      SEPARATOR ',')
-                             FROM modversion_minecraft_versions compatibility
-                            WHERE compatibility.modversion_id = modversions.id)
-                              AS minecraft_versions_csv
-                   FROM modversions
-                   LEFT JOIN modversion_download_overrides
-                       ON modversion_download_overrides.modversion_id =
-                          modversions.id
-                   WHERE modversions.id = %s""",
-                (modversion["id"],),
+                """SELECT name, modtype, integration_provider, integration_project_id
+                   FROM mods WHERE id = %s FOR UPDATE""", (mod["id"],),
             )
-            return Modversion.hydrate_minecraft_row(cur.fetchone())
+            parent = cur.fetchone()
+            current = cls._version_by_id(cur, version["id"], lock=True)
+            if not parent or not current:
+                raise WriteApiProblem("The selected mod version no longer exists.", 404)
+            fields = ("mod_id", "version", "md5", "jarmd5", "mcversion", "minecraft_versions_csv", "modloader")
+            if any(parent[key] != mod.get(key) for key in parent) or any(
+                current.get(key) != version.get(key) for key in fields
+            ):
+                raise WriteApiProblem("The mod or version changed during verification.", 409)
+            if current.get("integration_version_id") not in (None, "", release_id):
+                raise WriteApiProblem("This version is already linked to a different release.", 409)
+            try:
+                cls._update(cur, "modversions", version["id"], {"integration_version_id": release_id})
+            except IntegrityError as error:
+                if error.errno == errorcode.ER_DUP_ENTRY:
+                    raise WriteApiProblem(
+                        "Another local version already uses this Modrinth release.", 409
+                    ) from error
+                raise
+            Modversion._store_download_source(cur, version["id"], source)
+            return cls._version_by_id(cur, version["id"])
 
     @staticmethod
     def delete_modversion(modversion_id, *, files=None):
