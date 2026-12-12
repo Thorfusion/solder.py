@@ -12,7 +12,9 @@ Upstream references: [Modrinth API](https://docs.modrinth.com/api/) and the
 1. Open **Browse mods** and search Modrinth for a Minecraft mod.
 2. Add the project. solder.py creates a linked mod-library entry but downloads
    no version files. If a manual mod already has the same slug, that existing
-   mod is linked instead; its local versions and build selections are kept.
+   mod is linked and keeps its local versions and build selections.
+   New entries use accepted project members as authors, falling back to the
+   owning organization's name when Modrinth lists no members.
 3. Open a modpack build and select that mod. The version dropdown requests only
    releases matching the build's exact Minecraft version and, when set, its
    modloader.
@@ -36,17 +38,15 @@ Provider-managed mods cannot receive versions through the manual upload forms.
 Their already imported versions can still be rehashed, added to builds, or
 deleted like other Solder versions.
 
-A matching manual slug is converted only when it has no existing integration.
-solder.py changes the integration provider and project ID on the existing mod
-row; it does not replace the mod, its reviewed metadata, versions, repository
-files, dependencies, or build memberships. A slug already linked to Maven or a
-different Modrinth project produces an error instead of being reassigned.
-
 When the local slug differs, open the existing `MOD` entry and use **Link
-Modrinth**. Enter a Modrinth project URL, slug, or project ID. The local slug,
-metadata, versions, dependencies, repository files, and build memberships stay
-unchanged; only the existing provider fields are attached. **Disconnect
-Modrinth** removes that association without deleting materialized versions.
+Modrinth**. Enter a Modrinth project URL, slug, or project ID. A slug already
+linked to Maven or another Modrinth project cannot be reassigned during import.
+
+Both automatic and manual linking set **Side** from Modrinth's client and
+server support. All other local metadata, versions, dependencies, repository
+files and build memberships stay in place. Importing an already linked project
+preserves any later edits to **Side**. **Disconnect Modrinth** removes the
+association without deleting materialized versions.
 
 ## GitHub config repositories
 
@@ -299,9 +299,9 @@ requires `provider: "maven"`, a `repository` object containing `name` and
 
 Use `FIXED` with `version`, or `MANUAL` when releases will be mapped later.
 Both provider types accept reviewed `name`, `description`, `author`, `link`,
-and `side` (`BOTH`, `CLIENT`, or `SERVER`). Metadata is applied only when a new
-local mod is created. A matching manual Modrinth slug is linked without
-overwriting its existing metadata.
+and `side` (`BOTH`, `CLIENT`, or `SERVER`) for new mods. When a manual mod
+matches a Modrinth slug, the manifest's `side` takes precedence over the
+project's side. All other local metadata is preserved.
 
 The complete file is validated before provider calls begin. Files are limited
 to 512 KiB. Maven entries require `mods_create`, `solder_env`, and the form's

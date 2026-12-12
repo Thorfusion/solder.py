@@ -369,7 +369,7 @@ class Mod:
             conn.close()
 
     @classmethod
-    def link_integration(cls, id, provider, project_id):
+    def link_integration(cls, id, provider, project_id, *, side=None):
         """Attach provider metadata without replacing a mod or its versions."""
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
@@ -379,11 +379,12 @@ class Mod:
                 """UPDATE mods
                    SET integration_provider = %s,
                        integration_project_id = %s,
+                       side = COALESCE(%s, side),
                        updated_at = %s
                    WHERE id = %s
                      AND integration_provider IS NULL
                      AND integration_project_id IS NULL""",
-                (str(provider).upper(), str(project_id), now, id),
+                (str(provider).upper(), str(project_id), side, now, id),
             )
             if cur.rowcount != 1:
                 conn.rollback()

@@ -198,6 +198,7 @@ class ProviderTests(unittest.TestCase):
                     "id": "AABBCCDD",
                     "project_type": "mod",
                     "team": "MMNNOOPP",
+                    "organization": "ORGANIZATION",
                     "slug": "example-mod",
                     "title": "Example Mod",
                     "description": "An example",
@@ -227,9 +228,36 @@ class ProviderTests(unittest.TestCase):
         project = ModrinthProvider(http=http).get_project("AABBCCDD")
 
         self.assertEqual(project.author, "owner, Helper")
+        self.assertEqual(http.get.call_count, 2)
         self.assertIn(
             "/project/AABBCCDD/members", http.get.call_args_list[1].args[0]
         )
+
+    def test_empty_modrinth_team_uses_verified_organization_name(self):
+        payload = {
+            "project_type": "mod", "id": "n8Lpf41o", "slug": "omniconfig",
+            "organization": "8UnqXHwL",
+        }
+        for organization in (
+            {"id": "8UnqXHwL", "name": "CrucibleMC"},
+            {"id": "unrelated", "name": "Wrong owner"},
+            {"id": "8UnqXHwL", "name": " "},
+        ):
+            with self.subTest(organization=organization):
+                http = Mock()
+                http.get.side_effect = [
+                    json_response(payload), json_response([]), json_response(organization)
+                ]
+                provider = ModrinthProvider(http=http)
+                if organization["name"] == "CrucibleMC":
+                    self.assertEqual(provider.get_project("n8Lpf41o").author, "CrucibleMC")
+                else:
+                    with self.assertRaisesRegex(IntegrationError, "organization name"):
+                        provider.get_project("n8Lpf41o")
+                self.assertEqual(
+                    http.get.call_args.args[0],
+                    "https://api.modrinth.com/v3/project/n8Lpf41o/organization",
+                )
 
     def test_modrinth_versions_are_sorted_by_publication_not_provider_id(self):
         def version(version_id, published):
@@ -531,14 +559,14 @@ class MaterializationTests(unittest.TestCase):
         self.assertEqual(set_modtypes.call_args.args[1], "BOOTSTRAP")
 
     def test_import_links_an_existing_manual_slug_and_keeps_its_versions(self):
-        project = ExternalProject(
-            MODRINTH,
-            "PROJECT",
-            "example-mod",
-            "Example Mod",
-            "Upstream description",
-            "Upstream Author",
-            "https://modrinth.com/mod/example-mod",
+        project = ModrinthProvider._project(
+            {
+                "id": "PROJECT",
+                "slug": "example-mod",
+                "title": "Example Mod",
+                "client_side": "required",
+                "server_side": "unsupported",
+            }
         )
         provider = Mock()
         provider.get_project.return_value = project
@@ -546,6 +574,7 @@ class MaterializationTests(unittest.TestCase):
             id=9,
             name="example-mod",
             pretty_name="Local Example Mod",
+            side="BOTH",
             integration_provider=None,
             integration_project_id=None,
         )
@@ -553,10 +582,12 @@ class MaterializationTests(unittest.TestCase):
             id=9,
             name="example-mod",
             pretty_name="Local Example Mod",
+            side="CLIENT",
             integration_provider=MODRINTH,
             integration_project_id="PROJECT",
         )
 
+        context = {}
         with (
             patch("models.integration.provider_for_user", return_value=provider),
             patch("models.integration.Mod.get_by_integration", return_value=None),
@@ -567,13 +598,39 @@ class MaterializationTests(unittest.TestCase):
             patch("models.integration.Mod.new") as new,
         ):
             mod, created = ModIntegration.import_project(
-                MODRINTH, "PROJECT", 7
+                MODRINTH, "PROJECT", 7, _change_context=context
             )
 
         self.assertIs(mod, linked)
         self.assertFalse(created)
-        link.assert_called_once_with(9, MODRINTH, "PROJECT")
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="CLIENT")
         new.assert_not_called()
+
+        # A failed dependency import must restore the manual mod's original side.
+        with patch("models.integration.Database.get_connection") as connect:
+            ModIntegration._rollback_modrinth_materialization(context)
+        cursor = connect.return_value.cursor.return_value
+        query, values = cursor.execute.call_args.args
+        self.assertIn("side = IF(side = %s, %s, side)", query)
+        self.assertEqual(values, ("CLIENT", "BOTH", 9, MODRINTH, "PROJECT"))
+
+    def test_manual_slug_import_honors_manifest_side_without_overwriting_later_edits(self):
+        project = ModrinthProvider._project(
+            {"id": "PROJECT", "slug": "example-mod", "environment": ["client_only"]}
+        )
+        existing = SimpleNamespace(
+            id=9, side="BOTH", integration_provider=None, integration_project_id=None
+        )
+        with (
+            patch("models.integration.provider_for_user") as provider,
+            patch("models.integration.Mod.get_by_integration", side_effect=[None, existing]),
+            patch("models.integration.Mod.get_by_name_api", return_value=existing),
+            patch("models.integration.Mod.link_integration", return_value=existing) as link,
+        ):
+            provider.return_value.get_project.return_value = project
+            ModIntegration.import_project(MODRINTH, "PROJECT", 7, metadata={"side": "SERVER"})
+            ModIntegration.import_project(MODRINTH, "PROJECT", 7)
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="SERVER")
 
     def test_import_does_not_replace_another_slug_integration(self):
         project = ExternalProject(

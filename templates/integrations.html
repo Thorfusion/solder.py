@@ -58,7 +58,7 @@
 {% endblock %}
 {%block aside%}
     <h4>Import integration manifest</h4>
-    <p class="text-muted">Import a reviewed JSON list resolved to Modrinth project IDs or exact Maven coordinates. Existing mods are left unchanged. The detailed example includes field rules and examples for embedded, fixed, and manual Maven mappings so it can be given directly to an AI together with a mod list.</p>
+    <p class="text-muted">Import a reviewed JSON list of Modrinth projects or Maven coordinates. Matching manual mods are linked to Modrinth and take the manifest or project side. The detailed example includes field rules and Maven mappings to share with an AI alongside a mod list.</p>
     <form method="post" action="{{url_for('asite.import_integration_manifest')}}" enctype="multipart/form-data" class="row g-3">
         <div class="col-md-8">
             <label for="manifest" class="form-label">Manifest JSON</label>

@@ -202,10 +202,10 @@ class ExternalProvider:
     def _headers(self):
         return {"Accept": "application/json", "User-Agent": USER_AGENT}
 
-    def _request_json(self, path, *, params=None):
+    def _request_json(self, path, *, params=None, base_url=None):
         try:
             response = self.http.get(
-                f"{self.base_url}{path}",
+                f"{base_url or self.base_url}{path}",
                 params=params,
                 headers=self._headers(),
                 allow_redirects=False,
@@ -427,9 +427,19 @@ class ModrinthProvider(ExternalProvider):
             name = str(user.get("name") or user.get("username") or "").strip()
             if name and name not in names:
                 names.append(name)
+        if not names and payload.get("organization"):
+            # The v2 project exposes only the ID. Organization details require v3.
+            organization = self._request_json(
+                f"/project/{project_id}/organization",
+                base_url="https://api.modrinth.com/v3",
+            )
+            if isinstance(organization, dict) and organization.get("id") == payload["organization"]:
+                name = str(organization.get("name") or "").strip()
+                if name:
+                    names.append(name)
         if not names:
             raise IntegrationError(
-                "Modrinth did not return any accepted project team members."
+                "Modrinth did not return any accepted project members or an organization name."
             )
         author = ", ".join(names)
         project = self._project(payload, author=author)
@@ -1035,6 +1045,7 @@ class ModIntegration:
                         existing_slug.id,
                         project.provider,
                         project.project_id,
+                        side=side,
                     )
                 except DuplicateModError as error:
                     mapped = Mod.get_by_integration(
@@ -1048,7 +1059,10 @@ class ModIntegration:
                 if linked is not None:
                     if _change_context is not None:
                         _change_context.setdefault("linked_mods", []).append(
-                            (linked.id, project.provider, project.project_id)
+                            (
+                                linked.id, project.provider, project.project_id,
+                                existing_slug.side, side,
+                            )
                         )
                     return linked, False
 
@@ -1058,14 +1072,8 @@ class ModIntegration:
                     and refreshed.integration_provider == project.provider
                     and refreshed.integration_project_id == project.project_id
                 ):
-                    if _change_context is not None:
-                        _change_context.setdefault("linked_mods", []).append(
-                            (
-                                refreshed.id,
-                                project.provider,
-                                project.project_id,
-                            )
-                        )
+                    # A concurrent import linked this row. Its changes do not
+                    # belong to our dependency rollback.
                     return refreshed, False
                 raise IntegrationError(
                     f'The local mod slug "{slug}" could not be linked safely.'
@@ -1148,7 +1156,7 @@ class ModIntegration:
 
     @classmethod
     def link_existing(cls, mod, provider_name, reference, user_id, *, http=None):
-        """Link a manually selected upstream project without changing local data."""
+        """Attach a project, applying Modrinth's side and keeping local versions."""
         if mod is None:
             raise IntegrationError("The selected mod no longer exists.")
         if mod.integration_provider or mod.integration_project_id:
@@ -1183,7 +1191,8 @@ class ModIntegration:
             )
         try:
             linked = Mod.link_integration(
-                mod.id, project.provider, project.project_id
+                mod.id, project.provider, project.project_id,
+                side=project.side if project.provider == MODRINTH else None,
             )
         except DuplicateModError as error:
             raise IntegrationError(
@@ -1716,13 +1725,14 @@ class ModIntegration:
                           )""",  # nosec B608
                     mod_ids,
                 )
-            for mod_id, provider, project_id in reversed(
+            for mod_id, provider, project_id, old_side, linked_side in reversed(
                 context.get("linked_mods", ())
             ):
                 cursor.execute(
                     """UPDATE mods
                        SET integration_provider = NULL,
-                           integration_project_id = NULL
+                           integration_project_id = NULL,
+                           side = IF(side = %s, %s, side)
                         WHERE id = %s
                           AND integration_provider = %s
                           AND integration_project_id = %s
@@ -1731,7 +1741,7 @@ class ModIntegration:
                               WHERE modversions.mod_id = mods.id
                                 AND modversions.integration_version_id IS NOT NULL
                           )""",
-                    (mod_id, provider, project_id),
+                    (linked_side, old_side, mod_id, provider, project_id),
                 )
             connection.commit()
         except Exception:

@@ -301,6 +301,7 @@ class ExistingModLinkTests(unittest.TestCase):
             provider="MODRINTH",
             project_id="PROJECT",
             title="Upstream project",
+            side="SERVER",
             available=True,
             distribution_allowed=True,
         )
@@ -321,7 +322,25 @@ class ExistingModLinkTests(unittest.TestCase):
 
         self.assertIs(result, linked)
         self.assertIs(returned_project, project)
-        link.assert_called_once_with(9, "MODRINTH", "PROJECT")
+        link.assert_called_once_with(9, "MODRINTH", "PROJECT", side="SERVER")
+
+    def test_link_github_config_keeps_its_local_side(self):
+        mod = SimpleNamespace(
+            id=9, modtype="CONFIG", side="SERVER",
+            integration_provider=None, integration_project_id=None,
+        )
+        project = SimpleNamespace(
+            provider=GITHUB, project_id="123", side="BOTH",
+            available=True, distribution_allowed=True,
+        )
+        with (
+            patch("models.integration.GitHubProvider.resolve_project", return_value=project),
+            patch("models.integration.Mod.get_by_integration", return_value=None),
+            patch("models.integration.Mod.link_integration", return_value=mod) as link,
+        ):
+            ModIntegration.link_existing(mod, GITHUB, "owner/config", 7)
+
+        link.assert_called_once_with(9, GITHUB, "123", side=None)
 
     def test_github_link_is_rejected_for_a_normal_mod(self):
         mod = SimpleNamespace(

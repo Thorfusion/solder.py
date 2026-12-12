@@ -271,14 +271,15 @@ class ModelSerializationTests(unittest.TestCase):
             patch.object(Database, "get_connection", return_value=connection),
             patch.object(Mod, "get_by_id", return_value=linked) as get_by_id,
         ):
-            result = Mod.link_integration(9, "modrinth", "PROJECT")
+            result = Mod.link_integration(9, "modrinth", "PROJECT", side="CLIENT")
 
         query, parameters = cursor.execute.call_args.args
         self.assertIn("UPDATE mods", query)
         self.assertIn("integration_provider IS NULL", query)
         self.assertNotIn("modversions", query)
-        self.assertEqual(parameters[0:2], ("MODRINTH", "PROJECT"))
-        self.assertEqual(parameters[3], 9)
+        self.assertIn("side = COALESCE(%s, side)", query)
+        self.assertEqual(parameters[0:3], ("MODRINTH", "PROJECT", "CLIENT"))
+        self.assertEqual(parameters[-1], 9)
         connection.commit.assert_called_once_with()
         get_by_id.assert_called_once_with(9)
         self.assertIs(result, linked)

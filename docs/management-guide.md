@@ -124,14 +124,13 @@ newest compatible version. Because Solder dependencies apply to the whole mod
 rather than one version, imported relationships remain until an administrator
 removes them.
 
-If a manual mod already has the same slug, the import links that existing mod
-to the Modrinth project. Existing local versions, build selections, metadata,
-and repository files are preserved. A mod already managed by Maven or another
-Modrinth project is not silently reassigned.
+If a manual mod already has the same slug, the import links that mod to the
+Modrinth project. For different slugs, open the existing `MOD` entry and use
+**Link Modrinth** with the upstream URL, slug, or project ID.
 
-If the slugs differ, open the existing `MOD` entry and use **Link Modrinth**
-with the upstream URL, slug, or project ID. The local slug and all versions stay
-in place.
+Both methods set **Side** from Modrinth when linking. They keep the local slug,
+descriptions, versions, build selections, and files. You can edit **Side**
+afterward. Importing the project again leaves the linked mod unchanged.
 
 ### GitHub config repositories
 
