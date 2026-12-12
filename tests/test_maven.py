@@ -127,7 +127,7 @@ class MavenRuleTests(unittest.TestCase):
             patch.object(MavenRepository, "get", return_value=SimpleNamespace(name="Repo")),
             patch("models.integration.MavenCatalog.refresh") as refresh,
         ):
-            for modtype, provider in (("MOD", "MODRINTH"), ("MOD", MAVEN), ("CONFIG", None)):
+            for modtype, provider in (("MOD", "GITHUB"), ("MOD", MAVEN), ("CONFIG", None)):
                 cursor.fetchall.return_value = [
                     dict(id=12, modtype=modtype, integration_provider=provider,
                          integration_project_id="P" if provider else None)

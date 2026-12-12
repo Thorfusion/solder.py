@@ -74,6 +74,8 @@ class ManifestMod:
 
     def as_dict(self):
         entry = {"provider": self.provider.lower()}
+        if self.solder_slug is not None:
+            entry["solder_slug"] = self.solder_slug
         if self.provider == MODRINTH:
             entry["project_id"] = self.project_id
         else:
@@ -94,8 +96,6 @@ class ManifestMod:
                 entry["modloader"] = self.modloader
             if self.append_repository_to_slug:
                 entry["append_repository_to_slug"] = True
-            if self.solder_slug is not None:
-                entry["solder_slug"] = self.solder_slug
 
             minecraft = {"mode": self.version_mode}
             if self.version_mode == "EMBEDDED":
@@ -194,9 +194,10 @@ class IntegrationManifest:
                    LEFT JOIN maven_repositories
                        ON maven_repositories.id = maven_artifacts.repository_id
                    WHERE mods.integration_provider IN (%s, %s)
+                      OR maven_artifacts.id IS NOT NULL
                    ORDER BY LOWER(COALESCE(NULLIF(mods.pretty_name, ''),
                                            mods.name)),
-                            LOWER(mods.name), mods.id""",
+                            LOWER(mods.name), mods.id, maven_artifacts.id""",
                 (MODRINTH, MAVEN),
             )
             rows = cur.fetchall() or []
@@ -208,12 +209,8 @@ class IntegrationManifest:
             raise IntegrationManifestError(
                 "No Modrinth or Maven mods are configured."
             )
-        if len(rows) > MAX_MANIFEST_MODS:
-            raise IntegrationManifestError(
-                f"The export contains more than {MAX_MANIFEST_MODS} mods."
-            )
-
         mods = []
+        exported_projects = set()
         for row in rows:
             provider = str(row["integration_provider"]).upper()
             metadata = {
@@ -232,14 +229,17 @@ class IntegrationManifest:
                     raise IntegrationManifestError(
                         f'Modrinth mod "{metadata["name"]}" has no project ID.'
                     )
-                mods.append(
-                    ManifestMod(
+                # One row per attached artifact, but only one Modrinth project.
+                if project_id not in exported_projects:
+                    exported_projects.add(project_id)
+                    mods.append(ManifestMod(
                         provider=MODRINTH,
                         project_id=project_id,
+                        solder_slug=row["name"] if row.get("maven_artifact_id") else None,
                         **metadata,
-                    )
-                )
-                continue
+                    ))
+                if not row.get("maven_artifact_id"):
+                    continue
 
             required_maven_fields = (
                 "maven_artifact_id",
@@ -282,6 +282,10 @@ class IntegrationManifest:
                     modloader=cls._export_text(row.get("modloader")),
                     **metadata,
                 )
+            )
+        if len(mods) > MAX_MANIFEST_MODS:
+            raise IntegrationManifestError(
+                f"The export contains more than {MAX_MANIFEST_MODS} integration entries."
             )
         return cls(mods)
 
@@ -364,6 +368,7 @@ class IntegrationManifest:
             raise IntegrationManifestError("Each mod must be an object.")
         provider = _text(entry, "provider", required=True, maximum=16).upper()
         metadata = _metadata(entry)
+        solder_slug = validate_solder_slug(entry["solder_slug"]) if "solder_slug" in entry else None
         if provider == MODRINTH:
             project_id = _text(
                 entry, "project_id", required=True, maximum=64
@@ -373,7 +378,7 @@ class IntegrationManifest:
 
             project_id = external_id(project_id)
             return ManifestMod(
-                provider=provider, project_id=project_id, **metadata
+                provider=provider, project_id=project_id, solder_slug=solder_slug, **metadata
             )
         if provider != MAVEN:
             raise IntegrationManifestError(
@@ -404,7 +409,6 @@ class IntegrationManifest:
         append_repository = entry.get("append_repository_to_slug", False)
         if not isinstance(append_repository, bool):
             raise IntegrationManifestError('"append_repository_to_slug" must be true or false.')
-        solder_slug = validate_solder_slug(entry["solder_slug"]) if "solder_slug" in entry else None
         mapping = entry.get("minecraft", {})
         if not isinstance(mapping, dict):
             raise IntegrationManifestError('"minecraft" must be an object.')
@@ -459,6 +463,7 @@ class IntegrationManifest:
                 user_id,
                 metadata=entry.metadata,
                 can_link_existing=can_link_existing,
+                solder_slug=entry.solder_slug,
             )
             return created
 

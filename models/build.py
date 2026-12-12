@@ -6,7 +6,7 @@ from flask import flash
 from .compatibility import normalize_modloader
 from .database import Database
 from .modversion import Modversion
-from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN, VERSION_PROVIDER
 
 
 MOJANG_JAVA_RUNTIME_OPTIONS = (
@@ -378,16 +378,11 @@ class Build:
                 "NULL AS download_source_sha512, NULL AS download_source_filesize"
             )
             source_join = (
-                """LEFT JOIN modversion_download_sources
+                f"""LEFT JOIN modversion_download_sources
                        ON modversion_download_sources.modversion_id = modversions.id
-                      AND modversion_download_sources.provider = mods.integration_provider
+                      AND modversion_download_sources.provider = {VERSION_PROVIDER}
                       AND tracking_link.modversion_id IS NULL
-                      AND (mods.integration_provider <> 'MAVEN' OR EXISTS (
-                          SELECT 1 FROM maven_artifacts
-                           WHERE maven_artifacts.mod_id = mods.id
-                             AND maven_artifacts.id = mods.integration_project_id
-                             AND maven_artifacts.solderpy_loader_direct = 1
-                      ))"""
+                      AND (version_artifact.id IS NULL OR version_artifact.solderpy_loader_direct = 1)"""
                 if include_download_sources
                 else ""
             )

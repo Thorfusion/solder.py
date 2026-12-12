@@ -47,6 +47,9 @@ def _select_update(entry, build, user_id, dry_run):
         mod, latest = latest_provider_version(entry["modid"], build, user_id, read_only=dry_run)
         if (mod.name, mod.integration_provider, mod.integration_project_id) != (
             entry["name"], entry["integration_provider"], entry["integration_project_id"]
+        ) or (
+            "maven_artifact_ids" in entry
+            and entry["maven_artifact_ids"] != getattr(mod, "maven_artifact_ids", ())
         ):
             raise IntegrationChangedError("The linked project changed. Check for updates again.")
 
@@ -61,7 +64,7 @@ def _select_update(entry, build, user_id, dry_run):
         "mod_slug": entry["name"],
         "current_version": entry["version"],
         "available_version": version,
-        "provider": entry["integration_provider"] if latest else None,
+        "provider": getattr(latest, "provider", entry["integration_provider"]) if latest else None,
         "integration_version_id": latest.version_id if latest else None,
     }
 
@@ -82,7 +85,7 @@ def prepare_build_updates(
                 continue
             mod, stored_id, change = selected
             provider = change["provider"]
-            if not provider and slug in overrides:
+            if provider != MODRINTH and slug in overrides:
                 raise IntegrationError("Dependency overrides require a Modrinth release.")
             if provider and (not dry_run or (preview_dependencies and provider == MODRINTH)):
                 if provider == MODRINTH and resolve_dependencies and build_rules is None:

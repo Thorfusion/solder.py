@@ -89,8 +89,8 @@ your Solder repository. They are not launcher-side hotlinks to a Maven server.
 
 When a Modrinth project has the same slug as an existing manual mod, solder.py
 links the existing mod and sets **Side** from Modrinth. Local versions, build
-memberships, and repository files remain in place. A slug already owned
-by another integration is not overwritten.
+memberships, and repository files remain in place. You can also link Maven
+artifacts to supply specific Minecraft versions of the same mod.
 
 If the local and Modrinth slugs differ, the existing mod can instead be linked
 manually from its management page. Existing `CONFIG` entries can likewise be

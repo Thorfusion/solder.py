@@ -280,7 +280,7 @@ class ModelSerializationTests(unittest.TestCase):
         self.assertIn("side = COALESCE(%s, side)", query)
         self.assertEqual(parameters[0:3], ("MODRINTH", "PROJECT", "CLIENT"))
         self.assertIn("modtype = %s", query)
-        self.assertEqual(parameters[-2:], (9, "MOD"))
+        self.assertEqual(parameters[-3:], (9, "MOD", "MODRINTH"))
         connection.commit.assert_called_once_with()
         get_by_id.assert_called_once_with(9)
         self.assertIs(result, linked)
@@ -664,6 +664,8 @@ class ModelBehaviorTests(unittest.TestCase):
             version_queries[0].args[1],
             (
                 2,
+                "1.21.1",
+                "1.21.1",
                 "1.21.1",
                 "1.21.1",
                 "1.21.1",
@@ -1995,6 +1997,8 @@ class ModelBehaviorTests(unittest.TestCase):
                     "pretty_name": "Second Mod",
                     "modid": 2,
                     "modtype": "CONFIG",
+                    "integration_provider": "MODRINTH",
+                    "integration_label": "MODRINTH",
                 },
             ],
             [
@@ -2013,11 +2017,14 @@ class ModelBehaviorTests(unittest.TestCase):
                     "modloader": "FABRIC",
                 },
                 {
-                    "id": 201,
+                    # The active Maven mapping hides installed release 201
+                    # from new selections, but it must stay selected here.
+                    "id": 202,
                     "mod_id": 2,
-                    "version": "2.0",
+                    "version": "2.1",
                     "mcversion": "1.21.1",
                     "modloader": None,
+                    "integration_label": "Example Maven",
                 },
                 {
                     "id": 301,
@@ -2051,13 +2058,13 @@ class ModelBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(editor.buildlist[0]["modtype"], "MOD")
         self.assertEqual(
-            [version["id"] for version in editor.buildlist[1]["versions"]],
-            [201],
+            [(v["id"], v["integration_label"]) for v in editor.buildlist[1]["versions"]],
+            [(202, "Example Maven"), (201, "MODRINTH")],
         )
         self.assertEqual(cursor.execute.call_count, 4)
         self.assertEqual(
             cursor.execute.call_args.args[1],
-            ("1.21.1", "1.21.1", "1.21.1", "FABRIC", "FABRIC"),
+            ("1.21.1", "1.21.1", "1.21.1", "FABRIC", "FABRIC", "1.21.1", "1.21.1"),
         )
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
@@ -2086,6 +2093,7 @@ class ModelBehaviorTests(unittest.TestCase):
             name="example", pretty_name="Example", modtype="MOD",
             version="1.0", mcversion="1.20.1", modloader="FORGE",
             integration_provider="MODRINTH", integration_project_id="P1",
+            maven_artifact_ids="[12, 3]",
             integration_version_id="V1",
             replacement_version_id=102, replacement_version="2.0",
             replacement_mcversion="MULTI", replacement_modloader="FORGE,FABRIC",
@@ -2102,6 +2110,7 @@ class ModelBehaviorTests(unittest.TestCase):
             first, second = Build_modversion.get_update_candidates(7)
         self.assertEqual((first["id"], first["modid"], first["modverid"]), (11, 1, 101))
         self.assertEqual(first["integration_version_id"], "V1")
+        self.assertEqual(first["maven_artifact_ids"], (3, 12))
         self.assertEqual([version["id"] for version in first["versions"]], [102, 101])
         self.assertEqual(first["versions"][0]["integration_version_id"], "V2")
         self.assertEqual(second["versions"], [])
@@ -2245,6 +2254,10 @@ class ModelBehaviorTests(unittest.TestCase):
         cursor = connection.cursor.return_value
         cursor.fetchall.return_value = [
             {
+                "membership_id": 12, "mod_id": 10, "current_version_id": 104,
+                "replacement_version_id": 105,
+            },
+            {
                 "membership_id": 11,
                 "current_version_id": 101,
                 "mod_id": 9,
@@ -2272,7 +2285,7 @@ class ModelBehaviorTests(unittest.TestCase):
             ),
             patch.object(ModDependency, "build_state", return_value=({}, {9})),
         ):
-            updated = Build_modversion.update_all_compatible(7, {9: 102})
+            updated = Build_modversion.update_all_compatible(7, {9: 102}, skip_mods={10})
 
         self.assertEqual(updated, 1)
         cursor.executemany.assert_called_once_with(

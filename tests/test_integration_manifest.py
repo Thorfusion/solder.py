@@ -109,6 +109,27 @@ class IntegrationManifestTests(unittest.TestCase):
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
 
+    def test_mixed_sources_round_trip_with_one_shared_local_slug(self):
+        row = dict(
+            id=1, name="local_name", pretty_name="Example", integration_provider="MODRINTH",
+            integration_project_id="PROJECT", repository_name="Repo",
+            repository_url="https://maven.example/releases/", group_id="com.example",
+            version_mode="FIXED", modloader="FORGE",
+        )
+        connection = Mock()
+        connection.cursor.return_value.fetchall.return_value = [
+            dict(row, maven_artifact_id=7, artifact_id="First", fixed_minecraft="1.7.10"),
+            dict(row, maven_artifact_id=8, artifact_id="Second", fixed_minecraft="1.12.2"),
+        ]
+        with patch("models.integration_manifest.Database.get_connection", return_value=connection):
+            manifest = IntegrationManifest.parse(IntegrationManifest.from_database().render())
+        self.assertEqual([m.provider for m in manifest.mods], ["MODRINTH", "MAVEN", "MAVEN"])
+        self.assertEqual([m.solder_slug for m in manifest.mods], ["local_name"] * 3)
+        self.assertEqual([m.fixed_minecraft for m in manifest.mods[1:]], ["1.7.10", "1.12.2"])
+        with patch("models.integration_manifest.ModIntegration.import_project", return_value=(None, True)) as link:
+            manifest._import_entry(manifest.mods[0], 7, True)
+        self.assertEqual(link.call_args.kwargs["solder_slug"], "local_name")
+
     def test_import_allows_255_description_characters_and_rejects_256(self):
         entry = {"provider": "modrinth", "project_id": "applecore", "description": "ø" * 255}
         payload = {"format": "solder.py-integration-manifest", "version": 1, "mods": [entry]}

@@ -903,8 +903,12 @@ class WriteApiRouteTests(unittest.TestCase):
             self.assertEqual(configure.call_args.kwargs["side"], "CLIENT")
             self.assertEqual(self.client.put(path, json=dict(payload, append_repository_to_slug=True)).status_code, 422)
             local.update(integration_provider=MODRINTH, integration_project_id="EXISTING")
+            self.assertEqual(self.client.put(path, json=payload).status_code, 200)
+            self.assertEqual(configure.call_args.kwargs["target_mod"], local)
+            self.assertEqual(configure.call_count, 2)
+            local.update(integration_provider="GITHUB")
             self.assertEqual(self.client.put(path, json=payload).status_code, 409)
-            configure.assert_called_once()
+            self.assertEqual(configure.call_count, 2)
         with patch("api_write.ApiToken.authenticate", return_value=ApiPrincipal(1, 7, {"mods_create": True})):
             self.assertEqual(self.client.put(path, json=payload).status_code, 403)
             with (

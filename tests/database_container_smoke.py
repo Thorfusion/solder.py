@@ -290,6 +290,7 @@ def verify_performance_indexes(database_container: str) -> None:
         ("modversions", "mod_id,integration_version_id"),
         ("modversion_minecraft_versions", "minecraft_version,modversion_id"),
         ("maven_artifacts", "repository_id"),
+        ("maven_artifacts", "mod_id"),
         ("maven_versions", "maven_artifact_id,minecraft,modloader,enabled,available,metadata_order"),
         ("build_optional_groups", "build_id,sort_order"),
         ("build_optional_group_items", "group_id,sort_order"),
@@ -1113,8 +1114,8 @@ def exercise_maven_write_api(
         SELECT m.pretty_name, m.side, v.version
         FROM mods m JOIN maven_artifacts a ON a.mod_id = m.id
         JOIN modversions v ON v.mod_id = m.id
-        WHERE m.name = 'ci-maven-mod' AND m.integration_provider = 'MAVEN'
-          AND m.integration_project_id = a.id;
+        WHERE m.name = 'ci-maven-mod' AND m.integration_provider IS NULL
+          AND m.integration_project_id IS NULL;
     """)
     if preserved != "Existing CI Mod\tCLIENT\tlegacy":
         raise AssertionError(f"Matching a manual Maven slug lost existing data: {preserved}")
@@ -1263,13 +1264,16 @@ def exercise_maven_write_api(
             raise AssertionError("The Maven catalog should refresh only when applying updates")
     stored = mysql(
         database_container,
-        "SELECT mods.integration_provider, modversions.version, "
+        "SELECT a.id, modversions.version, "
         "modversions.mcversion, LENGTH(modversions.md5), "
         "LENGTH(modversions.jarmd5) FROM mods "
         "INNER JOIN modversions ON modversions.mod_id = mods.id "
+        "INNER JOIN maven_artifacts a ON a.mod_id = mods.id "
+        "INNER JOIN maven_versions mv ON mv.maven_artifact_id = a.id "
+        "AND mv.integration_version_id = modversions.integration_version_id "
         f"WHERE mods.name = '{mod_slug}' AND modversions.integration_version_id IS NOT NULL;",
     )
-    if stored != "MAVEN\t1.21.1-2.0-ci\t1.21.1\t32\t32":
+    if stored != f"{artifact_id}\t1.21.1-2.0-ci\t1.21.1\t32\t32":
         raise AssertionError(f"Unexpected stored Maven version: {stored}")
     bootstrap = request_json(f"{base_url}/api/modpack/ci-example-pack/1.0/bootstrap?cid=ci-client-id-not-a-secret")
     download = next(package["download"] for package in bootstrap["packages"] if package["name"] == mod_slug)
@@ -1558,8 +1562,8 @@ def link(suffix, payload=None, status=200, provider='modrinth'):
 
 with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
     assert link('', {'project_id': 'PROJECT'})['side'] == 'CLIENT'
-    link('', {}, status=409, provider='maven')
-    link('', status=409, provider='maven')
+    link('', {}, status=422, provider='maven')
+    link('', status=422, provider='maven')
     old_link = link('/version/old', {'version_id': 'RELEASE'})
     assert old_link['integration_version_id'] == 'RELEASE' and old_link['jar_created']
     assert old_link['jarmd5'] == jar_md5 and old_link['jarfilesize'] == len(jar)
@@ -1603,6 +1607,55 @@ def verify_tracking(provider):
         cur.execute('SELECT provider FROM modversion_download_sources WHERE modversion_id = %s', (local_id,))
         assert not cur.fetchall()
 
+repository = MavenRepository.new('CI link', 'https://example.invalid/maven/')
+headers = {'Authorization': 'Bearer ' + sys.argv[1]}
+def library(path):
+    response = client.get('/api/mod/ci-link/' + path, headers=headers)
+    assert response.status_code == 200, response.data
+    return response.json
+
+# Two Maven coordinates override only their Minecraft versions. Keep the
+# installed Modrinth release and its original build/download metadata.
+responses['/project/PROJECT/version'] = [
+    dict(release, id='ALTERNATE', version_number='2', game_versions=['1.21.1', '1.7.10', '1.12.2'],
+         files=[dict(release['files'][0], url=url.replace('RELEASE', 'ALTERNATE'))])
+]
+def attach(artifact, game, status=200):
+    return link('', dict(repository_id=repository.id, group_id='test.group', artifact_id=artifact,
+                         redistribution_confirmed=True, version_mode='FIXED', fixed_minecraft=game),
+                status=status, provider='maven')
+
+with patch.object(MavenMetadataClient, 'versions', return_value=['1.2', '1.3']), \
+     patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
+    first = attach('first', '1.21.1')['artifact']['id']
+    second = attach('second', '1.7.10')['artifact']['id']
+    attach('overlap', '1.7.10', 409)
+    info = library('integration')
+    assert info['mod']['integration_provider'] == 'MODRINTH' and info['mod']['maven_artifact_ids'] == [first, second], info
+    installed = next(v for v in info['versions'] if v['id'] == local_id)
+    assert installed['integration_provider'] == 'MODRINTH' and installed['integration_project_id'] == 'PROJECT', installed
+    versions = library('integration-versions')['versions']
+    assert sorted((v['provider'], v['project_id'], v['minecraft']) for v in versions) == sorted([
+        ('MAVEN', str(first), ['1.21.1']), ('MAVEN', str(first), ['1.21.1']),
+        ('MAVEN', str(second), ['1.7.10']), ('MAVEN', str(second), ['1.7.10']),
+        ('MODRINTH', 'PROJECT', ['1.12.2'])
+    ]), versions
+    attached = [v for v in Build.get_by_id(1).get_modversions_api(include_download_overrides=True) if v.id == local_id]
+    assert len(attached) == 1 and attached[0].archive_jar_path == 'local-name.jar', attached
+    link('/version/copy', {'upstream_version': '1.2'}, 422, 'maven')
+    with patch('api_write.md5_repo_url', None), patch.object(MavenMetadataClient, 'checksums', return_value=hashes):
+        link('/version/copy', {'upstream_version': '1.2', 'maven_artifact_id': first}, provider='maven')
+    stored = library('copy/integration')['version']
+    assert stored['integration_provider'] == 'MAVEN' and stored['integration_project_id'] == str(first), stored
+    link('/version/copy?maven_artifact_id=' + str(second), status=409, provider='maven')
+    link('', status=422, provider='maven')
+    link('?maven_artifact_id=' + str(second), provider='maven')
+    assert library('copy/integration')['version']['integration_version_id'] == stored['integration_version_id']
+    link('?maven_artifact_id=' + str(first), provider='maven')
+    detached = library('copy/integration')['version']
+    assert not (detached['integration_version_id'] or detached['integration_provider'] or detached['integration_project_id']), detached
+    assert library('old/integration')['version']['integration_version_id'] == 'RELEASE'
+
 release['files'][0]['hashes'] = dict(hashes, sha512='0'*128)
 with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
     link('/version/old', {'version_id': 'RELEASE'}, 422)
@@ -1613,7 +1666,6 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     verify_tracking(None)
     assert link('')['integration_provider'] is None
 
-repository = MavenRepository.new('CI link', 'https://example.invalid/maven/')
 with patch.object(MavenMetadataClient, 'versions', return_value=['1.2', '1.3']):
     catalog = link('', dict(repository_id=repository.id, group_id='test.group',
                            artifact_id='different-name', redistribution_confirmed=True,
@@ -1634,6 +1686,10 @@ with patch.object(MavenMetadataClient, 'checksums', return_value={'sha256': '0'*
     payload = {'upstream_version': '1.3'}
     link('/version/old', payload, 422, 'maven')
     assert link('/version/old', dict(payload, force=True), provider='maven')['tracking_only']
+    verify_tracking('MAVEN')
+with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]):
+    assert link('', {'project_id': 'PROJECT'})['maven_artifact_ids'] == [artifact['id']]
+    assert link('')['integration_provider'] == 'MAVEN'
     verify_tracking('MAVEN')
 assert link('', provider='maven')['integration_provider'] is None
 assert not MavenArtifact.get(artifact['id']) and not MavenVersion.get_all(artifact['id'])
@@ -1940,10 +1996,12 @@ with transaction() as cur:
     cur.execute('''INSERT INTO maven_artifacts (repository_id, group_id, artifact_id, slug, title, solderpy_loader_direct)
                    VALUES (%s, 'ci', 'test', 'ci-maven', 'CI Maven', 1)''', (cur.lastrowid,))
     artifact_id = cur.lastrowid
+    cur.execute('''INSERT INTO maven_versions (maven_artifact_id, upstream_version, integration_version_id)
+                   VALUES (%s, '1.2', 'external')''', (artifact_id,))
     for slug, provider in [('ci-maven', 'MAVEN'), ('ci-modrinth', 'MODRINTH'), ('ci-verified', 'MODRINTH')]:
         project = str(artifact_id) if provider == 'MAVEN' else slug
         cur.execute("INSERT INTO mods (name, integration_provider, integration_project_id) VALUES (%s, %s, %s)",
-                    (slug, provider, project))
+                    (slug, 'MODRINTH', slug))
         mod_id = cur.lastrowid
         if provider == 'MAVEN':
             cur.execute("UPDATE maven_artifacts SET mod_id = %s WHERE id = %s", (mod_id, artifact_id))
@@ -1966,7 +2024,7 @@ for rows in (bootstrap, exported, DistributionExport.load_packages(build_id)):
     maven, modrinth, verified = rows
     assert verified.integration_version_id == 'external' and verified.download_source_url
     for local in (maven, modrinth):
-        assert not (local.integration_project_id or local.integration_provider or local.integration_version_id)
+        assert not (local.integration_project_id or local.integration_provider or local.integration_version_id), local
         assert not local.download_source_url
 assert exported[1].tracking_modrinth_project_id == 'ci-modrinth'
 for local in bootstrap[:2]:
@@ -2731,6 +2789,17 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
         if migrate:
             migrate_technic_schema(image, network)
             verify_technic_migration(database_container)
+            # Reproduce the single-artifact schema on an upgraded installation.
+            mysql(database_container, """
+                ALTER TABLE maven_artifacts DROP INDEX idx_maven_artifact_mod,
+                  ADD UNIQUE INDEX uq_maven_artifact_mod (mod_id);
+                INSERT INTO maven_repositories (id, name, base_url)
+                  VALUES (74, 'Legacy', 'https://example.invalid/legacy/');
+                INSERT INTO mods (id, name, modtype, integration_provider, integration_project_id)
+                  VALUES (740, 'legacy-maven', 'MOD', 'MAVEN', '74');
+                INSERT INTO maven_artifacts (id, mod_id, repository_id, group_id, artifact_id, slug, title)
+                  VALUES (74, 740, 74, 'example', 'LegacyMod', 'legacy-maven', 'Legacy Mod');
+            """)
 
         if fixture is not None:
             seed_dependency_scenario(database_container)
@@ -2785,6 +2854,20 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
         ).strip()
         base_url = f"http://127.0.0.1:{port_mapping.rsplit(':', 1)[1]}"
         wait_for_application(application_container, f"{base_url}/health")
+        if migrate:
+            legacy = mysql(database_container, """
+                SELECT a.id FROM mods m JOIN maven_artifacts a ON a.mod_id = m.id
+                WHERE m.id = 740 AND m.integration_provider IS NULL AND m.integration_project_id IS NULL;
+                SELECT GROUP_CONCAT(DISTINCT NON_UNIQUE) FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'maven_artifacts' AND COLUMN_NAME = 'mod_id';
+            """)
+            if legacy.splitlines() != ["74", "1"]:
+                raise AssertionError(f"Legacy Maven association or index was not upgraded: {legacy}")
+            mysql(database_container, """
+                DELETE FROM maven_artifacts WHERE id = 74;
+                DELETE FROM mods WHERE id = 740;
+                DELETE FROM maven_repositories WHERE id = 74;
+            """)
         if fixture is not None and fixture.name == "solderpy.sql":
             existing_url = mysql(database_container, "SELECT jar_url FROM modversion_download_overrides "
                                  "WHERE modversion_id = 987654 AND installed_jar_filename IS NULL;")

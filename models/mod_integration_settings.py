@@ -9,7 +9,7 @@ import json
 SETTINGS_COLUMNS = """
     settings.dependency_overrides,
     CASE WHEN settings.mod_id IS NOT NULL THEN settings.installed_jar_filename
-         WHEN mods.integration_provider IN ('MODRINTH', 'MAVEN') THEN (
+         WHEN mods.integration_provider = 'MODRINTH' OR mod_sources.artifact_id IS NOT NULL THEN (
              SELECT overrides.installed_jar_filename
                FROM modversions AS v
                LEFT JOIN modversion_download_overrides AS overrides ON overrides.modversion_id = v.id
@@ -44,8 +44,26 @@ class ModIntegrationSettings:
             (mod.id,),
         )
         row = cur.fetchone()
+        if row and mod.integration_provider == "MAVEN":
+            if row["name"] == mod.name and row["integration_provider"] in (None, "MODRINTH"):
+                cur.execute(
+                    "SELECT id FROM maven_artifacts WHERE mod_id = %s AND id = %s FOR UPDATE",
+                    (mod.id, mod.integration_project_id),
+                )
+                if cur.fetchone():
+                    return
+            raise IntegrationChangedError("The Maven artifact changed during the import. Try again.")
         if not row or any(row[key] != getattr(mod, key) for key in row):
             raise IntegrationChangedError("The mod or its integration changed during the import. Try again.")
+        if mod.integration_provider == "MODRINTH" and hasattr(mod, "maven_artifact_ids"):
+            # A newly attached artifact may have claimed this Minecraft
+            # version while the Modrinth release was being downloaded.
+            cur.execute(
+                "SELECT id FROM maven_artifacts WHERE mod_id = %s ORDER BY id FOR UPDATE",
+                (mod.id,),
+            )
+            if tuple(item["id"] for item in cur.fetchall()) != tuple(mod.maven_artifact_ids):
+                raise IntegrationChangedError("The mod's Maven sources changed during the import. Try again.")
 
     def save(self, cur, mod_id):
         # A saved NULL is an explicit reset. Removing the row would revive

@@ -1,3 +1,4 @@
+from copy import copy
 import datetime
 import hashlib
 import hmac
@@ -8,10 +9,14 @@ from mysql.connector import IntegrityError, errorcode
 from werkzeug.utils import secure_filename
 
 from .database import Database, transaction
-from .maven import MAVEN, MavenArtifact
+from .maven import MAVEN, MavenArtifact, MavenConflict
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .mod_integration_settings import ModIntegrationSettings, SETTINGS_COLUMNS
 from .modversion import ModDeletionError, Modversion
+from .modversion_provider_id import (
+    MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, VERSION_SOURCE_COLUMNS,
+    VERSION_SOURCE_JOIN, maven_artifact_ids as parse_artifact_ids,
+)
 import zipfile
 
 
@@ -55,6 +60,7 @@ class Mod:
         integration_project_id=None,
         integration_label=None,
         integration_settings=None,
+        maven_artifact_ids=None,
     ):
         self.id = id
         self.name = name
@@ -67,6 +73,10 @@ class Mod:
         self.side = side
         self.modtype = normalize_modtype(modtype)
         self.notes = notes
+        self.maven_artifact_ids = parse_artifact_ids(maven_artifact_ids)
+        if not integration_provider and self.maven_artifact_ids:
+            integration_provider = MAVEN
+            integration_project_id = self.maven_artifact_ids[0]
         self.integration_provider = (
             str(integration_provider).upper() if integration_provider else None
         )
@@ -78,6 +88,27 @@ class Mod:
             if self.integration_provider else None
         )
         self.integration_settings = integration_settings or ModIntegrationSettings()
+
+    def for_maven(self, artifact_id):
+        """Bind an operation to an exact project without mutating the catalog entry."""
+        if not str(artifact_id).isdigit() or int(artifact_id) not in self.maven_artifact_ids:
+            raise MavenConflict("The selected Maven artifact is no longer linked to this mod.")
+        scoped = copy(self)
+        scoped.integration_provider = MAVEN
+        scoped.integration_project_id = str(int(artifact_id))
+        scoped.integration_label = "Maven"
+        return scoped
+
+    @classmethod
+    def _from_row(cls, row):
+        return cls(
+            row["id"], row["name"], row["description"], row["author"],
+            row["link"], row["created_at"], row["updated_at"], row["pretty_name"],
+            row["side"], row["modtype"], row.get("notes", row.get("note")),
+            row.get("integration_provider"), row.get("integration_project_id"),
+            row.get("integration_label"), ModIntegrationSettings.from_row(row),
+            row.get("maven_artifact_ids"),
+        )
 
     @classmethod
     def new(
@@ -116,8 +147,8 @@ class Mod:
                     side,
                     modtype,
                     notes,
-                    integration_provider,
-                    integration_project_id,
+                    None if integration_provider == MAVEN else integration_provider,
+                    None if integration_provider == MAVEN else integration_project_id,
                 ),
             )
             mod_id = cur.lastrowid
@@ -140,6 +171,7 @@ class Mod:
                 notes,
                 integration_provider,
                 integration_project_id,
+                maven_artifact_ids=(integration_project_id,) if integration_provider == MAVEN else (),
             )
         except IntegrityError as error:
             conn.rollback()
@@ -277,45 +309,31 @@ class Mod:
             return cleanup()
 
     @classmethod
-    def get_by_id(cls, id):
+    def _find(cls, where, parameters):
+        """Use internal SQL predicates only. All lookup values are bound separately."""
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                f"""SELECT mods.*, {SETTINGS_COLUMNS},
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
-                   FROM mods
-                   LEFT JOIN mod_integration_settings AS settings ON settings.mod_id = mods.id
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
-                   WHERE mods.id = %s""",  # nosec B608
-                (id,),
+                f"""SELECT mods.*, {MOD_SOURCE_COLUMNS}, {SETTINGS_COLUMNS}
+                    FROM mods {MOD_SOURCE_JOIN}
+                    LEFT JOIN mod_integration_settings AS settings ON settings.mod_id = mods.id
+                    WHERE {where}""",  # nosec B608
+                parameters,
             )
             row = cur.fetchone()
-            if row:
-                return cls(row["id"], row["name"], row["description"], row["author"], row["link"], row["created_at"], row["updated_at"], row["pretty_name"], row["side"], row["modtype"], row.get("notes", row.get("note")), row.get("integration_provider"), row.get("integration_project_id"), row.get("integration_label"), ModIntegrationSettings.from_row(row))
-            return None
+            return cls._from_row(row) if row else None
         finally:
             cur.close()
             conn.close()
 
     @classmethod
+    def get_by_id(cls, id):
+        return cls._find("mods.id = %s", (id,))
+
+    @classmethod
     def get_by_name_api(cls, name):
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        try:
-            cur.execute("SELECT * FROM mods WHERE name = %s", (name,))
-            row = cur.fetchone()
-            if row:
-                return cls(row["id"], row["name"], row["description"], row["author"], row["link"], row["created_at"], row["updated_at"], row["pretty_name"], row["side"], row["modtype"], row.get("notes", row.get("note")), row.get("integration_provider"), row.get("integration_project_id"))
-            return None
-        finally:
-            cur.close()
-            conn.close()
+        return cls._find("mods.name = %s", (name,))
 
     @classmethod
     def get_all_api(cls):
@@ -323,106 +341,70 @@ class Mod:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute("SELECT * FROM mods ORDER BY id ASC")
-            return [
-                cls(
-                    row["id"],
-                    row["name"],
-                    row["description"],
-                    row["author"],
-                    row["link"],
-                    row["created_at"],
-                    row["updated_at"],
-                    row["pretty_name"],
-                    row["side"],
-                    row["modtype"],
-                    row.get("notes", row.get("note")),
-                    row.get("integration_provider"),
-                    row.get("integration_project_id"),
-                )
-                for row in cur.fetchall()
-            ]
+            return [cls._from_row(row) for row in cur.fetchall()]
         finally:
             cur.close()
             conn.close()
 
-    @staticmethod
-    def get_all():
+    @classmethod
+    def get_all(cls):
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT mods.*,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
-                   FROM mods
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
-                   ORDER BY mods.id DESC"""
+                f"""SELECT mods.*, {MOD_SOURCE_COLUMNS}
+                    FROM mods {MOD_SOURCE_JOIN}
+                    ORDER BY mods.id DESC"""  # nosec B608
             )
-            rows = cur.fetchall()
-            if rows:
-                return [Mod(row["id"], row["name"], row["description"], row["author"], row["link"], row["created_at"], row["updated_at"], row["pretty_name"], row["side"], row["modtype"], row.get("notes", row.get("note")), row.get("integration_provider"), row.get("integration_project_id"), row.get("integration_label")) for row in rows]
-            return []
+            return [cls._from_row(row) for row in (cur.fetchall() or [])]
         finally:
             cur.close()
             conn.close()
 
     @classmethod
     def get_by_integration(cls, provider, project_id):
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        try:
-            cur.execute(
-                f"""SELECT mods.*, {SETTINGS_COLUMNS} FROM mods
-                   LEFT JOIN mod_integration_settings AS settings ON settings.mod_id = mods.id
-                   WHERE integration_provider = %s
-                     AND integration_project_id = %s""",  # nosec B608
-                (str(provider).upper(), str(project_id)),
+        provider = str(provider).upper()
+        if provider == MAVEN:
+            mod = cls._find(
+                "mods.id = (SELECT mod_id FROM maven_artifacts WHERE id = %s)",
+                (project_id,),
             )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            return cls(
-                row["id"], row["name"], row["description"], row["author"],
-                row["link"], row["created_at"], row["updated_at"],
-                row["pretty_name"], row["side"], row["modtype"],
-                row.get("notes", row.get("note")),
-                row.get("integration_provider"),
-                row.get("integration_project_id"),
-                integration_settings=ModIntegrationSettings.from_row(row),
-            )
-        finally:
-            cur.close()
-            conn.close()
+            return mod.for_maven(project_id) if mod else None
+        return cls._find(
+            "mods.integration_provider = %s AND mods.integration_project_id = %s",
+            (provider, str(project_id)),
+        )
 
     @classmethod
     def link_integration(cls, id, provider, project_id, *, side=None, expected_modtype=None):
         """Attach provider metadata without replacing a mod or its versions."""
+        provider = str(provider).upper()
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         now = datetime.datetime.now()
         try:
-            cur.execute(
-                """UPDATE mods
-                   SET integration_provider = %s,
-                       integration_project_id = %s,
-                       side = COALESCE(%s, side),
-                       updated_at = %s
-                   WHERE id = %s
-                     AND modtype = %s
-                     AND integration_provider IS NULL
-                     AND integration_project_id IS NULL""",
-                (str(provider).upper(), str(project_id), side, now, id,
-                 expected_modtype or ("CONFIG" if provider == "GITHUB" else "MOD")),
-            )
-            if cur.rowcount != 1:
-                conn.rollback()
-                return None
             if provider == MAVEN:
                 MavenArtifact.attach_mod(cur, project_id, id)
+            else:
+                cur.execute(
+                    """UPDATE mods
+                       SET integration_provider = %s,
+                           integration_project_id = %s,
+                           side = COALESCE(%s, side),
+                           updated_at = %s
+                       WHERE id = %s
+                         AND modtype = %s
+                         AND integration_provider IS NULL
+                         AND integration_project_id IS NULL
+                         AND (%s = 'MODRINTH' OR NOT EXISTS (
+                             SELECT 1 FROM maven_artifacts WHERE mod_id = mods.id
+                         ))""",
+                    (provider, str(project_id), side, now, id,
+                     expected_modtype or ("CONFIG" if provider == "GITHUB" else "MOD"), provider),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return None
             conn.commit()
         except IntegrityError as error:
             conn.rollback()
@@ -435,7 +417,8 @@ class Mod:
         finally:
             cur.close()
             conn.close()
-        return cls.get_by_id(id)
+        linked = cls.get_by_id(id)
+        return linked.for_maven(project_id) if provider == MAVEN and linked else linked
 
     @classmethod
     def unlink_integration(cls, id, provider, project_id, *, version=None):
@@ -448,19 +431,39 @@ class Mod:
                    FROM mods WHERE id = %s FOR UPDATE""", (id,),
             )
             mod = cur.fetchone()
-            if (
-                not mod or mod["integration_provider"] not in (None, provider)
-                or mod["integration_project_id"] != project_id
-            ):
+            if not mod:
                 return False
+            if provider == MAVEN:
+                if not str(project_id).isdigit():
+                    return False
+                cur.execute(
+                    "SELECT id FROM maven_artifacts WHERE mod_id = %s AND id = %s FOR UPDATE",
+                    (id, project_id),
+                )
+                if not cur.fetchone():
+                    return False
+                restriction = """EXISTS (
+                    SELECT 1 FROM maven_versions mv
+                    WHERE mv.maven_artifact_id = %s AND mv.integration_version_id = v.integration_version_id
+                )"""
+                parameters = (project_id,)
+            else:
+                if mod["integration_provider"] not in (None, provider) or mod["integration_project_id"] != project_id:
+                    return False
+                restriction = """NOT EXISTS (
+                    SELECT 1 FROM maven_artifacts a
+                    JOIN maven_versions mv ON mv.maven_artifact_id = a.id
+                    WHERE a.mod_id = v.mod_id AND mv.integration_version_id = v.integration_version_id
+                )"""
+                parameters = ()
 
             version_id = None
             if version is not None:
                 version_id = version["id"]
                 cur.execute(
-                    """SELECT version, integration_version_id FROM modversions
-                       WHERE id = %s AND mod_id = %s FOR UPDATE""",
-                    (version_id, id),
+                    f"""SELECT version, integration_version_id FROM modversions v
+                        WHERE id = %s AND mod_id = %s AND {restriction} FOR UPDATE""",  # nosec B608
+                    (version_id, id, *parameters),
                 )
                 current = cur.fetchone()
                 if not current or any(current[key] != version.get(key) for key in current):
@@ -468,36 +471,44 @@ class Mod:
 
             # A tracking-only release can have a provider ID but no verified
             # download source. Never remove manual overrides or other providers.
-            scope = (id, version_id, version_id)
+            scope = (id, version_id, version_id, *parameters)
             cur.execute(
-                """DELETE sources, ids FROM modversions AS v
+                f"""DELETE sources, ids FROM modversions AS v
                    LEFT JOIN modversion_download_sources AS sources
                        ON sources.modversion_id = v.id AND sources.provider = %s
                    LEFT JOIN modversion_provider_ids AS ids
                        ON ids.modversion_id = v.id AND ids.provider = %s
-                   WHERE v.mod_id = %s AND (%s IS NULL OR v.id = %s)""",
+                   WHERE v.mod_id = %s AND (%s IS NULL OR v.id = %s)
+                     AND {restriction}""",  # nosec B608
                 (provider, provider, *scope),
             )
-            if not mod["integration_provider"]:
+            if provider != MAVEN and not mod["integration_provider"]:
                 return True
             cur.execute(
-                """UPDATE modversions
+                f"""UPDATE modversions v
                    SET integration_version_id = NULL, updated_at = CURRENT_TIMESTAMP
                    WHERE mod_id = %s AND (%s IS NULL OR id = %s)
-                     AND integration_version_id IS NOT NULL""",
+                     AND integration_version_id IS NOT NULL AND {restriction}""",  # nosec B608
                 scope,
             )
             if version is not None:
                 return True
-            cur.execute("DELETE FROM mod_integration_settings WHERE mod_id = %s", (id,))
             if provider == MAVEN:
-                cls._delete_maven_artifact(cur, id)
+                cur.execute("DELETE FROM maven_versions WHERE maven_artifact_id = %s", (project_id,))
+                cur.execute("DELETE FROM maven_artifacts WHERE mod_id = %s AND id = %s", (id, project_id))
+            else:
+                cur.execute(
+                    """UPDATE mods
+                       SET integration_provider = NULL, integration_project_id = NULL,
+                           updated_at = CURRENT_TIMESTAMP WHERE id = %s""",
+                    (id,),
+                )
+                cur.execute("UPDATE mod_integration_settings SET dependency_overrides = NULL WHERE mod_id = %s", (id,))
             cur.execute(
-                """UPDATE mods
-                   SET integration_provider = NULL,
-                       integration_project_id = NULL,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = %s""",
+                """DELETE s FROM mod_integration_settings s
+                   JOIN mods m ON m.id = s.mod_id
+                   LEFT JOIN maven_artifacts a ON a.mod_id = m.id
+                   WHERE m.id = %s AND m.integration_provider IS NULL AND a.id IS NULL""",
                 (id,),
             )
             return True
@@ -507,11 +518,18 @@ class Mod:
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
-            cur.execute(
-                """SELECT integration_project_id FROM mods
-                   WHERE integration_provider = %s""",
-                (str(provider).upper(),),
-            )
+            provider = str(provider).upper()
+            if provider == MAVEN:
+                cur.execute(
+                    """SELECT id AS integration_project_id FROM maven_artifacts
+                       WHERE mod_id IS NOT NULL"""
+                )
+            else:
+                cur.execute(
+                    """SELECT integration_project_id FROM mods
+                       WHERE integration_provider = %s""",
+                    (provider,),
+                )
             return {
                 str(row["integration_project_id"])
                 for row in cur.fetchall()
@@ -536,9 +554,12 @@ class Mod:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT id, mod_id, version, mcversion, modloader,
-                          integration_version_id, md5, jarmd5, jarfilesize,
-                          filesize, created_at, updated_at,
+                f"""SELECT modversions.id, modversions.mod_id, modversions.version,
+                          modversions.mcversion, modversions.modloader,
+                          modversions.integration_version_id, modversions.md5,
+                          modversions.jarmd5, modversions.jarfilesize,
+                          modversions.filesize, modversions.created_at, modversions.updated_at,
+                          {VERSION_SOURCE_COLUMNS},
                           (SELECT GROUP_CONCAT(
                                       compatibility.minecraft_version
                                       ORDER BY compatibility.minecraft_version
@@ -547,8 +568,10 @@ class Mod:
                             WHERE compatibility.modversion_id = modversions.id)
                               AS minecraft_versions_csv
                    FROM modversions
-                   WHERE mod_id = %s
-                   ORDER BY id DESC""",
+                   JOIN mods ON mods.id = modversions.mod_id
+                   {VERSION_SOURCE_JOIN}
+                   WHERE modversions.mod_id = %s
+                   ORDER BY modversions.id DESC""",  # nosec B608
                 (self.id,),
             )
             return [

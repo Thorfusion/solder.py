@@ -6,6 +6,10 @@ from .build import Build
 from .compatibility import primary_modloader
 from .database import Database
 from .mod_dependency import ModDependency
+from .modversion_provider_id import (
+    BUILD_CANDIDATE_FILTER, MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, STORED_RELEASE_FILTER,
+    VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN, maven_artifact_ids,
+)
 
 
 class BuildUpdateConflict(ValueError):
@@ -13,12 +17,12 @@ class BuildUpdateConflict(ValueError):
 
 
 # Keep entries without a compatible stored version visible for provider checks.
-_UPDATE_CANDIDATES_SQL = """
+_UPDATE_CANDIDATES_SQL = f"""
     SELECT build_modversion.id AS membership_id,
            current.id AS current_version_id, current.mod_id, current.version,
            current.mcversion, current.modloader, current.integration_version_id,
            mods.name, mods.pretty_name, mods.modtype,
-           mods.integration_provider, mods.integration_project_id,
+           {MOD_SOURCE_COLUMNS},
            builds.minecraft AS build_minecraft,
            COALESCE(builds.modloader, IF(builds.forge <> '', 'FORGE', NULL)) AS build_modloader,
            candidate.id AS replacement_version_id,
@@ -30,10 +34,12 @@ _UPDATE_CANDIDATES_SQL = """
     INNER JOIN modversions AS current ON build_modversion.modversion_id = current.id
     INNER JOIN mods ON current.mod_id = mods.id
     INNER JOIN builds ON build_modversion.build_id = builds.id
+    {MOD_SOURCE_JOIN}
     LEFT JOIN modversions AS candidate
            ON candidate.mod_id = current.mod_id
           AND candidate.mcversion IS NOT NULL
           AND candidate.mcversion <> ''
+          AND {BUILD_CANDIDATE_FILTER}
           AND (
                candidate.mcversion = builds.minecraft
                OR FIND_IN_SET(builds.minecraft, candidate.mcversion) > 0
@@ -170,12 +176,13 @@ class Build_modversion:
             optional_mode = int(build_row.pop("optional_mode", 0) or 0)
             packbuild = Build(**build_row)
 
+            # Only fixed source lookup clauses are interpolated. User values are bound.
             cur.execute(
-                """SELECT build_modversion.id, build_modversion.optional,
+                f"""SELECT build_modversion.id, build_modversion.optional,
                           modversions.version, modversions.id AS modverid,
                           modversions.integration_version_id,
                           mods.name, mods.pretty_name, mods.id AS modid,
-                          mods.modtype, mods.integration_provider,
+                          mods.modtype, {VERSION_SOURCE_COLUMNS},
                           EXISTS (
                               SELECT 1 FROM build_optional_group_items
                               WHERE build_optional_group_items.build_modversion_id =
@@ -186,52 +193,35 @@ class Build_modversion:
                               WHERE build_optional_group_items.build_modversion_id =
                                     build_modversion.id
                                 AND build_optional_group_items.group_id IS NOT NULL
-                          ) AS advanced_configured,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
+                          ) AS advanced_configured
                    FROM build_modversion
                    INNER JOIN modversions
                        ON build_modversion.modversion_id = modversions.id
                    INNER JOIN mods ON modversions.mod_id = mods.id
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
+                   {VERSION_SOURCE_JOIN}
                    WHERE build_modversion.build_id = %s
-                   ORDER BY mods.name""",
+                   ORDER BY mods.name""",  # nosec B608
                 (id,),
             )
             build_rows = cur.fetchall() or []
 
             cur.execute(
-                """SELECT mods.id, mods.name, mods.pretty_name, mods.modtype,
-                          mods.integration_provider,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
+                f"""SELECT mods.id, mods.name, mods.pretty_name, mods.modtype,
+                          {MOD_SOURCE_COLUMNS}
                    FROM mods
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
-                   ORDER BY mods.name"""
+                   {MOD_SOURCE_JOIN}
+                   ORDER BY mods.name"""  # nosec B608
             )
             mod_rows = cur.fetchall() or []
 
             cur.execute(
-                """SELECT modversions.id, modversions.mod_id,
+                f"""SELECT modversions.id, modversions.mod_id,
                           modversions.version, modversions.mcversion,
-                          modversions.modloader,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
+                          modversions.modloader, modversions.integration_version_id,
+                          {VERSION_SOURCE_COLUMNS}
                    FROM modversions
                    INNER JOIN mods ON modversions.mod_id = mods.id
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
+                   {VERSION_SOURCE_JOIN}
                    WHERE (
                           modversions.mcversion IS NULL
                           OR modversions.mcversion = %s
@@ -249,13 +239,16 @@ class Build_modversion:
                      AND (%s IS NULL
                           OR FIND_IN_SET(%s, modversions.modloader) > 0
                           OR modversions.modloader IS NULL)
-                   ORDER BY modversions.mod_id, modversions.id DESC""",
+                     AND {STORED_RELEASE_FILTER}
+                   ORDER BY modversions.mod_id, modversions.id DESC""",  # nosec B608
                 (
                     packbuild.minecraft,
                     packbuild.minecraft,
                     packbuild.minecraft,
                     packbuild.modloader,
                     packbuild.modloader,
+                    packbuild.minecraft,
+                    packbuild.minecraft,
                 ),
             )
             version_rows = cur.fetchall() or []
@@ -271,10 +264,24 @@ class Build_modversion:
             if version["mod_id"] not in assigned_mod_ids:
                 available_versions.append(version)
 
+        mods_by_id = {row["id"]: row for row in mod_rows}
         buildlist = []
         for build_row in build_rows:
             build_entry = dict(build_row)
-            build_entry["versions"] = versions_by_mod.get(build_entry["modid"], [])
+            mod_id = build_entry["modid"]
+            if not build_entry.get("integration_provider"):
+                source = mods_by_id.get(mod_id, {})
+                build_entry["integration_provider"] = source.get("integration_provider")
+                build_entry["integration_label"] = source.get("integration_label")
+            versions = versions_by_mod.get(mod_id, [])
+            # A previously installed Modrinth release must stay selected even
+            # when a new Maven mapping hides it from the available versions.
+            if not any(row["id"] == build_entry["modverid"] for row in versions):
+                versions = [*versions, {
+                    "id": build_entry["modverid"], "version": build_entry["version"],
+                    "integration_label": build_entry.get("integration_label"),
+                }]
+            build_entry["versions"] = versions
             buildlist.append(build_entry)
 
         available_mods = [
@@ -303,8 +310,9 @@ class Build_modversion:
                        ON build_modversion.modversion_id = modversions.id
                    INNER JOIN mods ON modversions.mod_id = mods.id
                    WHERE build_modversion.build_id = %s
-                     AND mods.integration_provider IS NOT NULL
-                     AND mods.integration_project_id IS NOT NULL
+                     AND ((mods.integration_provider <> 'MAVEN'
+                           AND mods.integration_project_id IS NOT NULL)
+                          OR EXISTS (SELECT 1 FROM maven_artifacts WHERE mod_id = mods.id))
                    ORDER BY mods.name""",
                 (build_id,),
             )
@@ -336,6 +344,7 @@ class Build_modversion:
                         "modloader": row["modloader"],
                         "integration_provider": row["integration_provider"],
                         "integration_project_id": row["integration_project_id"],
+                        "maven_artifact_ids": maven_artifact_ids(row.get("maven_artifact_ids")),
                         "integration_version_id": row["integration_version_id"],
                         "versions": [],
                     }
@@ -354,7 +363,7 @@ class Build_modversion:
 
     @staticmethod
     def update_all_compatible(
-        build_id, preferred_versions=None, *, expected_versions=None, resolve_dependencies=True
+        build_id, preferred_versions=None, *, expected_versions=None, resolve_dependencies=True, skip_mods=()
     ):
         """Use newest compatible versions or apply only an exact set of checked changes."""
         preferred_versions = preferred_versions or {}
@@ -378,7 +387,7 @@ class Build_modversion:
                 membership_id = row["membership_id"]
                 mod_id = row["mod_id"]
                 replacement_id = row["replacement_version_id"]
-                if replacement_id is None:
+                if replacement_id is None or mod_id in skip_mods:
                     continue
                 preferred = preferred_versions.get(mod_id) == replacement_id
                 if expected_versions is not None:

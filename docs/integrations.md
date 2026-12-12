@@ -48,8 +48,8 @@ Their already imported versions can still be rehashed, added to builds, or
 deleted like other Solder versions.
 
 When the local slug differs, open the existing `MOD` entry and use **Link
-Modrinth**. Enter a Modrinth project URL, slug, or project ID. A slug already
-linked to Maven or another Modrinth project cannot be reassigned during import.
+Modrinth**. Enter a Modrinth project URL, slug, or project ID. Each mod can
+link to one Modrinth project alongside its Maven artifacts.
 
 Both automatic and manual linking set **Side** from Modrinth's client and
 server support. All other local metadata, versions, dependencies, repository
@@ -165,10 +165,21 @@ change the proposed slug. The default slug uses the mod name. Select
 **Append repository name to slug** to use `<mod name>-<repository name>`.
 The repository badge appears with either choice.
 
-If the slug matches a manual `MOD`, solder.py links that entry to Maven and
-keeps its metadata, versions, files, and builds. Linking an existing mod
-requires `mods_manage`. An entry already managed by another provider cannot
-be claimed. Existing slugs stay unchanged.
+### Using Maven and Modrinth together
+
+Open an existing `MOD` and choose **Link Maven artifact**. You can also add
+an artifact from **Maven** using the same slug. Both paths require
+`mods_manage` for an existing mod and keep its slug, files, and builds.
+
+For example, map one artifact to `1.7.10` and another to `1.12.2`. Version
+lists and update checks use Maven for those two Minecraft versions and
+Modrinth for the rest. A Modrinth release that supports several Minecraft
+versions remains available for the uncovered ones.
+
+Only one Maven artifact can cover each Minecraft version. A fixed rule
+reserves that version even if no release matches the build's loader.
+Disconnecting an artifact keeps local files and makes the corresponding
+Modrinth releases available again. Existing builds keep their selected files.
 
 Standard `.sha512`, `.sha256`, `.sha1`, and `.md5` sidecars are checked in that
 order. When the repository publishes no sidecar, solder.py still streams the
@@ -314,9 +325,9 @@ requires `provider: "maven"`, a `repository` object containing `name` and
 
 Use `FIXED` with `version`, or `MANUAL` when releases will be mapped later.
 Set `"append_repository_to_slug": true` on a Maven entry to include the
-repository name in its generated slug. Exported Maven entries preserve their
-exact `solder_slug`. This takes priority over slug generation even if the
-display name changes. Remove it to generate a new slug on import.
+repository name in its generated slug. To link multiple sources, give the
+Modrinth entry and each Maven entry the same `solder_slug`. Export preserves
+this slug so a later import keeps the sources together.
 Both provider types accept reviewed `name`, `description`, `author`, `link`,
 and `side` (`BOTH`, `CLIENT`, or `SERVER`) for new mods. When a manual mod
 matches a Modrinth slug, the manifest's `side` takes precedence over the

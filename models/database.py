@@ -381,7 +381,7 @@ class Database:
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         UNIQUE KEY uq_maven_artifact_coordinates
             (repository_id, group_id, artifact_id, classifier, extension),
-        UNIQUE KEY uq_maven_artifact_mod (mod_id),
+        INDEX idx_maven_artifact_mod (mod_id),
         INDEX idx_maven_artifacts_repository (repository_id)
     )""" + TABLE_OPTIONS
 
@@ -850,6 +850,39 @@ class Database:
             )
 
     @staticmethod
+    def repair_maven_associations(cur) -> None:
+        """Keep every Maven association on its artifact, independent of Modrinth."""
+        cur.execute(
+            """SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS
+               WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'maven_artifacts'
+                 AND INDEX_NAME IN ('uq_maven_artifact_mod', 'idx_maven_artifact_mod')""",
+            (db_name,),
+        )
+        indexes = {name for (name,) in cur.fetchall()}
+        if "idx_maven_artifact_mod" not in indexes:
+            cur.execute("ALTER TABLE maven_artifacts ADD INDEX idx_maven_artifact_mod (mod_id)")
+        if "uq_maven_artifact_mod" in indexes:
+            cur.execute("ALTER TABLE maven_artifacts DROP INDEX uq_maven_artifact_mod")
+
+        # Restore a missing back-reference only when both the recorded ID and
+        # case-sensitive slug agree. Never move an artifact from another mod.
+        cur.execute(
+            """UPDATE maven_artifacts a
+               JOIN mods m ON CAST(m.integration_project_id AS BINARY) = CAST(a.id AS BINARY)
+               LEFT JOIN maven_artifacts other ON other.mod_id = m.id
+               SET a.mod_id = m.id
+               WHERE m.integration_provider = 'MAVEN' AND m.modtype = 'MOD'
+                 AND a.mod_id IS NULL AND other.id IS NULL
+                 AND CAST(m.name AS BINARY) = CAST(a.slug AS BINARY)"""
+        )
+        cur.execute(
+            """UPDATE mods m JOIN maven_artifacts a ON a.mod_id = m.id
+                 AND CAST(m.integration_project_id AS BINARY) = CAST(a.id AS BINARY)
+               SET m.integration_provider = NULL, m.integration_project_id = NULL
+               WHERE m.integration_provider = 'MAVEN'"""
+        )
+
+    @staticmethod
     def expand_mod_descriptions(cur) -> None:
         """Match Technic's TEXT descriptions without narrowing existing text columns."""
         cur.execute(
@@ -1304,6 +1337,7 @@ class Database:
 
             Database.migrate_legacy_mod_notes(cur)
             Database.migrate_bootstrap_modtype(cur)
+            Database.repair_maven_associations(cur)
             Database.expand_mod_descriptions(cur)
             Database.expand_modversion_compatibility(cur)
             Database.migrate_jar_hash_mod_types(cur)
@@ -1366,6 +1400,7 @@ class Database:
 
             Database.migrate_legacy_mod_notes(cur)
             Database.migrate_bootstrap_modtype(cur)
+            Database.repair_maven_associations(cur)
             Database.expand_mod_descriptions(cur)
             Database.expand_modversion_compatibility(cur)
             Database.migrate_jar_hash_mod_types(cur)

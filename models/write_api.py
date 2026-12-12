@@ -12,7 +12,10 @@ from .mod_bootstrap_settings import ModBootstrapSettings
 from .mod_integration_settings import SETTINGS_COLUMNS
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
 from .modversion import Modversion
-from .modversion_provider_id import ModversionProviderId, TRACKING_LINK_JOIN
+from .modversion_provider_id import (
+    MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, TRACKING_LINK_JOIN, TRACKING_ONLY_JOIN,
+    VERSION_PROVIDER, VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN, ModversionProviderId, maven_artifact_ids,
+)
 
 
 _WRITABLE_FIELDS = {
@@ -38,24 +41,27 @@ _WRITABLE_FIELDS = {
     "clients": {"name", "uuid"},
 }
 
-_MOD_WITH_BOOTSTRAP_SQL = f"""SELECT mods.*, {SETTINGS_COLUMNS},
+_MOD_WITH_BOOTSTRAP_SQL = f"""SELECT mods.*, {MOD_SOURCE_COLUMNS}, {SETTINGS_COLUMNS},
           COALESCE(
               mod_bootstrap_settings.enforce,
               1
           ) AS enforce
    FROM mods
+   {MOD_SOURCE_JOIN}
    LEFT JOIN mod_integration_settings AS settings ON settings.mod_id = mods.id
    LEFT JOIN mod_bootstrap_settings
        ON mod_bootstrap_settings.mod_id = mods.id"""
 
-_MODVERSION_COLUMNS = """modversions.*,
+_MODVERSION_COLUMNS = f"""modversions.*, {VERSION_SOURCE_COLUMNS},
           modversion_download_overrides.jar_url AS jar_url_override,
           modversion_download_overrides.installed_jar_filename,
           (SELECT GROUP_CONCAT(compatibility.minecraft_version
                                ORDER BY compatibility.minecraft_version SEPARATOR ',')
              FROM modversion_minecraft_versions compatibility
             WHERE compatibility.modversion_id = modversions.id) AS minecraft_versions_csv"""
-_MODVERSION_FROM = """ FROM modversions
+_MODVERSION_FROM = f""" FROM modversions
+   INNER JOIN mods ON mods.id = modversions.mod_id
+   {VERSION_SOURCE_JOIN}
    LEFT JOIN modversion_download_overrides
        ON modversion_download_overrides.modversion_id = modversions.id"""
 _MODVERSION_SQL = "SELECT " + _MODVERSION_COLUMNS + _MODVERSION_FROM
@@ -68,6 +74,12 @@ class WriteApiProblem(ValueError):
 
 
 class WriteApiStore:
+    @staticmethod
+    def _mod_row(row):
+        if row:
+            row["maven_artifact_ids"] = maven_artifact_ids(row.get("maven_artifact_ids"))
+        return row
+
     @staticmethod
     def _one(query, parameters=()):
         conn = Database.get_connection()
@@ -101,10 +113,10 @@ class WriteApiStore:
 
     @classmethod
     def get_mod(cls, slug):
-        return cls._one(
+        return cls._mod_row(cls._one(
             _MOD_WITH_BOOTSTRAP_SQL + " WHERE mods.name = %s",
             (slug,),
-        )
+        ))
 
     @classmethod
     def get_modversion(cls, mod_id, version):
@@ -122,11 +134,10 @@ class WriteApiStore:
                        source.filename AS source_filename, source.md5 AS source_md5,
                        source.sha1 AS source_sha1, source.sha512 AS source_sha512
                     {_MODVERSION_FROM}
-                    INNER JOIN mods ON mods.id = modversions.mod_id
-                    {TRACKING_LINK_JOIN}
+                    {TRACKING_ONLY_JOIN}
                     LEFT JOIN modversion_download_sources AS source
                       ON source.modversion_id = modversions.id
-                     AND source.provider = mods.integration_provider
+                     AND source.provider = {VERSION_PROVIDER}
                      AND tracking_link.modversion_id IS NULL
                     WHERE modversions.mod_id = %s"""  # nosec B608
         params = [mod_id]
@@ -574,7 +585,7 @@ class WriteApiStore:
                     _MOD_WITH_BOOTSTRAP_SQL + " WHERE mods.id = %s",
                     (mod_id,),
                 )
-                return cur.fetchone()
+                return cls._mod_row(cur.fetchone())
         except IntegrityError as error:
             cls._duplicate(error, "A mod with that slug already exists.")
 
@@ -604,7 +615,7 @@ class WriteApiStore:
                     _MOD_WITH_BOOTSTRAP_SQL + " WHERE mods.id = %s",
                     (mod["id"],),
                 )
-                return cur.fetchone()
+                return cls._mod_row(cur.fetchone())
         except IntegrityError as error:
             cls._duplicate(error, "A mod with that slug already exists.")
 
@@ -788,7 +799,7 @@ class WriteApiStore:
                 )
             cur.execute(
                 f"""SELECT modversions.jarmd5,
-                          (mods.integration_provider IN ('MODRINTH', 'MAVEN')
+                          ({VERSION_PROVIDER} IN ('MODRINTH', 'MAVEN')
                            AND modversions.integration_version_id IS NOT NULL
                            AND tracking_link.modversion_id IS NULL) AS verified_release,
                           modversion_download_overrides.jar_url
@@ -854,10 +865,21 @@ class WriteApiStore:
     ):
         """Commit the release, local JAR metadata and its delivery policy together."""
         with _transaction() as cur:
-            cur.execute(
-                """SELECT name, modtype, integration_provider, integration_project_id
-                   FROM mods WHERE id = %s FOR UPDATE""", (mod["id"],),
-            )
+            if mod.get("integration_provider") == "MAVEN":
+                cur.execute(
+                    """SELECT mods.name, mods.modtype, 'MAVEN' AS integration_provider,
+                              CAST(a.id AS CHAR) AS integration_project_id
+                       FROM mods JOIN maven_artifacts a ON a.mod_id = mods.id
+                       JOIN maven_versions mv ON mv.maven_artifact_id = a.id
+                       WHERE mods.id = %s AND a.id = %s AND mv.integration_version_id = %s
+                       FOR UPDATE""",
+                    (mod["id"], mod["integration_project_id"], release_id),
+                )
+            else:
+                cur.execute(
+                    """SELECT name, modtype, integration_provider, integration_project_id
+                       FROM mods WHERE id = %s FOR UPDATE""", (mod["id"],),
+                )
             parent = cur.fetchone()
             current = cls._version_by_id(cur, version["id"], lock=True)
             if not parent or not current:

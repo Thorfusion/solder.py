@@ -1866,8 +1866,8 @@ class PlatformPackExport:
                 or (not launcher_handles_filenames and getattr(package, "installed_jar_filename", None))
             )
         }
-        # A global sync mapping would otherwise insert the latest release
-        # alongside a forced local version whose native link is suppressed.
+        # Global sync must not insert a second Modrinth copy alongside a
+        # selected Maven release or a local release linked only for tracking.
         loader_projects.update(
             project_id for package in packages
             if (project_id := getattr(package, "tracking_modrinth_project_id", None))

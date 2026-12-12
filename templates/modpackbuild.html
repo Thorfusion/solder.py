@@ -28,7 +28,7 @@
                 <td class="tablewidth20">
                     <select class="form-select" name="selmodver_{{combo.modid}}" id="selmodver_{{combo.modid}}" {%if combo.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=combo.modid)}}" onfocus="loadintegrationversions(this.id, this.dataset.integrationUrl);"{%endif%} onchange="submitoptionpress('selmodver_oldver', '{{combo.modverid}}', 'selmodver_ver', 'selmodver_{{combo.modid}}', 'selmodver_submit');">
                         {%for modlist in combo.versions%}
-                        <option {%if combo.version==modlist.version %} selected="selected" {%endif%} value="{{modlist.id}}">{{modlist.version}}{%if modlist.modloader %} ({{modlist.modloader}}){%endif%}{%if modlist.integration_label%} [{{modlist.integration_label}}]{%endif%}</option>
+                        <option {%if combo.modverid==modlist.id %} selected="selected" {%endif%} value="{{modlist.id}}">{{modlist.version}}{%if modlist.modloader %} ({{modlist.modloader}}){%endif%}{%if modlist.integration_label%} [{{modlist.integration_label}}]{%endif%}</option>
                         {%endfor%}
                     </select>
                 </td>

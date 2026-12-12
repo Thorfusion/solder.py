@@ -333,6 +333,7 @@ def _mod_json(row):
     )
     result = {field: row.get(field) for field in fields}
     result["type"] = result["modtype"]
+    result["maven_artifact_ids"] = list(row.get("maven_artifact_ids") or ())
     result["enforce"] = bool(row.get("enforce", True))
     result["dependencies"] = ModDependency.get_by_mod_api(row["id"])
     return result
@@ -342,7 +343,8 @@ def _modversion_json(row):
     fields = (
         "id", "mod_id", "version", "mcversion", "modloader", "md5", "jarmd5",
         "jarfilesize", "jar_url_override", "installed_jar_filename", "filesize",
-        "integration_version_id", "created_at", "updated_at",
+        "integration_provider", "integration_project_id", "integration_version_id",
+        "created_at", "updated_at",
     )
     result = {field: row.get(field) for field in fields}
     result["minecraft_versions"] = list(
@@ -1046,8 +1048,8 @@ def create_maven_artifact():
 def link_maven_mod(slug):
     _permission("mods_manage")
     mod = _mod(slug)
-    if mod.get("integration_provider") or mod.get("integration_project_id"):
-        raise ApiRequestProblem("This mod already belongs to an integration.", 409)
+    if mod.get("integration_provider") not in (None, MODRINTH, MAVEN):
+        raise ApiRequestProblem("This mod cannot be linked to Maven.", 409)
     if mod.get("modtype") != "MOD":
         raise ApiRequestProblem("Only MOD entries can be linked to Maven.")
     return _create_maven_artifact(_payload(), mod=mod)
@@ -1280,6 +1282,7 @@ def list_library_versions(slug):
     return _response({
         "integration_provider": mod.integration_provider,
         "integration_project_id": mod.integration_project_id,
+        "maven_artifact_ids": list(getattr(mod, "maven_artifact_ids", ())),
         "versions": [
             dict(release.management_json(), integration_version_id=release.version_id,
                  hashes=release.hashes) for release in releases
@@ -1485,7 +1488,7 @@ def link_modrinth_mod(slug):
     _permission("mods_manage")
     reference = _string(_payload(), "project_id", required=True)
     mod = _mod(slug)
-    if mod.get("integration_provider") or mod.get("integration_project_id"):
+    if mod.get("integration_provider") not in (None, MAVEN):
         if mod.get("integration_provider") == MODRINTH:
             provider = provider_for_user(MODRINTH, g.write_principal.user_id)
             project_id = provider.project_reference(reference)
@@ -1498,6 +1501,28 @@ def link_modrinth_mod(slug):
         Mod.get_by_id(mod["id"]), MODRINTH, reference, g.write_principal.user_id
     )
     return _written(_mod_json(_mod(slug)))
+
+
+def _maven_target(mod, data, *, current=None):
+    """Scope a version link or disconnect to one attached Maven artifact."""
+    ids = mod.get("maven_artifact_ids") or ()
+    if not ids and mod.get("integration_provider") == MAVEN:
+        # A legacy mod may still expose only its single Maven project.
+        project = str(mod.get("integration_project_id") or "")
+        ids = (int(project),) if project.isdigit() else ()
+    if not ids:
+        raise ApiRequestProblem("Link this MOD to a Maven artifact first.")
+    target = _integer(data, "maven_artifact_id", minimum=1)
+    if target is _MISSING:
+        if current and current.get("integration_provider") == MAVEN:
+            target = int(current["integration_project_id"])
+        elif len(ids) == 1:
+            target = ids[0]
+        else:
+            _validation("maven_artifact_id", "Select one of the mod's linked Maven artifacts.")
+    if target not in ids:
+        _validation("maven_artifact_id", "This Maven artifact is not linked to the selected mod.")
+    return dict(mod, integration_provider=MAVEN, integration_project_id=str(target))
 
 
 def _link_version_id(provider, mod, data, force):
@@ -1532,6 +1557,8 @@ def link_provider_version(provider, slug, version):
     force = _boolean(data, "force", default=False)
     mod = _mod(slug)
     provider = provider.upper()
+    if provider == MAVEN:
+        mod = _maven_target(mod, data)
     if (
         mod.get("integration_provider") != provider
         or not mod.get("integration_project_id")
@@ -1591,9 +1618,18 @@ def unlink_integration(provider, slug, version=None):
     _permission("mods_manage")
     mod = _mod(slug)
     provider = provider.upper()
-    if mod.get("integration_provider") not in (None, provider):
-        raise ApiRequestProblem("This mod is linked to another provider.", 409)
     current = _modversion(mod, version) if version is not None else None
+    if provider == MAVEN:
+        if len(request.args.getlist("maven_artifact_id")) > 1:
+            _validation("maven_artifact_id", "Select exactly one Maven artifact.")
+        mod = _maven_target(mod, request.args, current=current)
+    elif mod.get("integration_provider") not in (None, provider):
+        raise ApiRequestProblem("This mod is linked to another provider.", 409)
+    if current and current.get("integration_version_id") and (
+        current.get("integration_provider", provider) != provider or
+        str(current.get("integration_project_id", mod["integration_project_id"])) != str(mod["integration_project_id"])
+    ):
+        raise ApiRequestProblem("This version belongs to another integration.", 409)
     if not Mod.unlink_integration(
         mod["id"], provider, mod.get("integration_project_id"), version=current
     ):

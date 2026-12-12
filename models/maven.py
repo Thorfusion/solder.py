@@ -12,7 +12,7 @@ from defusedxml import ElementTree
 import requests
 
 from .compatibility import normalize_modloader
-from .database import Database
+from .database import Database, transaction
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
 
@@ -408,7 +408,9 @@ class MavenArtifact:
                 owner = matches[0]
                 if solder_slug is not None and owner["name"] != solder_slug:
                     raise MavenConflict(f'The local slug does not exactly match "{solder_slug}".')
-                if owner["integration_provider"] or owner["integration_project_id"]:
+                if owner["integration_provider"] not in (None, "MODRINTH") or (
+                    not owner["integration_provider"] and owner["integration_project_id"]
+                ):
                     raise MavenConflict(f'The mod "{slug}" already belongs to another integration.')
                 if owner["modtype"] != "MOD":
                     raise MavenConflict(f'Only MOD entries can be linked to Maven. Check "{slug}".')
@@ -464,13 +466,31 @@ class MavenArtifact:
             conn.close()
 
     @classmethod
-    def get_by_mod_id(cls, mod_id):
+    def get_all_by_mod_id(cls, mod_id):
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                cls._select_sql() + " WHERE maven_artifacts.mod_id = %s",
+                cls._select_sql() + " WHERE maven_artifacts.mod_id = %s ORDER BY maven_artifacts.id",
                 (mod_id,),
+            )
+            return [cls.from_row(row) for row in (cur.fetchall() or [])]
+        finally:
+            cur.close()
+            conn.close()
+
+    @classmethod
+    def get_by_release(cls, mod_id, integration_version_id):
+        if not integration_version_id:
+            return None
+        conn = Database.get_connection()
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(
+                cls._select_sql() + """
+                    JOIN maven_versions v ON v.maven_artifact_id = maven_artifacts.id
+                    WHERE maven_artifacts.mod_id = %s AND v.integration_version_id = %s LIMIT 1""",
+                (mod_id, integration_version_id),
             )
             row = cur.fetchone()
             return cls.from_row(row) if row else None
@@ -506,8 +526,69 @@ class MavenArtifact:
             conn.close()
 
     @staticmethod
-    def attach_mod(cur, artifact_db_id, mod_id):
-        """Bind both ends in the same transaction as the mod insert or update."""
+    def _lock_mod(cur, mod_id):
+        # Serialize changes to sibling artifacts, even when both arrive via
+        # simultaneous metadata refreshes for different repositories.
+        cur.execute(
+            """SELECT id FROM mods WHERE id = %s AND modtype = 'MOD'
+                 AND ((integration_provider IS NULL AND integration_project_id IS NULL)
+                      OR integration_provider = 'MODRINTH')
+               FOR UPDATE""",
+            (mod_id,),
+        )
+        if not cur.fetchone():
+            raise MavenConflict("The selected mod can no longer be linked to Maven.")
+
+    @staticmethod
+    def _validate_coverage(cur, mod_id):
+        """An enabled Minecraft mapping can belong to only one artifact per mod."""
+        if mod_id is None:
+            return
+        cur.execute(
+            """SELECT id, version_mode, fixed_minecraft
+               FROM maven_artifacts WHERE mod_id = %s FOR UPDATE""", (mod_id,),
+        )
+        artifacts = cur.fetchall()
+        if len(artifacts) < 2:
+            return
+        owners = {}
+
+        def claim(artifact_id, minecraft):
+            if minecraft and owners.setdefault(minecraft.casefold(), artifact_id) != artifact_id:
+                raise MavenConflict(f'Another Maven artifact already covers Minecraft {minecraft}.')
+
+        for artifact in artifacts:
+            if artifact["version_mode"] == "FIXED":
+                claim(artifact["id"], artifact["fixed_minecraft"])
+        cur.execute(
+            """SELECT DISTINCT v.maven_artifact_id, v.minecraft
+               FROM maven_versions v
+               JOIN maven_artifacts a ON a.id = v.maven_artifact_id
+               WHERE a.mod_id = %s AND v.enabled = 1 AND v.minecraft IS NOT NULL
+                 AND (v.available = 1 OR v.mapping_source = 'MANUAL')
+               FOR UPDATE""", (mod_id,),
+        )
+        for row in cur.fetchall():
+            claim(row["maven_artifact_id"], row["minecraft"])
+
+    def _lock_mapping(self, cur):
+        if self.mod_id is not None:
+            self._lock_mod(cur, self.mod_id)
+        cur.execute(
+            """SELECT mod_id, version_mode, version_pattern, fixed_minecraft, modloader
+               FROM maven_artifacts WHERE id = %s FOR UPDATE""", (self.id,),
+        )
+        row = cur.fetchone()
+        if row:
+            row["version_pattern"] = row["version_pattern"] or DEFAULT_VERSION_PATTERN
+            row["modloader"] = normalize_modloader(row["modloader"])
+        if not row or any(row[key] != getattr(self, key) for key in row):
+            raise MavenConflict("The Maven artifact changed. Reload its mappings and try again.")
+
+    @classmethod
+    def attach_mod(cls, cur, artifact_db_id, mod_id):
+        """Bind an artifact in the same transaction as the mod insert or update."""
+        cls._lock_mod(cur, mod_id)
         cur.execute(
             """UPDATE maven_artifacts AS a
                INNER JOIN mods AS m ON m.id = %s AND CAST(m.name AS BINARY) = CAST(a.slug AS BINARY)
@@ -517,6 +598,7 @@ class MavenArtifact:
         )
         if cur.rowcount != 1:
             raise MavenConflict("The selected artifact or mod changed while linking.")
+        cls._validate_coverage(cur, mod_id)
 
     @staticmethod
     def delete_unlinked(artifact_db_id):
@@ -550,9 +632,11 @@ class MavenArtifact:
             version_mode, version_pattern, fixed_minecraft
         )
         modloader = normalize_modloader(modloader)
-        conn = Database.get_connection()
-        cur = conn.cursor()
-        try:
+        artifact = cls.get(artifact_db_id)
+        if artifact is None:
+            raise MavenError("The Maven artifact no longer exists.")
+        with transaction() as cur:
+            artifact._lock_mapping(cur)
             cur.execute(
                 """UPDATE maven_artifacts
                    SET version_mode = %s, version_pattern = %s,
@@ -563,18 +647,13 @@ class MavenArtifact:
                     modloader, artifact_db_id,
                 ),
             )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
-        artifact = cls.get(artifact_db_id)
-        if artifact is None:
-            raise MavenError("The Maven artifact no longer exists.")
-        MavenVersion.reapply_rule(artifact)
-        return artifact
+            changed = replace(
+                artifact, version_mode=version_mode, version_pattern=version_pattern,
+                fixed_minecraft=fixed_minecraft, modloader=modloader,
+            )
+            MavenVersion.reapply_rule(cur, changed)
+            cls._validate_coverage(cur, artifact.mod_id)
+        return changed
 
     @classmethod
     def update_solderpy_loader_direct(cls, artifact_db_id, enabled):
@@ -801,29 +880,43 @@ class MavenVersion:
                 enabled, True, order,
             )
 
+    @staticmethod
+    def covered_minecraft(artifact, versions):
+        """Include fixed and manual reservations even while a release is unavailable."""
+        covered = {
+            row.minecraft for row in versions
+            if row.minecraft and row.enabled and (row.available or row.mapping_source == "MANUAL")
+        }
+        if artifact.version_mode == "FIXED" and artifact.fixed_minecraft:
+            covered.add(artifact.fixed_minecraft)
+        return covered
+
+    @classmethod
+    def preview_versions(cls, artifact, upstream_versions):
+        """Apply sync in memory, including saved rules for temporarily missing releases."""
+        rows = {row.upstream_version: replace(row, available=False) for row in cls.get_all(artifact.id)}
+        for row in cls._rule_mappings(artifact, upstream_versions):
+            previous = rows.get(row.upstream_version)
+            if previous and previous.mapping_source == "MANUAL":
+                row = replace(previous, available=True, metadata_order=row.metadata_order)
+            elif previous:
+                row = replace(row, id=previous.id, integration_version_id=previous.integration_version_id)
+            rows[row.upstream_version] = row
+        return sorted(rows.values(), key=lambda row: (row.available, row.metadata_order, row.id or 0), reverse=True)
+
     @classmethod
     def preview_compatible(cls, artifact, upstream_versions, minecraft, modloader):
-        """Apply the sync rules in memory, including saved manual overrides."""
         modloader = normalize_modloader(modloader)
-        manual = {
-            row.upstream_version: row for row in cls.get_all(artifact.id)
-            if row.mapping_source == "MANUAL"
-        }
-        compatible = []
-        for row in cls._rule_mappings(artifact, upstream_versions):
-            if row.upstream_version in manual:
-                row = replace(manual[row.upstream_version], available=True, metadata_order=row.metadata_order)
-            if (row.enabled and row.minecraft == str(minecraft)
-                    and (not modloader or not row.modloader or row.modloader == modloader)):
-                compatible.append(row)
-        compatible.reverse()
-        return compatible
+        return [
+            row for row in cls.preview_versions(artifact, upstream_versions)
+            if row.available and row.enabled and row.minecraft == str(minecraft)
+            and (not modloader or not row.modloader or row.modloader == modloader)
+        ]
 
     @classmethod
     def sync(cls, artifact, upstream_versions):
-        conn = Database.get_connection()
-        cur = conn.cursor()
-        try:
+        with transaction() as cur:
+            artifact._lock_mapping(cur)
             cur.execute(
                 "UPDATE maven_versions SET available = 0 WHERE maven_artifact_id = %s",
                 (artifact.id,),
@@ -860,47 +953,31 @@ class MavenVersion:
                                                VALUES(mapping_source))""",
                     rows,
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
+            MavenArtifact._validate_coverage(cur, artifact.mod_id)
 
     @staticmethod
-    def reapply_rule(artifact):
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        try:
-            cur.execute(
-                """SELECT id, upstream_version FROM maven_versions
-                   WHERE maven_artifact_id = %s AND mapping_source <> 'MANUAL'""",
-                (artifact.id,),
+    def reapply_rule(cur, artifact):
+        cur.execute(
+            """SELECT id, upstream_version FROM maven_versions
+               WHERE maven_artifact_id = %s AND mapping_source <> 'MANUAL'""",
+            (artifact.id,),
+        )
+        for row in cur.fetchall() or []:
+            minecraft, mod_version = split_maven_version(
+                row["upstream_version"], artifact.version_mode,
+                artifact.version_pattern, artifact.fixed_minecraft,
             )
-            for row in cur.fetchall() or []:
-                minecraft, mod_version = split_maven_version(
-                    row["upstream_version"], artifact.version_mode,
-                    artifact.version_pattern, artifact.fixed_minecraft,
-                )
-                source = "RULE" if minecraft and mod_version else "UNMAPPED"
-                cur.execute(
-                    """UPDATE maven_versions
-                       SET minecraft = %s, mod_version = %s, modloader = %s,
-                           mapping_source = %s, enabled = %s
-                       WHERE id = %s""",
-                    (
-                        minecraft, mod_version, artifact.modloader, source,
-                        int(source == "RULE"), row["id"],
-                    ),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
+            source = "RULE" if minecraft and mod_version else "UNMAPPED"
+            cur.execute(
+                """UPDATE maven_versions
+                   SET minecraft = %s, mod_version = %s, modloader = %s,
+                       mapping_source = %s, enabled = %s
+                   WHERE id = %s""",
+                (
+                    minecraft, mod_version, artifact.modloader, source,
+                    int(source == "RULE"), row["id"],
+                ),
+            )
 
     @staticmethod
     def update_manual(mapping_id, artifact_db_id, minecraft, mod_version, modloader, enabled):
@@ -912,9 +989,11 @@ class MavenVersion:
             raise MavenError("Enabled versions need Minecraft and mod version values.")
         if len(minecraft) > 255 or len(mod_version) > 255:
             raise MavenError("The mapped version is too long.")
-        conn = Database.get_connection()
-        cur = conn.cursor()
-        try:
+        artifact = MavenArtifact.get(artifact_db_id)
+        if artifact is None:
+            raise MavenError("The Maven artifact no longer exists.")
+        with transaction() as cur:
+            artifact._lock_mapping(cur)
             cur.execute(
                 """UPDATE maven_versions
                    SET minecraft = %s, mod_version = %s, modloader = %s,
@@ -927,13 +1006,7 @@ class MavenVersion:
             )
             if cur.rowcount != 1:
                 raise MavenError("The selected Maven version no longer exists.")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cur.close()
-            conn.close()
+            MavenArtifact._validate_coverage(cur, artifact.mod_id)
 
 
 class MavenMetadataClient:

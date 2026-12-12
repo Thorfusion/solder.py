@@ -8,9 +8,14 @@
     <h2>Maven</h2>
     <p class="text-muted">Configure standard Maven coordinates. Metadata is read without downloading JARs; a JAR is downloaded and packaged only when its version is selected for a build.</p>
 
-    {%if repositories and can_create_mods%}
+    {%if repositories and (can_create_mods or target_mod)%}
+    {%if target_mod%}
+    <h4>Link Maven artifact to <a href="{{url_for('asite.modversion', id=target_mod.id)}}">{{target_mod.pretty_name or target_mod.name}}</a></h4>
+    <p>Maven replaces Modrinth offerings for the mapped Minecraft versions. The existing slug <code>{{target_mod.name}}</code> and local files are kept.</p>
+    {%else%}
     <h4>Add Maven mod</h4>
-    <form method="post" action="{{url_for('asite.maven')}}" class="row g-3 mb-4">
+    {%endif%}
+    <form method="post" action="{{url_for('asite.maven', mod_id=target_mod.id if target_mod else none)}}" class="row g-3 mb-4">
         <div class="col-md-4">
             <label for="repository_id" class="form-label">Repository</label>
             <select class="form-select" name="repository_id" id="repository_id" onchange="updatemavenslug();" required>
@@ -59,6 +64,7 @@
                 <option value="LITELOADER">LiteLoader</option><option value="VANILLA">Vanilla</option>
             </select>
         </div>
+        {%if not target_mod%}
         <div class="col-md-4">
             <label for="title" class="form-label">Mod name</label>
             <input class="form-control" name="title" id="title" oninput="updatemavenslug();" required>
@@ -70,7 +76,7 @@
                 <input class="form-check-input" type="checkbox" name="append_repository_to_slug" id="append_repository_to_slug" value="1" onchange="updatemavenslug();">
                 <label class="form-check-label" for="append_repository_to_slug">Append repository name to slug</label>
             </div>
-            <div class="form-text">A matching manual mod will be linked to Maven.</div>
+            <div class="form-text">A matching mod can have one Maven artifact per Minecraft version.</div>
         </div>
         <div class="col-md-4">
             <label for="author" class="form-label">Author</label>
@@ -91,6 +97,7 @@
                 <option value="CLIENT">Client</option><option value="SERVER">Server</option>
             </select>
         </div>
+        {%endif%}
         <div class="col-md-6 d-flex align-items-end">
             <div class="form-check mb-2">
                 <input class="form-check-input" type="checkbox" value="1" name="redistribution_confirmed" id="redistribution_confirmed" required>
@@ -103,9 +110,9 @@
                 <label class="form-check-label" for="solderpy_loader_direct">Use the Maven JAR URL in SolderPy Modpack Loader</label>
             </div>
         </div>
-        <div class="col-12"><button class="btn btn-success" type="submit" name="add_artifact" value="1">Add Maven mod</button></div>
+        <div class="col-12"><button class="btn btn-success" type="submit" name="add_artifact" value="1">{{'Link Maven artifact' if target_mod else 'Add Maven mod'}}</button></div>
     </form>
-    {%elif can_create_mods%}
+    {%elif can_create_mods or target_mod%}
     <p>Add a Maven repository before adding an artifact.</p>
     {%endif%}
 

@@ -150,9 +150,10 @@ it like a manually registered config package.
 Open **Maven**, add a repository, then configure an artifact with its group ID,
 artifact ID, optional classifier, and extension. The slug uses the mod name.
 Select **Append repository name to slug** to distinguish two mods with the
-same name. The repository badge is shown either way. A matching manual mod
-is linked in place and keeps its existing files and versions. A slug already
-owned by another integration is rejected.
+same name. The repository badge is shown either way. To keep an existing
+mod's slug and files, open the mod and choose **Link Maven artifact**.
+You can [combine Maven and Modrinth](integrations.md#using-maven-and-modrinth-together)
+by assigning different Minecraft versions to each Maven artifact.
 
 Minecraft mapping determines which upstream releases are offered:
 

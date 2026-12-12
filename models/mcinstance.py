@@ -695,8 +695,10 @@ class MCInstanceExport:
                           mods.side,
                           mods.modtype,
                           {DELIVERY_PROVIDER_COLUMNS},
-                          CASE WHEN tracking_link.provider = 'MODRINTH'
-                               THEN tracking_link.project_id END AS tracking_modrinth_project_id,
+                          CASE WHEN mods.integration_provider = 'MODRINTH'
+                                    AND (tracking_link.provider = 'MODRINTH'
+                                         OR version_artifact.id IS NOT NULL)
+                               THEN mods.integration_project_id END AS tracking_modrinth_project_id,
                           build_modversion.id AS membership_id,
                           modversions.id AS modversion_id,
                           modversions.version AS mod_version,
@@ -743,11 +745,13 @@ class MCInstanceExport:
                        ON modversion_download_sources.modversion_id =
                           modversions.id
                       AND modversion_download_sources.provider = 'MODRINTH'
+                      AND version_artifact.id IS NULL
                       AND tracking_link.modversion_id IS NULL
                    LEFT JOIN modversion_provider_ids
                        ON modversion_provider_ids.modversion_id =
                           modversions.id
                       AND modversion_provider_ids.provider = 'CURSEFORGE'
+                      AND version_artifact.id IS NULL
                    WHERE builds.id = %s
                    ORDER BY mods.name ASC, modversions.id ASC""",  # nosec B608
                 (build_id,),
