@@ -1079,8 +1079,8 @@ def exercise_maven_write_api(
         )
 
     mysql(database_container, """
-        INSERT INTO mods (name, pretty_name, modtype, side)
-        VALUES ('ci-maven-mod', 'Existing CI Mod', 'MOD', 'CLIENT');
+        INSERT INTO mods (name, pretty_name, modtype, side, description)
+        VALUES ('ci-maven-mod', 'Existing CI Mod', 'MOD', 'CLIENT', REPEAT('a', 345));
         INSERT INTO modversions (mod_id, version, md5)
         VALUES (LAST_INSERT_ID(), 'legacy', MD5('existing package'));
     """)
@@ -1093,6 +1093,7 @@ def exercise_maven_write_api(
             "artifact_id": "ci-maven-mod",
             "slug": "ignored-slug",
             "title": "CI Maven Mod",
+            "description": "b" * 345,
             "author": "CI",
             "side": "BOTH",
             "version_mode": "EMBEDDED",
@@ -1219,6 +1220,9 @@ def exercise_maven_write_api(
     status, manifest = write_request_json(endpoint, token, method="GET")
     if status != 200 or not manifest.get("mods"):
         raise AssertionError(f"Manifest export failed: {status} {manifest}")
+    entry = next(item for item in manifest["mods"] if item.get("solder_slug") == mod_slug)
+    if entry.get("description") != "a" * 345:
+        raise AssertionError("Manifest export lost the existing mod's long description")
     status, validation = write_request_json(f"{endpoint}?dry_run=true", token, payload=manifest)
     if status != 200 or not validation.get("includes_maven"):
         raise AssertionError(f"Manifest validation failed: {status} {validation}")

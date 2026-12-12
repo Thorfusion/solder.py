@@ -31,7 +31,7 @@ from .compatibility import (
     normalize_modloaders,
     version_is_compatible,
 )
-from .database import transaction
+from .database import MYSQL_TEXT_MAX_BYTES, fits_mysql_text, transaction
 from .github_config import (
     GitHubClient,
     GitHubConfigError,
@@ -1213,9 +1213,7 @@ class ModIntegration:
 
         metadata = metadata or {}
         title = str(metadata.get("name") or project.title)[:255]
-        description = str(
-            metadata.get("description") or project.description
-        )[:255]
+        description = str(metadata.get("description") or project.description)
         author = str(metadata.get("author") or project.author)[:255]
         link = str(metadata.get("link") or project.link)[:255]
         side = str(metadata.get("side") or project.side).upper()
@@ -1292,6 +1290,8 @@ class ModIntegration:
                     f'The local mod slug "{slug}" could not be linked safely.'
                 )
 
+        if not fits_mysql_text(description):
+            raise IntegrationError(f"Mod description may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.")
         try:
             mod = Mod.new(
                 slug,

@@ -16,6 +16,17 @@ db_user = getenv("DB_USER")
 db_pass = getenv("DB_PASSWORD")
 db_name = getenv("DB_DATABASE")
 
+MYSQL_TEXT_MAX_BYTES = 65_535
+
+
+def fits_mysql_text(value: str) -> bool:
+    """MySQL TEXT capacity is measured in bytes, including for utf8mb4."""
+    try:
+        return len(value.encode("utf-8")) <= MYSQL_TEXT_MAX_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
 # Unit tests import the application without a MySQL server. Never let this
 # historical test shortcut disable schema repair in a deployed container.
 DISABLE_is_setup = (
@@ -360,7 +371,7 @@ class Database:
         modloader VARCHAR(32),
         slug VARCHAR(255) NOT NULL,
         title VARCHAR(255) NOT NULL,
-        description VARCHAR(255) NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT (''),
         author VARCHAR(255),
         link VARCHAR(255),
         side ENUM('CLIENT', 'SERVER', 'BOTH') NOT NULL DEFAULT 'BOTH',
@@ -839,6 +850,22 @@ class Database:
             )
 
     @staticmethod
+    def expand_mod_descriptions(cur) -> None:
+        """Match Technic's TEXT descriptions without narrowing existing text columns."""
+        cur.execute(
+            """SELECT TABLE_NAME FROM information_schema.COLUMNS
+               WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN ('mods', 'maven_artifacts')
+                 AND COLUMN_NAME = 'description' AND DATA_TYPE = 'varchar'
+                 AND CHARACTER_MAXIMUM_LENGTH <= 255""",
+            (db_name,),
+        )
+        for (table,) in cur.fetchall():
+            if table == "mods":
+                cur.execute("ALTER TABLE mods MODIFY description TEXT DEFAULT ('')")
+            elif table == "maven_artifacts":
+                cur.execute("ALTER TABLE maven_artifacts MODIFY description TEXT NOT NULL DEFAULT ('')")
+
+    @staticmethod
     def expand_modversion_compatibility(cur) -> None:
         """Allow canonical CSV sets in modversion compatibility columns."""
         cur.execute(
@@ -1054,7 +1081,7 @@ class Database:
                         id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                         name VARCHAR(255) NOT NULL UNIQUE,
                         pretty_name VARCHAR(255) DEFAULT(''),
-                        description VARCHAR(255) DEFAULT(''),
+                        description TEXT DEFAULT (''),
                         author VARCHAR(255),
                         link VARCHAR(255),
                         notes TEXT,
@@ -1277,6 +1304,7 @@ class Database:
 
             Database.migrate_legacy_mod_notes(cur)
             Database.migrate_bootstrap_modtype(cur)
+            Database.expand_mod_descriptions(cur)
             Database.expand_modversion_compatibility(cur)
             Database.migrate_jar_hash_mod_types(cur)
 
@@ -1338,6 +1366,7 @@ class Database:
 
             Database.migrate_legacy_mod_notes(cur)
             Database.migrate_bootstrap_modtype(cur)
+            Database.expand_mod_descriptions(cur)
             Database.expand_modversion_compatibility(cur)
             Database.migrate_jar_hash_mod_types(cur)
 
