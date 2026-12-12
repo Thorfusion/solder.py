@@ -148,8 +148,11 @@ it like a manually registered config package.
 ### Maven
 
 Open **Maven**, add a repository, then configure an artifact with its group ID,
-artifact ID, optional classifier, and extension. The badge shown on the mod is
-the configured Maven repository name.
+artifact ID, optional classifier, and extension. The slug uses the mod name.
+Select **Append repository name to slug** to distinguish two mods with the
+same name. The repository badge is shown either way. A matching manual mod
+is linked in place and keeps its existing files and versions. A slug already
+owned by another integration is rejected.
 
 Minecraft mapping determines which upstream releases are offered:
 

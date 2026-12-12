@@ -130,6 +130,10 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
 | `POST` | `/api/integration/modrinth/mod` | Import `project_id` or link a matching manual slug. |
 | `PUT` | `/api/integration/modrinth/mod/{slug}` | Link an existing local mod to a Modrinth project. |
 | `PUT` | `/api/integration/modrinth/mod/{slug}/version/{version}` | Link an existing local version by Modrinth ID or JAR hash. |
+| `PUT` | `/api/integration/maven/mod/{slug}` | Configure a Maven artifact for an existing mod. |
+| `PUT` | `/api/integration/maven/mod/{slug}/version/{version}` | Link an existing local version to a Maven release. |
+| `DELETE` | `/api/integration/{provider}/mod/{slug}/version/{version}` | Unlink one release. |
+| `DELETE` | `/api/integration/{provider}/mod/{slug}` | Unlink the mod and all its releases. |
 | `GET`, `POST` | `/api/integration/maven/repository` | List or create standard Maven repository roots. |
 | `DELETE` | `/api/integration/maven/repository/{id}` | Delete a repository that has no configured artifacts. |
 | `GET`, `POST` | `/api/integration/maven/artifact` | List or create Maven-managed mods. |
@@ -145,9 +149,9 @@ verifies and packages that one release on demand before changing the build.
 
 ### Link a library you already host
 
-Both `PUT` routes require `mods_manage`. Use the local slug and version in the
-path, even when the Modrinth names differ. First link the existing `MOD` entry
-using a Modrinth project ID, slug, or HTTPS project URL.
+Linking and unlinking require `mods_manage`. Use `modrinth` or `maven` for
+`{provider}`, and use the local slug and version in the path. For Modrinth,
+link the existing `MOD` using a project ID, slug, or HTTPS project URL.
 
 ```http
 PUT /api/integration/modrinth/mod/my-omniconfig
@@ -174,19 +178,57 @@ Both modes verify the existing JAR against the project's primary release file
 and check the declared Minecraft versions and loaders. Automatic matching
 sends the JAR's SHA-512 hash to Modrinth. The files stay in your repository.
 
-solder.py checks the local ZIP against its stored MD5 and expects one JAR under
-`mods/` with no other files. If the ZIP is absent, solder.py reads it from
-`MD5_REPO_LOCATION`. With neither configured repository nor local ZIP, it can
-use a local JAR with a stored MD5. Linking saves the Modrinth version ID and
-download metadata. It leaves files, builds, and dependencies unchanged.
-It returns `422` for a mismatch and `409` for conflicting links.
+For Maven, configure the artifact and then link a local version. The existing
+mod keeps its slug and side. The response includes the artifact and its catalog.
+
+```http
+PUT /api/integration/maven/mod/my-mod
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{"repository_id":1,"group_id":"org.example","artifact_id":"ExampleMod","version_mode":"FIXED","fixed_minecraft":"1.7.10","redistribution_confirmed":true}
+```
+
+```http
+PUT /api/integration/maven/mod/my-mod/version/1.7.10-2.1
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{"upstream_version":"2.1"}
+```
+
+Select one available, enabled Maven release by `upstream_version`, numeric
+`mapping_id`, or `version_id` (the catalog's `integration_version_id`). If the
+repository publishes no checksum, solder.py compares a temporary download.
+
+Both providers check the ZIP's MD5 and expect a single JAR under `mods/`.
+If the ZIP is missing locally, solder.py reads it from `MD5_REPO_LOCATION`.
+With neither a configured repository nor a local ZIP, a local JAR with a
+stored MD5 also works. A successful link extracts any missing JAR, uploads it
+to configured S3/R2 storage and saves its MD5 and size. The response includes
+`jar_created`. The original ZIP, builds and dependencies stay unchanged.
+
+**Force a link for update checks.** A file or compatibility mismatch normally
+returns `422`. With an explicit release, add `"force":true`, for example
+`{"version_id":"2GxzUGJa","force":true}`. A mismatched release then counts
+as installed for update checks. The response reports `tracking_only:true`
+and downloads keep using your files and any manual override. This also applies
+to forced Maven links without a published checksum. Force never changes
+project ownership, bypasses local integrity checks or replaces another link.
+
+**Unlink without removing files.** Send `DELETE` to the corresponding link
+path. Removing just a version link keeps the project. Removing a Maven project
+link also deletes its artifact and catalog but keeps the shared repository.
+To change providers, unlink the old project first. Conflicting links return
+`409`.
 
 ### Maven
 
 Creating a Maven artifact requires `repository_id`, `group_id`, `artifact_id`,
-`title`, and `redistribution_confirmed: true`. The Solder slug is generated
-from the mod title followed by the configured repository name; a submitted
-`slug` is ignored for compatibility with older clients. The route also accepts
+`title`, and `redistribution_confirmed: true`. The slug comes from the title.
+Set `append_repository_to_slug: true` to append the repository name. A
+matching manual mod is linked in place. An existing provider blocks the
+import. A submitted `slug` is ignored. The route also accepts
 `classifier`, `extension` (`jar`), `author`, `description`, `link`, `side`,
 `modloader`, and one of these version mapping configurations:
 
@@ -208,8 +250,9 @@ JAR URL before the Solder fallback.
 
 Manual version updates accept `minecraft`, `mod_version`, `modloader`, and
 `enabled`. An enabled mapping requires both version strings. Maven repository
-creation requires `solder_env`; artifact creation requires `mods_create`;
-catalog refreshes and mapping changes require `mods_manage`.
+creation requires `solder_env`. Creating an artifact through `POST` requires
+`mods_create` and also `mods_manage` if the slug matches a manual mod.
+Catalog refreshes and mapping changes require `mods_manage`.
 
 ## Responses and errors
 

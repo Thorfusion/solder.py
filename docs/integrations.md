@@ -151,11 +151,15 @@ The modloader configured on an artifact is copied into rule-generated version
 mappings. Individual version rows may override it. A blank modloader is
 loader-agnostic.
 
-Maven mods use a server-generated `<mod name>-<repository name>` Solder slug.
-The form initially copies the artifact ID into the mod name, then uses the same
-slug conversion as the normal new-mod form. You can edit the mod name before
-submitting; the server regenerates and validates the final slug. Repository
-badges identify the exact configured Maven source rather than only "Maven".
+The Maven form fills the mod name from the artifact ID. Edit the name to
+change the proposed slug. The default slug uses the mod name. Select
+**Append repository name to slug** to use `<mod name>-<repository name>`.
+The repository badge appears with either choice.
+
+If the slug matches a manual `MOD`, solder.py links that entry to Maven and
+keeps its metadata, versions, files, and builds. Linking an existing mod
+requires `mods_manage`. An entry already managed by another provider cannot
+be claimed. Existing slugs stay unchanged.
 
 Standard `.sha512`, `.sha256`, `.sha1`, and `.md5` sidecars are checked in that
 order. When the repository publishes no sidecar, solder.py still streams the
@@ -298,6 +302,8 @@ requires `provider: "maven"`, a `repository` object containing `name` and
 ```
 
 Use `FIXED` with `version`, or `MANUAL` when releases will be mapped later.
+Set `"append_repository_to_slug": true` on a Maven entry to include the
+repository name in its generated slug.
 Both provider types accept reviewed `name`, `description`, `author`, `link`,
 and `side` (`BOTH`, `CLIENT`, or `SERVER`) for new mods. When a manual mod
 matches a Modrinth slug, the manifest's `side` takes precedence over the
