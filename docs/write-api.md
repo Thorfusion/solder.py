@@ -14,7 +14,7 @@ WRITE_API=True
 ```
 
 After logging into the management interface, open **Settings → API Tokens** and
-create the first token. Send it with every write request:
+create the first token. Send it on every request to these routes, including GET.
 
 ```http
 Authorization: Bearer 12|TOKEN_SECRET
@@ -111,7 +111,9 @@ for the concrete list. `modloaders` similarly provides the parsed loader list.
 Adding a build mod uses the Technic fields `mod_slug` and `mod_version` and may
 also include `optional`. Compatibility is enforced against the build's exact
 Minecraft version and modloader. Missing declared dependencies are added using
-the newest compatible local version.
+the newest compatible local version. Set `resolve_dependencies` to `false` on
+the build POST or PUT to add only the selected mod. This leaves existing build
+members and saved dependency declarations alone.
 
 Example:
 
@@ -141,11 +143,74 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
 | `POST` | `/api/integration/maven/artifact/{id}/refresh` | Refresh standard Maven metadata without downloading JARs. |
 | `PUT` | `/api/integration/maven/artifact/{id}/version/{mappingId}` | Manually map or disable one upstream version. |
 | `GET` | `/api/modpack/{slug}/{version}/mod/{modSlug}/integration-versions` | List compatible, unimported provider releases, including configured Maven artifacts. |
+| `GET` | `/api/mod/{slug}/integration` | Read the local provider, project ID, dependencies and stored versions. |
+| `GET` | `/api/mod/{slug}/{version}/integration` | Read one local version, provider release ID, ZIP and JAR hashes, available source hashes and tracking status. |
+| `GET` | `/api/mod/{slug}/integration-versions` | Fetch unimported upstream releases and available hashes. |
+| `POST` | `/api/mod/{slug}/integration-versions` | Preview or import one release without changing a build. |
+| `POST` | `/api/integration/versions/batch` | Preview or import multiple releases. |
+| `GET`, `POST` | `/api/integration/manifest` | Export or import the Modrinth and Maven project catalog. |
 | `POST` | `/api/mod/{slug}/{version}/mcil-jar` | Extract and verify a raw JAR for MCInstanceLoader. |
 
 To add or update a provider-managed mod in a build, send
 `integration_version_id` instead of `mod_version`. solder.py downloads,
 verifies and packages that one release on demand before changing the build.
+
+### Prepare releases before changing a build
+
+The library routes require `mods_manage`. Use the release ID returned by GET.
+For example, this request imports only Angelica and skips its dependencies.
+
+```http
+POST /api/mod/angelica/integration-versions
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{
+  "integration_version_id": "U9vaK5TC",
+  "minecraft": ["1.7.10"],
+  "modloader": ["FORGE"],
+  "resolve_dependencies": false
+}
+```
+
+New imports return `201`. Reusing the same release returns `200`. To preview
+the default dependency resolution, remove `resolve_dependencies` and add
+`"dry_run": true`. Review `dependencies` and `conflicts` before applying.
+A preview reads provider metadata without saving files or database changes.
+
+Use Modrinth **project IDs** from the preview to redirect a dependency to
+a compatible local fork or skip it with `null`. Overrides apply recursively.
+
+```json
+{
+  "dependency_overrides": {
+    "OriginalProjectId": "gtnh-fork",
+    "MixinProjectId": null
+  }
+}
+```
+
+Keep resolution enabled when using overrides. Unknown IDs and conflicting
+saved dependencies block the import. Replacements become saved Solder
+dependencies for the mod. Skipping a dependency does not remove a saved one.
+
+For new Maven and Modrinth imports, `"installed_jar_filename": "+unimixins.jar"`
+installs `mods/+unimixins.jar` inside the ZIP and uses that name for downloader
+exports. Repository URLs and bucket keys keep their usual names. Direct build
+imports with `integration_version_id` accept the same filename and dependency
+options. Use the library endpoint for previews.
+
+**Batch releases.** Send `{"items": [...], "dry_run": true}` with up to 250
+release objects, each including `mod_slug`. Batches default to preview. Set
+`dry_run` to `false` to apply in order. Check each entry in `results` for its
+status. A failed entry leaves earlier successful imports in place.
+
+**Project manifests.** GET returns the same JSON file as the Integrations
+page. POST that file as the request body with `?dry_run=true` to validate
+its structure, then omit the query to import. POST also requires `mods_create`.
+Maven entries require `solder_env` and `?redistribution_confirmed=true` on
+apply. This imports project definitions only. Inspect `created`, `existing`
+and `errors` before importing releases.
 
 ### Link a library you already host
 

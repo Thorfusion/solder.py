@@ -26,6 +26,14 @@ Upstream references: [Modrinth API](https://docs.modrinth.com/api/) and the
    the build. A later selection of the same provider version reuses it without
    another download.
 
+To control load order, import the Modrinth or Maven release from the mod's
+version page before adding it to a build. Set **Installed JAR filename** to a
+name such as `+unimixins.jar`. The Technic ZIP and downloader exports install
+it as `mods/+unimixins.jar`. Repository URLs and bucket keys stay unchanged.
+CurseForge exports use the selected downloader for these files because its
+native manifest cannot specify a filename. Leave the field blank for the
+default naming behavior.
+
 When the selected Modrinth version declares required dependencies, solder.py
 also imports or links those projects, materializes their compatible versions,
 and records them in the normal Solder dependency list. A dependency with an

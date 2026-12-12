@@ -1,6 +1,6 @@
 """Build MCInstanceLoader archives from Solder builds."""
 
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -98,14 +98,10 @@ class LinkJar:
         except ClientError as error:
             if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
                 raise
-            # A bucket may already have the JAR even when the local volume does not.
-            existing = client.get_object(Bucket=bucket, Key=key)
-            with closing(existing["Body"]) as body:
-                if (
-                    existing["ContentLength"] != self.size
-                    or hashlib.file_digest(body, "sha512").hexdigest() != self.hashes["sha512"]
-                ):
-                    raise MCInstanceJarError("A different JAR already exists in S3/R2.") from error
+            # Replace an existing object, but never treat its key as newly created
+            # for rollback. Reopen the stream after the conditional request.
+            with self.missing.staged_path.open("rb") as source:
+                client.put_object(Bucket=bucket, Key=key, Body=source, ContentType="application/jar")
             return
         if result.get("ETag"):
             self.rollback.callback(self._remove_remote, client, bucket, key, result["ETag"])
@@ -179,6 +175,7 @@ class MCInstancePackage:
     curseforge_project_id: str | None = None
     curseforge_file_id: str | None = None
     tracking_modrinth_project_id: str | None = None
+    installed_jar_filename: str | None = None
 
     @property
     def mod_slug(self):
@@ -705,6 +702,7 @@ class MCInstanceExport:
                           modversions.md5,
                           modversions.jarmd5,
                           modversions.modloader,
+                          modversion_download_overrides.installed_jar_filename,
                           modversion_download_sources.provider
                               AS download_source_provider,
                           modversion_download_sources.url
@@ -730,6 +728,8 @@ class MCInstanceExport:
                        ON build_modversion.modversion_id = modversions.id
                    LEFT JOIN mods ON modversions.mod_id = mods.id
                    {TRACKING_LINK_JOIN}
+                   LEFT JOIN modversion_download_overrides
+                       ON modversion_download_overrides.modversion_id = modversions.id
                    LEFT JOIN modversion_download_sources
                        ON modversion_download_sources.modversion_id =
                           modversions.id
@@ -791,6 +791,7 @@ class MCInstanceExport:
                 integration_provider=row.get("integration_provider"),
                 integration_project_id=row.get("integration_project_id"),
                 integration_version_id=row.get("integration_version_id"),
+                installed_jar_filename=row.get("installed_jar_filename"),
                 download_source_provider=row.get("download_source_provider"),
                 download_source_url=row.get("download_source_url"),
                 download_source_filename=row.get("download_source_filename"),
@@ -1002,7 +1003,7 @@ class MCInstanceExport:
         lines = [
             f"[{resource_name}]",
             "type = url",
-            f"destination = mods/{jar_name}",
+            f"destination = mods/{package.installed_jar_filename or jar_name}",
             f"url = {url}",
             f"side = {side}",
             "optional = "

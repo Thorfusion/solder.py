@@ -544,6 +544,7 @@ def newmodversion(id):
                 UPLOAD_FOLDER,
                 r2_client=R2 if R2_BUCKET else None,
                 r2_bucket=R2_BUCKET,
+                installed_jar_filename=request.form.get("installed_jar_filename") or None,
             )
         except IntegrationError as error:
             flash(str(error), "error")

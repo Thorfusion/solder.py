@@ -11,7 +11,7 @@ from .modpack import MODPACK_WITH_BOOTSTRAP_SQL, Modpack
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
 from .modversion import Modversion
-from .modversion_provider_id import ModversionProviderId
+from .modversion_provider_id import ModversionProviderId, TRACKING_LINK_JOIN
 
 
 _WRITABLE_FIELDS = {
@@ -46,15 +46,17 @@ _MOD_WITH_BOOTSTRAP_SQL = """SELECT mods.*,
    LEFT JOIN mod_bootstrap_settings
        ON mod_bootstrap_settings.mod_id = mods.id"""
 
-_MODVERSION_SQL = """SELECT modversions.*,
+_MODVERSION_COLUMNS = """modversions.*,
           modversion_download_overrides.jar_url AS jar_url_override,
+          modversion_download_overrides.installed_jar_filename,
           (SELECT GROUP_CONCAT(compatibility.minecraft_version
                                ORDER BY compatibility.minecraft_version SEPARATOR ',')
              FROM modversion_minecraft_versions compatibility
-            WHERE compatibility.modversion_id = modversions.id) AS minecraft_versions_csv
-   FROM modversions
+            WHERE compatibility.modversion_id = modversions.id) AS minecraft_versions_csv"""
+_MODVERSION_FROM = """ FROM modversions
    LEFT JOIN modversion_download_overrides
        ON modversion_download_overrides.modversion_id = modversions.id"""
+_MODVERSION_SQL = "SELECT " + _MODVERSION_COLUMNS + _MODVERSION_FROM
 
 
 class WriteApiProblem(ValueError):
@@ -109,6 +111,34 @@ class WriteApiStore:
             (mod_id, version),
         )
         return Modversion.hydrate_minecraft_row(row)
+
+    @staticmethod
+    def integration_versions(mod_id, version=None):
+        """Read the local catalog and verified provider hashes without fetching releases."""
+        query = f"""SELECT {_MODVERSION_COLUMNS},
+                       tracking_link.modversion_id IS NOT NULL AS tracking_only,
+                       source.filename AS source_filename, source.md5 AS source_md5,
+                       source.sha1 AS source_sha1, source.sha512 AS source_sha512
+                    {_MODVERSION_FROM}
+                    INNER JOIN mods ON mods.id = modversions.mod_id
+                    {TRACKING_LINK_JOIN}
+                    LEFT JOIN modversion_download_sources AS source
+                      ON source.modversion_id = modversions.id
+                     AND source.provider = mods.integration_provider
+                     AND tracking_link.modversion_id IS NULL
+                    WHERE modversions.mod_id = %s"""  # nosec B608
+        params = [mod_id]
+        if version is not None:
+            query += " AND modversions.version = %s LIMIT 2"
+            params.append(version)
+        else:
+            query += " ORDER BY modversions.id DESC"
+        with _transaction() as cur:
+            cur.execute(query, tuple(params))
+            rows = cur.fetchall()
+        if version is not None and len(rows) > 1:
+            raise WriteApiProblem("Multiple records match this version.", 409)
+        return [Modversion.hydrate_minecraft_row(row) for row in rows]
 
     @staticmethod
     def _version_by_id(cur, version_id, *, lock=False):
@@ -405,7 +435,7 @@ class WriteApiStore:
         )
 
     @classmethod
-    def add_build_mod(cls, build, mod, modversion, optional):
+    def add_build_mod(cls, build, mod, modversion, optional, *, resolve_dependencies=True):
         if not cls._compatible(build, modversion):
             raise WriteApiProblem(
                 "The selected mod version is not compatible with this build."
@@ -433,6 +463,8 @@ class WriteApiStore:
                    VALUES (%s, %s, %s)""",
                 (modversion["id"], build["id"], int(optional)),
             )
+            if not resolve_dependencies:
+                return []
             return Modversion._add_required_dependencies(
                 cur,
                 build["id"],
@@ -442,7 +474,7 @@ class WriteApiStore:
             )
 
     @classmethod
-    def update_build_mod(cls, build, mod, modversion, optional=None):
+    def update_build_mod(cls, build, mod, modversion, optional=None, *, resolve_dependencies=True):
         if not cls._compatible(build, modversion):
             raise WriteApiProblem(
                 "The selected mod version is not compatible with this build."
@@ -471,6 +503,8 @@ class WriteApiStore:
                     membership["id"],
                 ),
             )
+            if not resolve_dependencies:
+                return []
             return Modversion._add_required_dependencies(
                 cur,
                 build["id"],

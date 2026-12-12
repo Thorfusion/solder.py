@@ -125,6 +125,9 @@
                             <th>Minecraft version</th>
                             <th>Modloader</th>
                             <th>Published</th>
+                            {%if mod.integration_provider in ['MAVEN', 'MODRINTH']%}
+                            <th>Installed JAR filename</th>
+                            {%endif%}
                             <th>Action</th>
                         </tr>
                     </thead>
@@ -174,6 +177,14 @@
                                     {%endif%}
                             </td>
                             <td>{{upstream.date_published or ''}}</td>
+                            {%if mod.integration_provider in ['MAVEN', 'MODRINTH']%}
+                            <td>
+                                <input class="form-control form-control-sm" name="installed_jar_filename"
+                                       form="upstream_import_{{loop.index}}" maxlength="255" placeholder="Default"
+                                       aria-label="Installed JAR filename for {{upstream.name}}"
+                                       title="Optional name inside mods/ and the Technic ZIP, for example +unimixins.jar">
+                            </td>
+                            {%endif%}
                             <td>
                                 <form method="post" action="" id="upstream_import_{{loop.index}}">
                                     <input type="hidden" name="integration_version_id" value="{{upstream.version_id}}">

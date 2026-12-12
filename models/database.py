@@ -206,7 +206,8 @@ class Database:
 
     MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL = """CREATE TABLE IF NOT EXISTS modversion_download_overrides (
         modversion_id INT NOT NULL PRIMARY KEY,
-        jar_url VARCHAR(2048) NOT NULL,
+        jar_url VARCHAR(2048) NULL,
+        installed_jar_filename VARCHAR(255) NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )""" + TABLE_OPTIONS
@@ -470,6 +471,13 @@ class Database:
     )
 
     JAR_COLUMN_MIGRATIONS = (
+        (
+            "modversion_download_overrides",
+            "installed_jar_filename",
+            "ALTER TABLE modversion_download_overrides "
+            "MODIFY jar_url VARCHAR(2048) NULL, "
+            "ADD COLUMN installed_jar_filename VARCHAR(255) NULL AFTER jar_url",
+        ),
         (
             "modversions",
             "jarmd5",

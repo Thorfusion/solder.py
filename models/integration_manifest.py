@@ -305,6 +305,10 @@ class IntegrationManifest:
 
     @classmethod
     def parse(cls, uploaded_file):
+        return cls.from_payload(cls.read_payload(uploaded_file))
+
+    @staticmethod
+    def read_payload(uploaded_file):
         if uploaded_file is None:
             raise IntegrationManifestError("Select a JSON manifest to import.")
         content = uploaded_file.read(MAX_MANIFEST_SIZE + 1)
@@ -318,6 +322,10 @@ class IntegrationManifest:
             ) from error
         if not isinstance(payload, dict):
             raise IntegrationManifestError("The manifest root must be an object.")
+        return payload
+
+    @classmethod
+    def from_payload(cls, payload):
         if payload.get("format") != MANIFEST_FORMAT:
             raise IntegrationManifestError(
                 f'The manifest format must be "{MANIFEST_FORMAT}".'

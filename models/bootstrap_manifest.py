@@ -132,6 +132,7 @@ class BootstrapManifest:
                         and platform == "curseforge"
                         and provider == "MODRINTH"
                         and project_id in native_projects
+                        and not getattr(package, "installed_jar_filename", None)
                     ):
                         owner = "launcher"
             install_owners[membership_id] = owner
@@ -157,6 +158,7 @@ class BootstrapManifest:
                 getattr(item, "name" if exported else "modname"),
                 str(item.md5 or "").strip().lower(),
                 str(item.jarmd5 or "").strip().lower(),
+                getattr(item, "installed_jar_filename", None),
                 str(item.modtype or "MOD").upper(), str(item.side or "BOTH").upper(),
                 int(getattr(item, "optional_state" if exported else "optional") or 0),
             )
@@ -216,7 +218,7 @@ class BootstrapManifest:
         if modtype == "MOD":
             jar_md5 = str(getattr(package, "jarmd5", "") or "").strip()
             if _MD5_RE.fullmatch(jar_md5) is not None:
-                filename = f"{slug}-{version}.jar"
+                filename = getattr(package, "installed_jar_filename", None) or f"{slug}-{version}.jar"
                 solder_url = cls._download_url(
                     repository_url, slug, version, "jar"
                 )

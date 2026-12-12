@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import secrets
 
-from .database import Database
+from .database import Database, transaction
 
 
 TOKENABLE_TYPE = r"App\Models\User"
@@ -112,12 +112,7 @@ class ApiToken:
                     int(item["modpack_id"]) for item in (cur.fetchall() or [])
                 )
             if touch:
-                cur.execute(
-                    """UPDATE personal_access_tokens
-                       SET last_used_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP()
-                       WHERE id = %s""",
-                    (token_id,),
-                )
+                cls._mark_used(cur, token_id)
                 conn.commit()
             permissions = {
                 key: row.get(key, 0)
@@ -142,6 +137,19 @@ class ApiToken:
         finally:
             cur.close()
             conn.close()
+
+    @staticmethod
+    def _mark_used(cur, token_id):
+        cur.execute(
+            """UPDATE personal_access_tokens
+               SET last_used_at = UTC_TIMESTAMP(), updated_at = UTC_TIMESTAMP()
+               WHERE id = %s""", (token_id,),
+        )
+
+    @classmethod
+    def mark_used(cls, token_id):
+        with transaction() as cur:
+            cls._mark_used(cur, token_id)
 
     @classmethod
     def create(cls, user_id, name):

@@ -346,7 +346,8 @@ class Build:
         cursor = conn.cursor(dictionary=True)
         try:
             override_column = (
-                "modversion_download_overrides.jar_url AS jar_url_override"
+                "modversion_download_overrides.jar_url AS jar_url_override, "
+                "modversion_download_overrides.installed_jar_filename"
                 if include_download_overrides
                 else "NULL AS jar_url_override"
             )
@@ -456,6 +457,7 @@ class Build:
                     jarmd5=mv.get("jarmd5"),
                     jarfilesize=mv.get("jarfilesize"),
                     jar_url_override=mv.get("jar_url_override"),
+                    installed_jar_filename=mv.get("installed_jar_filename"),
                     minecraft_versions=mv.get("minecraft_versions_csv"),
                 )
                 v.modname = mv["modname"]

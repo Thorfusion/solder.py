@@ -2907,6 +2907,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                     "integration_version_id": "VERSION",
                     "integration_minecraft": "1.21.1",
                     "integration_modloader": "FABRIC",
+                    "installed_jar_filename": "+unimixins.jar",
                 },
             )
 
@@ -2921,6 +2922,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             "./mods/",
             r2_client=None,
             r2_bucket=None,
+            installed_jar_filename="+unimixins.jar",
         )
 
     def test_verify_zip_recalculates_hash_and_size_from_configured_repository(self):

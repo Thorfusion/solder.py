@@ -7,12 +7,16 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 import zipfile
 
+from botocore.exceptions import ClientError
+
 from tests.environment import configure_test_environment
 
 
 configure_test_environment()
 
 from models.integration import (  # noqa: E402
+    _ImportArtifacts,
+    GITHUB,
     MAVEN,
     MODRINTH,
     ExternalDependency,
@@ -1065,6 +1069,92 @@ class MaterializationTests(unittest.TestCase):
         self.assertEqual(context["created_mods"], {10})
         self.assertEqual(context["created_versions"], {42})
         self.assertEqual(context["dependency_edges"], [(9, 10)])
+
+
+class ImportRollbackTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "legacy"
+        self.folder.mkdir()
+        self.jar = self.folder / "legacy-1.7.10-1.0.jar"
+        self.archive = self.folder / "legacy-1.7.10-1.0.zip"
+        self.provider = Mock()
+        self.provider.download.side_effect = lambda _, path: (path.write_bytes(b"jar"), "a" * 32)
+        self.enterContext(patch("models.integration.Modversion.get_by_integration", return_value=None))
+        self.enterContext(patch("models.integration.Modversion.version_exists", return_value=False))
+        self.create = self.enterContext(patch("models.integration.Modversion.new"))
+
+    def materialize(self, provider=MODRINTH, bucket=None):
+        mod = SimpleNamespace(
+            id=7, name="legacy", modtype="CONFIG" if provider == GITHUB else "MOD",
+            integration_provider=provider, integration_project_id="PROJECT",
+        )
+        release = ExternalVersion(
+            provider, "PROJECT", "VERSION", "Release", "1.0", ("1.7.10",), ("FORGE",),
+            "release", None, "file.jar", "https://example.test/file.jar", {}, 3,
+        )
+        return ModIntegration.materialize(
+            mod, SimpleNamespace(minecraft="1.7.10", modloader="FORGE"), "VERSION", 1,
+            self.root, _external=release, _provider=self.provider, r2_client=bucket, r2_bucket="files",
+        )
+
+    def test_provider_failure_leaves_untracked_repository_files_untouched(self):
+        self.jar.write_bytes(b"old jar")
+        self.archive.write_bytes(b"old zip")
+        self.provider.download.side_effect = self.provider.build_config_package.side_effect = (
+            IntegrationError("provider failed")
+        )
+        for provider in (MODRINTH, MAVEN, GITHUB):
+            with self.subTest(provider=provider), self.assertRaisesRegex(IntegrationError, "provider failed"):
+                self.materialize(provider)
+            self.assertEqual(self.jar.read_bytes(), b"old jar")
+            self.assertEqual(self.archive.read_bytes(), b"old zip")
+        self.create.assert_not_called()
+
+    def test_zip_collision_rolls_back_only_the_new_jar(self):
+        self.archive.write_bytes(b"old zip")
+        with self.assertRaisesRegex(IntegrationError, "already exists"):
+            self.materialize()
+        self.assertEqual(self.archive.read_bytes(), b"old zip")
+        self.assertFalse(self.jar.exists())
+        self.create.assert_not_called()
+
+    def test_database_failure_does_not_delete_an_overwritten_bucket_key(self):
+        bucket = Mock()
+        bucket.head_object.side_effect = [
+            {"ETag": "existing"}, ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject"),
+            {"ETag": "new", "Metadata": {"solder-import": "test-marker"}},
+        ]
+        self.create.side_effect = RuntimeError("insert failed")
+        with (
+            patch("models.integration.secrets.token_hex", return_value="test-marker"),
+            self.assertRaisesRegex(RuntimeError, "insert failed"),
+        ):
+            self.materialize(bucket=bucket)
+        self.assertEqual(bucket.upload_file.call_count, 2)
+        self.assertEqual(
+            bucket.upload_file.call_args.kwargs["ExtraArgs"]["Metadata"],
+            {"solder-import": "test-marker"},
+        )
+        bucket.delete_object.assert_called_once_with(
+            Bucket="files", Key=f"mods/legacy/{self.jar.name}", IfMatch="new",
+        )
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_graph_rollback_leaves_another_upload_at_the_same_key_alone(self):
+        bucket = Mock()
+        bucket.head_object.side_effect = [
+            ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject"),
+            {"ETag": "another", "Metadata": {"solder-import": "different"}},
+        ]
+        artifacts = _ImportArtifacts()
+        artifacts.upload(bucket, "files", self.jar, "application/java-archive")
+        with patch("models.integration.Database.get_connection"):
+            ModIntegration._rollback_modrinth_materialization(
+                {"artifacts": [artifacts]}, r2_client=bucket, r2_bucket="files",
+            )
+        self.assertEqual(bucket.head_object.call_count, 2)
+        bucket.delete_object.assert_not_called()
 
 
 if __name__ == "__main__":

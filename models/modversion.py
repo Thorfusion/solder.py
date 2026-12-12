@@ -109,6 +109,7 @@ class Modversion:
         jarfilesize=None,
         jar_url_override=None,
         minecraft_versions=None,
+        installed_jar_filename=None,
     ):
         self.id = id
         self.mod_id = mod_id
@@ -134,6 +135,7 @@ class Modversion:
         self.jarmd5 = jarmd5
         self.jarfilesize = jarfilesize
         self.jar_url_override = jar_url_override
+        self.installed_jar_filename = installed_jar_filename
 
     @classmethod
     def new(
@@ -152,6 +154,7 @@ class Modversion:
         jarfilesize=None,
         jar_url_override=None,
         download_source=None,
+        installed_jar_filename=None,
     ):
         if md5 == "0":
             cls.repository_file_source(
@@ -162,6 +165,7 @@ class Modversion:
         )
         modloader = normalize_modloaders(modloader)
         jar_url_override = cls.normalize_jar_url_override(jar_url_override)
+        installed_jar_filename = cls.normalize_installed_jar_filename(installed_jar_filename)
         download_source = cls.normalize_download_source(download_source)
         if jar_url_override and not cls.JAR_MD5_PATTERN.fullmatch(
             str(jarmd5 or "").strip()
@@ -198,7 +202,14 @@ class Modversion:
             cls._store_minecraft_versions(
                 cur, id, minecraft_versions, replace=False
             )
-            if jar_url_override is not None:
+            if installed_jar_filename:
+                cur.execute(
+                    """INSERT INTO modversion_download_overrides
+                              (modversion_id, installed_jar_filename, jar_url)
+                       VALUES (%s, %s, %s)""",
+                    (id, installed_jar_filename, jar_url_override),
+                )
+            elif jar_url_override is not None:
                 cls._store_jar_url_override(cur, id, jar_url_override)
             if download_source is not None:
                 cls._store_download_source(cur, id, download_source)
@@ -242,6 +253,7 @@ class Modversion:
             jarfilesize=jarfilesize,
             jar_url_override=jar_url_override,
             minecraft_versions=minecraft_versions,
+            installed_jar_filename=installed_jar_filename,
         )
 
     @staticmethod
@@ -843,13 +855,34 @@ class Modversion:
                 connection.close()
 
     @staticmethod
+    def normalize_installed_jar_filename(value):
+        """Validate a portable basename without stripping load-order prefixes such as '+'."""
+        if value is None or value == "":
+            return None
+        if (
+            not isinstance(value, str)
+            or len(value) > 255
+            or value != value.strip()
+            or value.startswith(".")
+            or not re.fullmatch(r"[A-Za-z0-9._ ()+!\[\]-]+\.jar", value, re.IGNORECASE | re.ASCII)
+            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", value.split(".", 1)[0].rstrip(), re.I)
+        ):
+            raise ValueError("Enter a valid installed JAR filename such as +unimixins.jar, without a path.")
+        return value
+
+    @staticmethod
     def _store_jar_url_override(cur, modversion_id, value):
         if value is None:
             cur.execute(
                 "DELETE FROM modversion_download_overrides "
-                "WHERE modversion_id = %s",
+                "WHERE modversion_id = %s AND installed_jar_filename IS NULL",
                 (modversion_id,),
             )
+            if not cur.rowcount:
+                cur.execute(
+                    "UPDATE modversion_download_overrides SET jar_url = NULL WHERE modversion_id = %s",
+                    (modversion_id,),
+                )
             return
         cur.execute(
             """INSERT INTO modversion_download_overrides
@@ -1084,6 +1117,7 @@ class Modversion:
         try:
             cur.execute(
                 """SELECT modversions.*,
+                          modversion_download_overrides.installed_jar_filename,
                           modversion_download_overrides.jar_url
                               AS jar_url_override,
                           (SELECT GROUP_CONCAT(
@@ -1111,6 +1145,7 @@ class Modversion:
                     jarmd5=row.get("jarmd5"),
                     jarfilesize=row.get("jarfilesize"),
                     jar_url_override=row.get("jar_url_override"),
+                    installed_jar_filename=row.get("installed_jar_filename"),
                     minecraft_versions=row.get("minecraft_versions_csv"),
                 )
             return None
@@ -1125,6 +1160,8 @@ class Modversion:
         try:
             cur.execute(
                 """SELECT modversions.*,
+                          modversion_download_overrides.installed_jar_filename,
+                          modversion_download_overrides.jar_url AS jar_url_override,
                           (SELECT GROUP_CONCAT(
                                       compatibility.minecraft_version
                                       ORDER BY compatibility.minecraft_version
@@ -1133,6 +1170,8 @@ class Modversion:
                             WHERE compatibility.modversion_id = modversions.id)
                               AS minecraft_versions_csv
                    FROM modversions
+                   LEFT JOIN modversion_download_overrides
+                       ON modversion_download_overrides.modversion_id = modversions.id
                    WHERE mod_id = %s AND integration_version_id = %s""",
                 (mod_id, str(integration_version_id)),
             )
@@ -1147,6 +1186,7 @@ class Modversion:
                 jarmd5=row.get("jarmd5"),
                 jarfilesize=row.get("jarfilesize"),
                 jar_url_override=row.get("jar_url_override"),
+                installed_jar_filename=row.get("installed_jar_filename"),
                 minecraft_versions=row.get("minecraft_versions_csv"),
             )
         finally:

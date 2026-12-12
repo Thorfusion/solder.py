@@ -1080,6 +1080,8 @@ class PlatformPackExport:
     @classmethod
     def _mrpack_file_entry(cls, file, package=None):
         filename, sha1, sha512 = cls._validate_native_file(file)
+        if installed_name := getattr(package, "installed_jar_filename", None):
+            filename = cls._safe_filename(installed_name)
         return {
             "path": f"mods/{filename}",
             "hashes": {"sha1": sha1, "sha512": sha512},
@@ -1841,7 +1843,7 @@ class PlatformPackExport:
     @classmethod
     def _active_export_overrides(
         cls, overrides, source_mode, packages=(), optional_groups=(), *,
-        launcher_handles_optional=True, downloader=None,
+        launcher_handles_optional=True, launcher_handles_filenames=True, downloader=None,
     ):
         grouped_memberships = {
             item.build_modversion_id
@@ -1853,6 +1855,7 @@ class PlatformPackExport:
             if (
                 package.membership_id in grouped_memberships
                 or (not launcher_handles_optional and cls._optional_state(package) == 1)
+                or (not launcher_handles_filenames and getattr(package, "installed_jar_filename", None))
             )
             and str(package.integration_provider or "").upper() == "MODRINTH"
         }
@@ -2598,8 +2601,15 @@ class PlatformPackExport:
         )
         files = list(plan.native_entries)
         existing_paths = {entry["path"] for entry in files}
+        installed_names = {
+            str(package.integration_project_id): package.installed_jar_filename
+            for package in packages
+            if getattr(package, "installed_jar_filename", None) and package.integration_provider == "MODRINTH"
+        }
         for override, native_file in override_files:
             entry = cls._mrpack_file_entry(native_file, override)
+            if installed_name := installed_names.get(str(override.modrinth_project_id)):
+                entry["path"] = f"mods/{cls._safe_filename(installed_name)}"
             if entry["path"] in existing_paths:
                 raise PlatformExportError(
                     f'{override.name} conflicts with another Modrinth file.'
@@ -2704,6 +2714,9 @@ class PlatformPackExport:
         export_overrides = cls._active_export_overrides(
             export_overrides, source_mode, packages, optional_groups,
             downloader=downloader,
+            # CurseForge's manifest has no destination filename field. Use the
+            # selected downloader for releases that must keep a custom name.
+            launcher_handles_filenames=False,
             launcher_handles_optional=(
                 str(downloader or "").strip().partition(":")[0].lower()
                 != "solderpyloader"

@@ -5,7 +5,8 @@ import re
 from urllib.parse import urlparse
 
 import boto3
-from flask import Blueprint, current_app, g, jsonify, request
+from botocore.exceptions import BotoCoreError, ClientError
+from flask import Blueprint, current_app, g, jsonify, request, send_file
 from mysql.connector import IntegrityError
 
 from models.api_cache import clear_api_caches
@@ -41,6 +42,7 @@ from models.integration import (
     external_id,
     provider_for_user,
 )
+from models.integration_manifest import IntegrationManifest, IntegrationManifestError, MAX_MANIFEST_MODS
 from models.maven import (
     DEFAULT_VERSION_PATTERN,
     MAVEN_VERSION_MODES,
@@ -333,7 +335,7 @@ def _mod_json(row):
 def _modversion_json(row):
     fields = (
         "id", "mod_id", "version", "mcversion", "modloader", "md5", "jarmd5",
-        "jarfilesize", "jar_url_override", "filesize",
+        "jarfilesize", "jar_url_override", "installed_jar_filename", "filesize",
         "integration_version_id", "created_at", "updated_at",
     )
     result = {field: row.get(field) for field in fields}
@@ -354,10 +356,25 @@ def _client_json(row):
 
 @write_api_blueprint.before_request
 def authenticate_write_request():
-    principal = ApiToken.authenticate(request.headers.get("Authorization"))
+    # Authenticate before reading a potentially large batch. Previewable routes
+    # record token use only on apply, so a dry run never mutates the database.
+    g.deferred_token_touch = request.endpoint in {
+        "write_api.import_library_version", "write_api.batch_library_versions",
+        "write_api.import_integration_manifest",
+    }
+    principal = ApiToken.authenticate(
+        request.headers.get("Authorization"),
+        touch=request.method not in {"GET", "HEAD"} and not g.deferred_token_touch,
+    )
     if principal is None:
         return jsonify({"error": "Unauthenticated."}), 401
     g.write_principal = principal
+
+
+@write_api_blueprint.after_request
+def private_response(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @write_api_blueprint.errorhandler(ApiRequestProblem)
@@ -372,6 +389,7 @@ def handle_write_problem(error):
 
 
 @write_api_blueprint.errorhandler(IntegrationError)
+@write_api_blueprint.errorhandler(IntegrationManifestError)
 @write_api_blueprint.errorhandler(MCInstanceExportError)
 @write_api_blueprint.errorhandler(MavenError)
 def handle_integration_problem(error):
@@ -380,6 +398,8 @@ def handle_integration_problem(error):
 
 def _written(payload, status=200):
     if not current_app.testing:
+        if g.get("deferred_token_touch"):
+            ApiToken.mark_used(g.write_principal.token_id)
         CacheRevision.bump()
     clear_api_caches()
     return _response(payload, status)
@@ -504,7 +524,29 @@ def delete_build(slug, version):
     return _written({"success": "Build deleted."})
 
 
-def _materialize_version(mod, build, version_id):
+def _release_options(data):
+    resolve = _boolean(data, "resolve_dependencies", True)
+    overrides = data.get("dependency_overrides", {})
+    if not isinstance(overrides, dict) or any(
+        not isinstance(project, str) or not _SLUG.fullmatch(project)
+        or (slug is not None and (not isinstance(slug, str) or not _SLUG.fullmatch(slug)))
+        for project, slug in overrides.items()
+    ):
+        _validation("dependency_overrides", "Map Modrinth project IDs to local mod slugs or null.")
+    if overrides and not resolve:
+        _validation("dependency_overrides", "Overrides require dependency resolution.")
+    try:
+        filename = Modversion.normalize_installed_jar_filename(data.get("installed_jar_filename"))
+    except ValueError as error:
+        _validation("installed_jar_filename", str(error))
+    return {
+        "resolve_dependencies": resolve,
+        "dependency_overrides": overrides,
+        "installed_jar_filename": filename,
+    }
+
+
+def _materialize_version(mod, build, version_id, data):
     _permission("mods_manage")
     mod_object = Mod.get_by_id(mod["id"])
     build_object = Build.get_by_id(build["id"])
@@ -518,6 +560,7 @@ def _materialize_version(mod, build, version_id):
         UPLOAD_FOLDER,
         r2_client=R2 if R2_BUCKET else None,
         r2_bucket=R2_BUCKET,
+        **_release_options(data),
     )
     row = WriteApiStore.get_modversion(mod["id"], result.version.version)
     if row is None:
@@ -526,6 +569,8 @@ def _materialize_version(mod, build, version_id):
 
 
 def _selected_build_modversion(data, mod, build):
+    if "dry_run" in request.args or "dry_run" in data:
+        _validation("dry_run", "Use the library integration-versions endpoint for previews.")
     integration_version = _string(data, "integration_version_id")
     if integration_version is not _MISSING:
         if not mod.get("integration_provider"):
@@ -533,8 +578,11 @@ def _selected_build_modversion(data, mod, build):
                 "integration_version_id",
                 "The selected mod is not managed by an integration.",
             )
-        return _materialize_version(mod, build, integration_version)
+        return _materialize_version(mod, build, integration_version, data)
 
+    for field in ("dependency_overrides", "installed_jar_filename"):
+        if field in data:
+            _validation(field, "This option requires integration_version_id.")
     version = _string(data, "mod_version", required=True)
     return _modversion(mod, version)
 
@@ -545,10 +593,11 @@ def add_build_mod(slug, version):
     build = _build(modpack, version)
     data = _payload()
     mod = _mod(_string(data, "mod_slug", required=True))
-    modversion = _selected_build_modversion(data, mod, build)
     optional = _boolean(data, "optional", False)
+    resolve = _boolean(data, "resolve_dependencies", True)
+    modversion = _selected_build_modversion(data, mod, build)
     dependencies = WriteApiStore.add_build_mod(
-        build, mod, modversion, optional
+        build, mod, modversion, optional, resolve_dependencies=resolve
     )
     response = {"success": "Mod added to build."}
     if dependencies:
@@ -562,13 +611,15 @@ def update_build_mod(slug, version, mod_slug):
     build = _build(modpack, version)
     mod = _mod(mod_slug)
     data = _payload()
-    modversion = _selected_build_modversion(data, mod, build)
     optional = _boolean(data, "optional")
+    resolve = _boolean(data, "resolve_dependencies", True)
+    modversion = _selected_build_modversion(data, mod, build)
     dependencies = WriteApiStore.update_build_mod(
         build,
         mod,
         modversion,
         None if optional is _MISSING else optional,
+        resolve_dependencies=resolve,
     )
     response = {"success": "Mod version updated in build."}
     if dependencies:
@@ -1140,6 +1191,176 @@ def update_maven_version(artifact_id, mapping_id):
     )
     version = MavenVersion.get_by_id(mapping_id, artifact_id)
     return _written({"version": _maven_version_json(version)})
+
+
+@write_api_blueprint.get("/api/integration/manifest")
+def export_integration_manifest():
+    _permission("mods_manage")
+    return send_file(
+        IntegrationManifest.from_database().render(), mimetype="application/json",
+        as_attachment=True, download_name="solder.py-integration-manifest.json",
+    )
+
+
+@write_api_blueprint.post("/api/integration/manifest")
+def import_integration_manifest():
+    _permission("mods_create")
+    _permission("mods_manage")
+    data = IntegrationManifest.read_payload(request.stream)
+    preview = _dry_run(data, False)
+    manifest = IntegrationManifest.from_payload(data)
+    if manifest.includes_maven:
+        _permission("solder_env")
+        if not preview and not _boolean(request.args, "redistribution_confirmed", False):
+            _validation("redistribution_confirmed", "Confirm permission to rehost Maven artifacts.")
+    if preview:
+        return _response({"dry_run": True, "validated": len(manifest.mods), "includes_maven": manifest.includes_maven})
+    result = manifest.import_all(g.write_principal.user_id, can_link_existing=True)
+    return _written({"created": result.created, "existing": result.existing, "errors": result.errors})
+
+
+@write_api_blueprint.get("/api/mod/<slug>/integration")
+@write_api_blueprint.get("/api/mod/<slug>/<version>/integration")
+def integration_metadata(slug, version=None):
+    _permission("mods_manage")
+    mod = _mod(slug)
+    rows = WriteApiStore.integration_versions(mod["id"], version)
+    if version is not None and not rows:
+        raise ApiRequestProblem("Mod version not found.", 404)
+    versions = []
+    for row in rows:
+        item = _modversion_json(row)
+        item["tracking_only"] = bool(row.get("tracking_only"))
+        item["source_filename"] = row.get("source_filename")
+        item["source_hashes"] = {
+            algorithm: row["source_" + algorithm]
+            for algorithm in ("md5", "sha1", "sha512") if row.get("source_" + algorithm)
+        }
+        versions.append(item)
+    result = {"mod": _mod_json(mod)}
+    if version is None:
+        result["versions"] = versions
+    else:
+        result["version"] = versions[0]
+    return _response(result)
+
+
+def _managed_mod(slug):
+    row = _mod(slug)
+    if not row.get("integration_provider") or not row.get("integration_project_id"):
+        raise ApiRequestProblem("The selected mod is not managed by an integration.")
+    mod = Mod.get_by_id(row["id"])
+    if mod is None:
+        raise ApiRequestProblem("Mod not found.", 404)
+    return mod
+
+
+@write_api_blueprint.get("/api/mod/<slug>/integration-versions")
+def list_library_versions(slug):
+    _permission("mods_manage")
+    mod = _managed_mod(slug)
+    releases = ModIntegration.list_unimported_versions(mod, g.write_principal.user_id)
+    return _response({
+        "integration_provider": mod.integration_provider,
+        "integration_project_id": mod.integration_project_id,
+        "versions": [
+            dict(release.management_json(), integration_version_id=release.version_id,
+                 hashes=release.hashes) for release in releases
+        ],
+    })
+
+
+def _release_request(data):
+    for field in data.keys() - {
+        "integration_version_id", "minecraft", "modloader", "resolve_dependencies",
+        "dependency_overrides", "installed_jar_filename", "dry_run",
+    }:
+        _validation(field, "Unknown release option.")
+    version_id = external_id(_string(data, "integration_version_id", required=True, maximum=64))
+    for field in ("minecraft", "modloader"):
+        value = data.get(field)
+        if value is not None and not (
+            isinstance(value, str)
+            or isinstance(value, list) and all(isinstance(item, str) for item in value)
+        ):
+            _validation(field, f"Provide a string or list of strings for {field}.")
+    try:
+        minecraft = normalize_minecraft_versions(data.get("minecraft"))
+        minecraft_version_storage(minecraft)
+    except ValueError as error:
+        _validation("minecraft", str(error))
+    if not minecraft:
+        _validation("minecraft", "Select at least one Minecraft version.")
+    return dict(
+        integration_version_id=version_id, minecraft=minecraft,
+        modloader=_loader(data, default=None, multiple=True), **_release_options(data),
+    )
+
+
+def _library_release(slug, options, *, dry_run):
+    mod = _managed_mod(slug)
+    user_id = g.write_principal.user_id
+    if dry_run:
+        plan = ModIntegration.preview_for_management(mod, user_id=user_id, **options)
+        return dict(plan, dry_run=True, installed_jar_filename=options["installed_jar_filename"]), 200
+    result = ModIntegration.materialize_for_management(
+        mod, user_id=user_id, upload_folder=UPLOAD_FOLDER,
+        r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET, **options,
+    )
+    row = _modversion({"id": mod.id}, result.version.version)
+    return dict(_modversion_json(row), created=result.created), 201 if result.created else 200
+
+
+def _dry_run(data, default):
+    if len(request.args.getlist("dry_run")) + int("dry_run" in data) > 1:
+        _validation("dry_run", "Specify dry_run once, in the URL or the request body.")
+    return _boolean(request.args if "dry_run" in request.args else data, "dry_run", default)
+
+
+@write_api_blueprint.post("/api/mod/<slug>/integration-versions")
+def import_library_version(slug):
+    _permission("mods_manage")
+    data = _payload()
+    dry_run = _dry_run(data, False)
+    result, status = _library_release(slug, _release_request(data), dry_run=dry_run)
+    return _response(result) if dry_run else _written(result, status)
+
+
+@write_api_blueprint.post("/api/integration/versions/batch")
+def batch_library_versions():
+    _permission("mods_manage")
+    data = _payload()
+    for field in data.keys() - {"items", "dry_run"}:
+        _validation(field, "Set release options on each item in the batch.")
+    dry_run = _dry_run(data, True)
+    items = _array(data, "items", [])
+    if not 1 <= len(items) <= MAX_MANIFEST_MODS:
+        _validation("items", f"Supply 1 to {MAX_MANIFEST_MODS} releases.")
+    # Validate the whole request before the first provider lookup or write.
+    releases = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or "dry_run" in item:
+            _validation("items", f"Item {index} must be an object. Set dry_run on the batch.")
+        options = item.copy()
+        slug = _string(options, "mod_slug", required=True)
+        del options["mod_slug"]
+        releases.append((slug, _release_request(options)))
+    results = []
+    for slug, options in releases:
+        try:
+            result, status = _library_release(slug, options, dry_run=dry_run)
+        except (ApiRequestProblem, WriteApiProblem, IntegrationError, MavenError, MCInstanceExportError) as error:
+            result = {"error": getattr(error, "error", str(error))}
+            status = getattr(error, "status", 422)
+        except (OSError, BotoCoreError, ClientError, IntegrityError):
+            # Earlier items may already be committed. Report the failure for
+            # this item and still invalidate caches for the completed work.
+            current_app.logger.exception("Batch import failed for mod %r", slug)
+            result = {"error": "Unable to store the release. Check the server log."}
+            status = 500
+        results.append(dict(result, mod_slug=slug, status=status))
+    payload = {"dry_run": dry_run, "results": results}
+    return _response(payload) if dry_run else _written(payload)
 
 
 @write_api_blueprint.get("/api/integration/modrinth/search")

@@ -1,6 +1,5 @@
 from dataclasses import replace
 import hashlib
-import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,18 +72,21 @@ class ProviderVersionLinkTests(unittest.TestCase):
             Bucket="files", Key="mods/legacy/legacy-1.0.jar", IfMatch="created"
         )
 
-    def test_existing_remote_jar_must_match_and_is_never_rolled_back(self):
+    def test_existing_remote_jar_is_replaced_without_deleting_its_key_on_rollback(self):
         bucket = Mock()
-        bucket.put_object.side_effect = ClientError(
-            {"ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject"
-        )
-        for data, error in ((b"wrong jar bytes", MCInstanceJarError), (self.payload, RuntimeError)):
-            bucket.get_object.return_value = {"Body": io.BytesIO(data), "ContentLength": len(data)}
-            with self.assertRaises(error), self.prepare() as jar:
-                jar.publish(bucket, "files")
-                raise RuntimeError("commit failed")
-            self.assertFalse(self.raw.exists())
-            bucket.delete_object.assert_not_called()
+        def upload(**args):
+            self.assertEqual(args["Body"].read(), self.payload)
+            if "IfNoneMatch" in args:
+                raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject")
+            return {"ETag": "replaced"}
+        bucket.put_object.side_effect = upload
+        with self.assertRaises(RuntimeError), self.prepare() as jar:
+            jar.publish(bucket, "files")
+            raise RuntimeError("commit failed")
+        self.assertEqual(bucket.put_object.call_count, 2)
+        self.assertNotIn("IfNoneMatch", bucket.put_object.call_args.kwargs)
+        self.assertFalse(self.raw.exists())
+        bucket.delete_object.assert_not_called()
 
     def test_never_overwrite_a_different_existing_jar_or_ignore_bad_local_md5(self):
         self.raw.write_bytes(b"custom build")

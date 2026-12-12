@@ -1092,10 +1092,17 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertIn(
             "UNIQUE KEY uq_modpack_publication_run_deduplication", schema
         )
-        self.assertIn(
-            "jar_url VARCHAR(2048) NOT NULL",
-            Database.MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL,
-        )
+
+    def test_sparse_download_overrides_allow_a_filename_without_a_url(self):
+        schema = Database.MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL
+        self.assertIn("jar_url VARCHAR(2048) NULL", schema)
+        self.assertIn("installed_jar_filename VARCHAR(255) NULL", schema)
+        self.assertTrue(any(
+            table == "modversion_download_overrides"
+            and column == "installed_jar_filename"
+            and "MODIFY jar_url VARCHAR(2048) NULL" in repair
+            for table, column, repair in Database.JAR_COLUMN_MIGRATIONS
+        ))
 
     @patch("models.database.db_name", "solder_test")
     def test_mcil_package_type_is_migrated_to_bootstrap(self):

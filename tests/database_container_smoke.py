@@ -539,14 +539,14 @@ def verify_fresh_schema(database_container: str) -> None:
         "SELECT COUNT(*) FROM information_schema.COLUMNS "
         f"WHERE TABLE_SCHEMA = '{DATABASE}' AND ("
         "(TABLE_NAME = 'modversion_download_overrides' AND "
-        "COLUMN_NAME = 'jar_url') OR "
+        "COLUMN_NAME IN ('jar_url', 'installed_jar_filename')) OR "
         "(TABLE_NAME = 'modversion_download_sources' AND COLUMN_NAME IN "
         "('provider', 'url', 'filename', 'md5', 'sha1', 'sha512', "
         "'filesize')) OR "
         "(TABLE_NAME = 'maven_artifacts' AND COLUMN_NAME = "
         "'solderpy_loader_direct'));",
     )
-    if direct_source_column_count != "9":
+    if direct_source_column_count != "10":
         raise AssertionError("Fresh schema did not create direct JAR source columns")
 
     provider_id_column_count = mysql(
@@ -1170,6 +1170,59 @@ def exercise_maven_write_api(
             f"Maven version was not available to the build: {status} {versions}"
         )
 
+    library = f"{base_url}/api/mod/{mod_slug}"
+    releases = f"{library}/integration-versions"
+    status, _ = write_request_json(releases, "invalid", method="GET")
+    if status != 401:
+        raise AssertionError(f"Provider catalog returned HTTP {status} without a token")
+    status, available = write_request_json(releases, token, method="GET")
+    if status != 200 or available["versions"][0]["integration_version_id"] != integration_id:
+        raise AssertionError(f"Bad release catalog: {status} {available}")
+    release = {
+        "integration_version_id": integration_id,
+        "minecraft": ["1.21.1"],
+        "resolve_dependencies": False,
+        "installed_jar_filename": "+unimixins.jar",
+    }
+    status, preview = write_request_json(
+        f"{base_url}/api/integration/versions/batch", token,
+        payload={"items": [dict(release, mod_slug=mod_slug)]},
+    )
+    if status != 200 or not preview["dry_run"] or preview["results"][0]["status"] != 200:
+        raise AssertionError(f"Bad batch preview: {status} {preview}")
+    if mysql(database_container, """SELECT COUNT(*) FROM modversions v
+            JOIN mods m ON m.id = v.mod_id WHERE m.name = 'ci-maven-mod'
+            AND v.integration_version_id IS NOT NULL;""") != "0":
+        raise AssertionError("A batch preview imported a release")
+    for expected in (201, 200):
+        status, imported = write_request_json(releases, token, payload=release)
+        if status != expected or imported.get("installed_jar_filename") != "+unimixins.jar":
+            raise AssertionError(f"Library import failed: {status} {imported}")
+    if mysql(database_container, "SELECT COUNT(*) FROM build_modversion "
+             f"WHERE modversion_id = {int(imported['id'])};") != "0":
+        raise AssertionError("A library import assigned a release to a build")
+    status, metadata = write_request_json(f"{library}/integration", token, method="GET")
+    if status != 200 or len(metadata["versions"]) != 2:
+        raise AssertionError(f"Bad integration metadata: {status} {metadata}")
+    status, details = write_request_json(
+        f"{library}/1.21.1-2.0-ci/integration", token, method="GET",
+    )
+    if status != 200 or details["version"]["jarmd5"] != imported["jarmd5"]:
+        raise AssertionError(f"Bad release details: {status} {details}")
+    docker(
+        "exec", application_container, "python", "-c",
+        "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); "
+        "assert z.namelist() == ['mods/+unimixins.jar'], z.namelist()",
+        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.zip",
+    )
+    endpoint = f"{base_url}/api/integration/manifest"
+    status, manifest = write_request_json(endpoint, token, method="GET")
+    if status != 200 or not manifest.get("mods"):
+        raise AssertionError(f"Manifest export failed: {status} {manifest}")
+    status, validation = write_request_json(f"{endpoint}?dry_run=true", token, payload=manifest)
+    if status != 200 or not validation.get("includes_maven"):
+        raise AssertionError(f"Manifest validation failed: {status} {validation}")
+
     status, membership = write_request_json(
         f"{base_url}/api/modpack/ci-example-pack/1.0/mod",
         token,
@@ -1193,6 +1246,10 @@ def exercise_maven_write_api(
     )
     if stored != "MAVEN\t1.21.1-2.0-ci\t1.21.1\t32\t32":
         raise AssertionError(f"Unexpected stored Maven version: {stored}")
+    bootstrap = request_json(f"{base_url}/api/modpack/ci-example-pack/1.0/bootstrap?cid=ci-client-id-not-a-secret")
+    download = next(package["download"] for package in bootstrap["packages"] if package["name"] == mod_slug)
+    if download["path"] != "mods/+unimixins.jar" or not download["url"].endswith(f"/{mod_slug}-1.21.1-2.0-ci.jar"):
+        raise AssertionError(f"Bootstrap lost the custom name or changed the JAR URL: {download}")
     for filename in (
         f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.jar",
         f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.zip",
@@ -1504,6 +1561,36 @@ with transaction() as cur:
     assert cur.fetchall() == [dict(version_id='456')]
     cur.execute('DELETE FROM build_modversion WHERE build_id = 1 AND modversion_id = %s', (local_id,))
 assert originals == {path: path.read_bytes() for path in root.iterdir()}
+
+# Use the local Maven release in place of an upstream dependency. No calls
+# to the original projects are allowed, even during graph preflight.
+headers = {'Authorization': 'Bearer ' + sys.argv[1]}
+release['files'][0]['hashes'] = hashes
+release['dependencies'] = [
+    {'dependency_type': 'required', 'project_id': project} for project in ('original', 'mixin')
+]
+def download(external, path):
+    path.write_bytes(jar)
+    return len(jar), jar_md5
+
+with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **kw: responses[path]), \
+     patch.object(ModrinthProvider, 'download', side_effect=download) as fetch:
+    project = client.post('/api/integration/modrinth/mod', headers=headers, json={'project_id': 'PROJECT'})
+    assert project.status_code == 201, project.data
+    slug = project.json['name']
+    params = dict(integration_version_id='RELEASE', minecraft=['1.21.1'], modloader=['FABRIC'],
+                  dependency_overrides={'original': 'ci-maven-mod', 'mixin': None})
+    path = '/api/mod/' + slug + '/integration-versions'
+    preview = client.post(path, headers=headers, json=dict(params, dry_run=True))
+    assert preview.status_code == 200 and not preview.json['conflicts'], preview.data
+    assert [row['action'] for row in preview.json['dependencies']] == ['replace', 'skip']
+    fetch.assert_not_called()
+    result = client.post(path, headers=headers, json=params)
+    assert result.status_code == 201, result.data
+    fetch.assert_called_once()
+    metadata = client.get('/api/mod/' + slug + '/integration', headers=headers)
+    assert [row['name'] for row in metadata.json['mod']['dependencies']] == ['ci-maven-mod']
+    assert metadata.json['versions'][0]['source_hashes']['sha512'] == hashes['sha512']
 """
     docker("exec", "--interactive", application_container, "python", "-", token,
            input=command, timeout=90)
@@ -2414,6 +2501,18 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             )
             if before != "0":
                 raise AssertionError("Legacy fixture unexpectedly has login_attempts")
+            # Exercise the upgrade from the URL-only override table as well as
+            # first-time creation on the other two database fixtures.
+            mysql(database_container, """
+                CREATE TABLE modversion_download_overrides (
+                    modversion_id INT NOT NULL PRIMARY KEY,
+                    jar_url VARCHAR(2048) NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                );
+                INSERT INTO modversion_download_overrides VALUES
+                    (987654, 'https://example.invalid/legacy.jar', NOW(), NOW());
+            """)
             application_environment.extend(("--env", "DISABLE_is_setup=true"))
 
         docker(
@@ -2434,6 +2533,11 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
         ).strip()
         base_url = f"http://127.0.0.1:{port_mapping.rsplit(':', 1)[1]}"
         wait_for_application(application_container, f"{base_url}/health")
+        if fixture is not None and fixture.name == "solderpy.sql":
+            existing_url = mysql(database_container, "SELECT jar_url FROM modversion_download_overrides "
+                                 "WHERE modversion_id = 987654 AND installed_jar_filename IS NULL;")
+            if existing_url != "https://example.invalid/legacy.jar":
+                raise AssertionError("Upgrade of the URL override table lost a stored URL")
         if fixture is None:
             # A real first boot must create the schema before exposing login.
             verify_fresh_schema(database_container)
@@ -2570,14 +2674,14 @@ def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
             "SELECT COUNT(*) FROM information_schema.COLUMNS "
             f"WHERE TABLE_SCHEMA = '{DATABASE}' AND ("
             "(TABLE_NAME = 'modversion_download_overrides' AND "
-            "COLUMN_NAME = 'jar_url') OR "
+            "COLUMN_NAME IN ('jar_url', 'installed_jar_filename')) OR "
             "(TABLE_NAME = 'modversion_download_sources' AND COLUMN_NAME IN "
             "('provider', 'url', 'filename', 'md5', 'sha1', 'sha512', "
             "'filesize')) OR "
             "(TABLE_NAME = 'maven_artifacts' AND COLUMN_NAME = "
             "'solderpy_loader_direct'));",
         )
-        if direct_source_column_count != "9":
+        if direct_source_column_count != "10":
             raise AssertionError(
                 "Application startup did not create direct JAR source columns"
             )
