@@ -40,6 +40,9 @@
                     {%if jar_ready%}
                     <p class="mb-1"><strong>Raw JAR:</strong> <a href="{{mirror_url}}{{mod.name}}/{{mod.name}}-{{version.version}}.jar">download</a></p>
                     <p class="small text-break mb-1"><strong>JAR MD5:</strong> <code>{{version.jarmd5}}</code></p>
+                    {%if version.installed_jar_filename%}
+                    <p class="small text-break mb-1"><strong>Installed JAR filename</strong> <code>{{version.installed_jar_filename}}</code></p>
+                    {%endif%}
                     <p class="small mb-3"><strong>JAR filesize:</strong> {%if version.jarfilesize%}{{version.jarfilesize}} bytes{%else%}Not recorded{%endif%}</p>
                     {%else%}
                     <p class="text-muted mb-3">No verified raw JAR is stored for this version.</p>

@@ -6,6 +6,7 @@ import re
 from .repository_url import artifact_url
 
 from .compatibility import compatibility_values
+from .jar_destinations import JarDestinations
 
 BOOTSTRAP_SCHEMA = "solder.py/bootstrap"
 BOOTSTRAP_SCHEMA_VERSION = 1
@@ -131,7 +132,9 @@ class BootstrapManifest:
                         and source_mode == "hybrid"
                         and platform == "curseforge"
                         and provider == "MODRINTH"
+                        and version_id
                         and project_id in native_projects
+                        and not getattr(package, "installed_jar_filename", None)
                     ):
                         owner = "launcher"
             install_owners[membership_id] = owner
@@ -146,6 +149,7 @@ class BootstrapManifest:
             target=target,
             source_mode=source_mode,
             install_owners=install_owners,
+            technic_native=technic_native,
         )
 
     @classmethod
@@ -157,6 +161,7 @@ class BootstrapManifest:
                 getattr(item, "name" if exported else "modname"),
                 str(item.md5 or "").strip().lower(),
                 str(item.jarmd5 or "").strip().lower(),
+                getattr(item, "installed_jar_filename", None),
                 str(item.modtype or "MOD").upper(), str(item.side or "BOTH").upper(),
                 int(getattr(item, "optional_state" if exported else "optional") or 0),
             )
@@ -216,7 +221,7 @@ class BootstrapManifest:
         if modtype == "MOD":
             jar_md5 = str(getattr(package, "jarmd5", "") or "").strip()
             if _MD5_RE.fullmatch(jar_md5) is not None:
-                filename = f"{slug}-{version}.jar"
+                filename = getattr(package, "installed_jar_filename", None) or f"{slug}-{version}.jar"
                 solder_url = cls._download_url(
                     repository_url, slug, version, "jar"
                 )
@@ -346,6 +351,7 @@ class BootstrapManifest:
         native_downloads=None,
         source_mode="hybrid",
         install_owners=None,
+        technic_native=False,
     ):
         packages = list(packages)
         native_downloads = native_downloads or {}
@@ -375,6 +381,7 @@ class BootstrapManifest:
         serialized_packages = []
         selected_defaults = []
         required_defaults = []
+        destinations = JarDestinations(BootstrapManifestError, groups, reserve_loader=True)
         for package in packages:
             membership_id = getattr(package, "membership_id", None)
             state = int(getattr(package, "optional", 0) or 0)
@@ -425,6 +432,14 @@ class BootstrapManifest:
                 modtype,
                 native_downloads,
             )
+            if state != 2 or grouped:
+                side = getattr(package, "side", "BOTH")
+                if owner == "launcher" and technic_native:
+                    destinations.add_archive(package, side, membership_id)
+                elif download["format"] == "jar" and (
+                    managed or (owner == "launcher" and getattr(package, "installed_jar_filename", None))
+                ):
+                    destinations.add(download["path"].removeprefix("mods/"), side, membership_id)
             package_dependencies = []
             for dependency in dependencies.get(
                 getattr(package, "mod_id", None), []

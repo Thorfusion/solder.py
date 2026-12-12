@@ -124,14 +124,13 @@ newest compatible version. Because Solder dependencies apply to the whole mod
 rather than one version, imported relationships remain until an administrator
 removes them.
 
-If a manual mod already has the same slug, the import links that existing mod
-to the Modrinth project. Existing local versions, build selections, metadata,
-and repository files are preserved. A mod already managed by Maven or another
-Modrinth project is not silently reassigned.
+If a manual mod already has the same slug, the import links that mod to the
+Modrinth project. For different slugs, open the existing `MOD` entry and use
+**Link Modrinth** with the upstream URL, slug, or project ID.
 
-If the slugs differ, open the existing `MOD` entry and use **Link Modrinth**
-with the upstream URL, slug, or project ID. The local slug and all versions stay
-in place.
+Both methods set **Side** from Modrinth when linking. They keep the local slug,
+descriptions, versions, build selections, and files. You can edit **Side**
+afterward. Importing the project again leaves the linked mod unchanged.
 
 ### GitHub config repositories
 
@@ -149,8 +148,11 @@ it like a manually registered config package.
 ### Maven
 
 Open **Maven**, add a repository, then configure an artifact with its group ID,
-artifact ID, optional classifier, and extension. The badge shown on the mod is
-the configured Maven repository name.
+artifact ID, optional classifier, and extension. The slug uses the mod name.
+Select **Append repository name to slug** to distinguish two mods with the
+same name. The repository badge is shown either way. A matching manual mod
+is linked in place and keeps its existing files and versions. A slug already
+owned by another integration is rejected.
 
 Minecraft mapping determines which upstream releases are offered:
 
@@ -313,7 +315,20 @@ user-added files in `mods/` should be removed during pack updates.
 
 ## Delete with care
 
-Removing a mod from one build only removes that build membership. Deleting a
-mod version affects every build that selected it. Deleting the mod removes all
-of its versions, dependencies, and related integration configuration from the
-database; repository files should be treated as separately backed-up user data.
+Removing a mod from a build only removes that build membership. In the mod
+library, **Delete** removes a version from every build that uses it. **Delete Mod**
+removes all its versions, dependencies and integration settings.
+
+By default, deleting a mod or version also removes its matching ZIP and JAR
+files from the local `mods/` folder and configured S3/R2 bucket. Uncheck
+**Also delete ZIP and JAR files** to keep the files. Files still used by
+another version are kept. Reimporting a provider release can reuse retained
+files when the JAR bytes, archive contents and install paths match.
+
+Bucket cleanup requires permission to read object metadata (`HeadObject`)
+and delete files (`DeleteObject`). The provider must support conditional
+deletion with `If-Match`. If an object's ETag changes during cleanup,
+solder.py keeps the replacement.
+
+If storage cleanup fails, the library deletion still takes effect and the
+server log identifies the failed files.

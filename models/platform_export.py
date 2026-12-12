@@ -14,6 +14,7 @@ import zipfile
 
 import requests
 
+from .advanced_optional import AdvancedOptional
 from .compatibility import (
     normalize_modloader,
     resolved_minecraft_versions,
@@ -26,6 +27,7 @@ from .distribution import (
     DistributionExport, DistributionExportError, FileDirectorExport, PackwizExport,
 )
 from .export_ownership import ExportOwnership
+from .jar_destinations import JarDestinations
 from .integration import (
     IntegrationError,
     ModrinthProvider,
@@ -96,6 +98,7 @@ class DownloaderRelease:
     curseforge_dependencies: tuple["CurseForgeFile", ...] = ()
     maven: MavenLoaderFile | None = None
     companion_jar: NativeModrinthFile | None = None
+    curseforge_filename: str | None = None
 
     @property
     def has_modrinth_file_only(self):
@@ -557,6 +560,7 @@ class PlatformPackExport:
             version=file.display_name,
             default=default,
             curseforge_file_id=file.file_id,
+            curseforge_filename=file.filename,
             curseforge_dependencies=tuple(dependencies),
         )
 
@@ -1080,6 +1084,8 @@ class PlatformPackExport:
     @classmethod
     def _mrpack_file_entry(cls, file, package=None):
         filename, sha1, sha512 = cls._validate_native_file(file)
+        if installed_name := getattr(package, "installed_jar_filename", None):
+            filename = cls._safe_filename(installed_name)
         return {
             "path": f"mods/{filename}",
             "hashes": {"sha1": sha1, "sha512": sha512},
@@ -1235,6 +1241,15 @@ class PlatformPackExport:
     ):
         """Share configuration and snapshot generation across every export."""
         delivery = cls.delivery_mode(delivery, default="hosted")
+        # Platform exports already check their exact native/downloader split.
+        # A channel URL can point to another build, checked when it is served.
+        if delivery == "hosted" and not platform and selector == "build" and snapshot_packages:
+            groups = AdvancedOptional.get_active_groups_for_packages(build.id, snapshot_packages)
+            destinations = JarDestinations(PlatformExportError, groups, reserve_loader=True)
+            destinations.add_packages(
+                package for package in snapshot_packages
+                if target == "auto" or package.side in ("BOTH", target.upper())
+            )
         manifests = {}
         manifest_file = None
         if delivery == "bundled":
@@ -1784,7 +1799,6 @@ class PlatformPackExport:
         launcher_memberships = set()
         launcher_projects = set()
         if launcher_handles_modrinth:
-            paths = set()
             for package in native_packages:
                 if cls._optional_state(package) == 2:
                     continue
@@ -1792,11 +1806,6 @@ class PlatformPackExport:
                 if native_file is None:
                     continue
                 entry = cls._mrpack_file_entry(native_file, package)
-                if entry["path"] in paths:
-                    raise PlatformExportError(
-                        "Multiple Modrinth files use the same destination path."
-                    )
-                paths.add(entry["path"])
                 handled_ids.add(id(package))
                 launcher_projects.add(str(package.integration_project_id))
                 if getattr(package, "membership_id", None) is not None:
@@ -1841,7 +1850,7 @@ class PlatformPackExport:
     @classmethod
     def _active_export_overrides(
         cls, overrides, source_mode, packages=(), optional_groups=(), *,
-        launcher_handles_optional=True, downloader=None,
+        launcher_handles_optional=True, launcher_handles_filenames=True, downloader=None,
     ):
         grouped_memberships = {
             item.build_modversion_id
@@ -1850,12 +1859,19 @@ class PlatformPackExport:
         loader_projects = {
             str(package.integration_project_id)
             for package in packages
-            if (
-                package.membership_id in grouped_memberships
+            if str(package.integration_provider or "").upper() == "MODRINTH" and (
+                not package.integration_version_id
+                or package.membership_id in grouped_memberships
                 or (not launcher_handles_optional and cls._optional_state(package) == 1)
+                or (not launcher_handles_filenames and getattr(package, "installed_jar_filename", None))
             )
-            and str(package.integration_provider or "").upper() == "MODRINTH"
         }
+        # A global sync mapping would otherwise insert the latest release
+        # alongside a forced local version whose native link is suppressed.
+        loader_projects.update(
+            project_id for package in packages
+            if (project_id := getattr(package, "tracking_modrinth_project_id", None))
+        )
         if str(downloader or "").strip().lower().startswith(("solderpyloader:maven:", "solderpyloader:modrinth:")):
             # The bundled Loader JAR and its Relauncher dependency already have an
             # install source. A sync mapping must not add a second copy.
@@ -2237,6 +2253,7 @@ class PlatformPackExport:
                 ],
                 build.minecraft,
                 build.modloader,
+                allow_missing=True,
             )
         except IntegrationError as error:
             raise PlatformExportError(
@@ -2397,6 +2414,7 @@ class PlatformPackExport:
             delivery = cls.config_delivery(spec, delivery)
 
         written_paths = {"instance.cfg", "mmc-pack.json", ".minecraft/"}
+        destinations = JarDestinations(PlatformExportError, optional_groups)
         try:
             with cls._zip_archive() as (archive, target):
                 target.writestr(
@@ -2421,21 +2439,19 @@ class PlatformPackExport:
                                 "CLIENT": ".minecraft",
                                 "SERVER": None,
                             },
+                            jar_destinations=destinations,
                         )
                 else:
+                    destinations.add_packages(plan.downloader_packages)
                     for downloader_file in (
                         spec.maven or spec.modrinth,
                         *spec.modrinth_dependencies,
                     ):
                         downloader_filename = cls._safe_filename(downloader_file.filename)
+                        destinations.add(downloader_filename, "CLIENT")
                         destination = (
                             f".minecraft/mods/{downloader_filename}"
                         )
-                        if destination in written_paths:
-                            raise PlatformExportError(
-                                "A downloader dependency has a conflicting filename."
-                            )
-                        written_paths.add(destination)
                         cls._write_native_file(
                             target,
                             downloader_file,
@@ -2591,14 +2607,17 @@ class PlatformPackExport:
             http=http,
         )
         files = list(plan.native_entries)
-        existing_paths = {entry["path"] for entry in files}
+        destinations = JarDestinations(PlatformExportError, optional_groups)
+        destinations.add_packages(plan.downloader_packages)
+        installed_names = {
+            str(package.integration_project_id): package.installed_jar_filename
+            for package in packages
+            if getattr(package, "installed_jar_filename", None) and package.integration_provider == "MODRINTH"
+        }
         for override, native_file in override_files:
             entry = cls._mrpack_file_entry(native_file, override)
-            if entry["path"] in existing_paths:
-                raise PlatformExportError(
-                    f'{override.name} conflicts with another Modrinth file.'
-                )
-            existing_paths.add(entry["path"])
+            if installed_name := installed_names.get(str(override.modrinth_project_id)):
+                entry["path"] = f"mods/{cls._safe_filename(installed_name)}"
             files.append(entry)
         spec = cls.resolve_downloader(
             downloader,
@@ -2611,21 +2630,16 @@ class PlatformPackExport:
         if spec is not None:
             delivery = cls.config_delivery(spec, delivery, "modrinth")
             if spec.maven is not None:
-                if "mods/!solderpy-loader.jar" in existing_paths:
-                    raise PlatformExportError(
-                        "The downloader conflicts with another Modrinth file."
-                    )
-                existing_paths.add("mods/!solderpy-loader.jar")
+                destinations.add("!solderpy-loader.jar")
             for native_file in (spec.modrinth, *spec.modrinth_dependencies):
                 if native_file is None:
                     continue
-                entry = cls._mrpack_file_entry(native_file)
-                if entry["path"] in existing_paths:
-                    raise PlatformExportError(
-                        "The downloader or a dependency conflicts with another Modrinth file."
-                    )
-                existing_paths.add(entry["path"])
-                files.append(entry)
+                files.append(cls._mrpack_file_entry(native_file))
+
+        for entry in files:
+            for side, support in entry["env"].items():
+                if support != "unsupported":
+                    destinations.add(entry["path"].removeprefix("mods/"), side)
 
         index = {
             "formatVersion": 1,
@@ -2698,6 +2712,9 @@ class PlatformPackExport:
         export_overrides = cls._active_export_overrides(
             export_overrides, source_mode, packages, optional_groups,
             downloader=downloader,
+            # CurseForge's manifest has no destination filename field. Use the
+            # selected downloader for releases that must keep a custom name.
+            launcher_handles_filenames=False,
             launcher_handles_optional=(
                 str(downloader or "").strip().partition(":")[0].lower()
                 != "solderpyloader"
@@ -2753,7 +2770,13 @@ class PlatformPackExport:
         manifest_files = []
         selected_projects = {}
         bundled_loader = spec.maven or spec.modrinth
-        if bundled_loader is None:
+        destinations = JarDestinations(PlatformExportError, optional_groups)
+        destinations.add_packages(plan.downloader_packages)
+        if bundled_loader is not None:
+            destinations.add("!solderpy-loader.jar", "CLIENT")
+        else:
+            if spec.release.curseforge_filename:
+                destinations.add(spec.release.curseforge_filename, "CLIENT")
             manifest_files.append({
                 "projectID": spec.curseforge_project_id,
                 "fileID": spec.curseforge_file_id,
@@ -2770,6 +2793,8 @@ class PlatformPackExport:
                     "selected downloader."
                 )
             selected_projects[dependency.project_id] = dependency.file_id
+            if dependency.filename:
+                destinations.add(dependency.filename, "CLIENT")
             manifest_files.append(
                 {
                     "projectID": dependency.project_id,
@@ -2786,6 +2811,8 @@ class PlatformPackExport:
                     f'{override.name} conflicts with the selected downloader.'
                 )
             selected_projects[file.project_id] = file.file_id
+            if file.filename:
+                destinations.add(file.filename, "CLIENT")
             manifest_files.append(
                 {
                     "projectID": file.project_id,

@@ -301,6 +301,7 @@ class ExistingModLinkTests(unittest.TestCase):
             provider="MODRINTH",
             project_id="PROJECT",
             title="Upstream project",
+            side="SERVER",
             available=True,
             distribution_allowed=True,
         )
@@ -321,7 +322,25 @@ class ExistingModLinkTests(unittest.TestCase):
 
         self.assertIs(result, linked)
         self.assertIs(returned_project, project)
-        link.assert_called_once_with(9, "MODRINTH", "PROJECT")
+        link.assert_called_once_with(9, "MODRINTH", "PROJECT", side="SERVER")
+
+    def test_link_github_config_keeps_its_local_side(self):
+        mod = SimpleNamespace(
+            id=9, modtype="CONFIG", side="SERVER",
+            integration_provider=None, integration_project_id=None,
+        )
+        project = SimpleNamespace(
+            provider=GITHUB, project_id="123", side="BOTH",
+            available=True, distribution_allowed=True,
+        )
+        with (
+            patch("models.integration.GitHubProvider.resolve_project", return_value=project),
+            patch("models.integration.Mod.get_by_integration", return_value=None),
+            patch("models.integration.Mod.link_integration", return_value=mod) as link,
+        ):
+            ModIntegration.link_existing(mod, GITHUB, "owner/config", 7)
+
+        link.assert_called_once_with(9, GITHUB, "123", side=None)
 
     def test_github_link_is_rejected_for_a_normal_mod(self):
         mod = SimpleNamespace(
@@ -389,6 +408,39 @@ class ExistingModLinkTests(unittest.TestCase):
         self.assertEqual(new.call_args.args[0:3], (9, "1.7.10-v2.0", "1.7.10"))
         self.assertEqual(new.call_args.args[7], "0")
         self.assertEqual(new.call_args.kwargs["integration_version_id"], "a" * 64)
+
+    def test_github_compatibility_survives_library_ref_and_latest_tag_imports(self):
+        mod = SimpleNamespace(
+            id=9, name="config", modtype="CONFIG", integration_provider=GITHUB,
+            integration_project_id="42",
+        )
+        external = GitHubProvider._external(
+            SimpleNamespace(repository_id="42", name="config", full_name="test/config"),
+            "v2", "b" * 40, "a" * 64, "1.7.10", "FORGE",
+        )
+        provider = Mock()
+        provider.get_version.return_value = provider.resolve_ref.return_value = external
+        provider.list_versions.return_value = [external]
+        provider.build_config_package.side_effect = lambda _, path: path.write_bytes(b"config")
+        games = ["1.7.10", "1.12.2"]
+        loaders = ["FORGE", "FABRIC"]
+        for method, args in (
+            (ModIntegration.materialize_for_management, (mod, external.version_id, games, loaders)),
+            (ModIntegration.materialize_github_ref, (mod, games, loaders, "main", "v2")),
+            (ModIntegration.materialize_latest_github_tag, (mod, games, loaders)),
+        ):
+            with (
+                self.subTest(method=method.__name__),
+                tempfile.TemporaryDirectory() as directory,
+                patch("models.integration.provider_for_user", return_value=provider),
+                patch("models.integration.Modversion.version_exists", return_value=False),
+                patch("models.integration.Modversion.get_by_integration", return_value=None),
+                patch("models.integration.Modversion.new") as new,
+            ):
+                method(*args, 7, directory)
+                self.assertTrue(Path(directory, "config", "config-MULTI-v2.zip").is_file())
+                self.assertEqual(new.call_args.args[1:3], ("MULTI-v2", "1.7.10,1.12.2"))
+                self.assertEqual(new.call_args.kwargs["modloader"], "FORGE,FABRIC")
 
 
 if __name__ == "__main__":

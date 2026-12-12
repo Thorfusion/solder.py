@@ -6,6 +6,19 @@ from .database import Database
 _PROVIDER = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 _VERSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,191}$")
 
+# Forced links still participate in management's update checks. For delivery
+# they must look like local packages, even if an upstream URL was cached.
+TRACKING_LINK_JOIN = """LEFT JOIN modversion_provider_ids AS tracking_link
+    ON tracking_link.modversion_id = modversions.id
+   AND tracking_link.provider = mods.integration_provider
+   AND tracking_link.project_id = mods.integration_project_id
+   AND tracking_link.version_id = modversions.integration_version_id"""
+
+DELIVERY_PROVIDER_COLUMNS = """
+    CASE WHEN tracking_link.modversion_id IS NULL THEN mods.integration_provider END AS integration_provider,
+    CASE WHEN tracking_link.modversion_id IS NULL THEN mods.integration_project_id END AS integration_project_id,
+    CASE WHEN tracking_link.modversion_id IS NULL THEN modversions.integration_version_id END AS integration_version_id"""
+
 
 class ModversionProviderIdError(ValueError):
     """Raised when a provider version identifier cannot be stored."""
@@ -132,15 +145,7 @@ class ModversionProviderId:
             )
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                """INSERT INTO modversion_provider_ids
-                          (modversion_id, provider, project_id, version_id)
-                   VALUES (%s, %s, %s, %s)
-                   ON DUPLICATE KEY UPDATE
-                       project_id = VALUES(project_id),
-                       version_id = VALUES(version_id)""",
-                (int(modversion_id), provider, project_id, version_id),
-            )
+            cls.store(cursor, modversion_id, provider, project_id, version_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -149,6 +154,18 @@ class ModversionProviderId:
             cursor.close()
             conn.close()
         return version_id
+
+    @staticmethod
+    def store(cursor, modversion_id, provider, project_id, version_id):
+        cursor.execute(
+            """INSERT INTO modversion_provider_ids
+                      (modversion_id, provider, project_id, version_id)
+               VALUES (%s, %s, %s, %s)
+               ON DUPLICATE KEY UPDATE
+                   project_id = VALUES(project_id),
+                   version_id = VALUES(version_id)""",
+            (int(modversion_id), provider, project_id, version_id),
+        )
 
     @classmethod
     def delete(cls, modversion_id, provider):

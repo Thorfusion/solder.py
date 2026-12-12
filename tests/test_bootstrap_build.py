@@ -8,7 +8,7 @@ from tests.environment import configure_test_environment
 
 configure_test_environment()
 
-from models.bootstrap_manifest import BootstrapManifest
+from models.bootstrap_manifest import BootstrapManifest, BootstrapManifestError
 from tests.test_bootstrap_manifest import build, group, modpack, package
 
 
@@ -114,6 +114,44 @@ class BootstrapBuildTests(unittest.TestCase):
             [item["install_owner"] for item in manifest["packages"]],
             ["launcher", "launcher", "loader"],
         )
+
+    def test_curseforge_sync_keeps_an_unlinked_version_with_the_loader(self):
+        self.overrides.return_value = [SimpleNamespace(modrinth_project_id="project-mapped")]
+        selected = self.native(1, 11, "mapped")
+        selected.integration_version_id = None
+        manifest = self.render([selected], platform="curseforge")
+        self.assertEqual(manifest["packages"][0]["install_owner"], "loader")
+
+    def test_loader_rejects_collisions_with_another_jar_and_its_own_runtime(self):
+        selected = package(1, 11, "helper")
+        selected.installed_jar_filename = "MOD-1.0.jar"
+        with self.assertRaisesRegex(BootstrapManifestError, "installed JAR filename"):
+            self.render([selected, package(2, 12, "mod")])
+        selected.installed_jar_filename = "!SolderPy-Loader.jar"
+        with self.assertRaisesRegex(BootstrapManifestError, "installed JAR filename"):
+            self.render([selected])
+
+    def test_exactly_one_choices_can_share_an_install_path(self):
+        selected = package(1, 11, "helper", 2)
+        selected.installed_jar_filename = "MOD-1.0.jar"
+        options = group(1, 11)
+        options.items.append(group(1, 12).items[0])
+        self.groups.return_value = [options]
+        manifest = self.render([selected, package(2, 12, "mod", 2)])
+        self.assertEqual(len(manifest["packages"]), 2)
+
+    def test_technic_native_and_loader_installs_share_the_same_directory(self):
+        optional = package(1, 11, "helper", 1)
+        optional.installed_jar_filename = "ORIGINAL.jar"
+        native = package(2, 12, "mod")
+        native.archive_jar_path = "original.jar"
+        with self.assertRaisesRegex(BootstrapManifestError, "installed JAR filename"):
+            self.render([optional, native], platform="technic", technic_native=True)
+
+    def test_technic_native_unknown_zip_path_does_not_reserve_raw_jar_name(self):
+        optional = package(1, 11, "helper", 1)
+        optional.installed_jar_filename = "MOD-1.0.jar"
+        self.render([optional, package(2, 12, "mod")], platform="technic", technic_native=True)
 
     def test_api_keeps_existing_curseforge_mapping_inference(self):
         self.overrides.return_value = [

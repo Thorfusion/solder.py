@@ -1,3 +1,4 @@
+from contextlib import closing, contextmanager
 from os import getenv
 import os
 
@@ -40,6 +41,22 @@ class DatabaseUnavailable(ServiceUnavailable):
     description = "Database unavailable"
 
 
+@contextmanager
+def transaction():
+    conn = Database.get_connection()
+    if conn is None:
+        raise DatabaseUnavailable()
+    try:
+        with closing(conn.cursor(dictionary=True)) as cur:
+            yield cur
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 class Database:
     TABLE_OPTIONS = (
         " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
@@ -60,6 +77,7 @@ class Database:
         "modversion_provider_ids",
         "modversion_minecraft_versions",
         "mod_bootstrap_settings",
+        "mod_integration_settings",
         "modpack_bootstrap_settings",
         "publishing_provider_accounts",
         "modpack_publication_targets",
@@ -189,7 +207,10 @@ class Database:
 
     MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL = """CREATE TABLE IF NOT EXISTS modversion_download_overrides (
         modversion_id INT NOT NULL PRIMARY KEY,
-        jar_url VARCHAR(2048) NOT NULL,
+        jar_url VARCHAR(2048) NULL,
+        installed_jar_filename VARCHAR(255) NULL,
+        archive_jar_path VARCHAR(255) NULL,
+        archive_md5 CHAR(32) NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )""" + TABLE_OPTIONS
@@ -234,6 +255,14 @@ class Database:
     MOD_BOOTSTRAP_SETTINGS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS mod_bootstrap_settings (
         mod_id INT NOT NULL PRIMARY KEY,
         enforce TINYINT(1) NOT NULL DEFAULT 1,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )""" + TABLE_OPTIONS
+
+    MOD_INTEGRATION_SETTINGS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS mod_integration_settings (
+        mod_id INT NOT NULL PRIMARY KEY,
+        installed_jar_filename VARCHAR(255) NULL,
+        dependency_overrides MEDIUMTEXT NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )""" + TABLE_OPTIONS
@@ -383,6 +412,7 @@ class Database:
         MODVERSION_PROVIDER_IDS_TABLE_SQL,
         MODVERSION_MINECRAFT_VERSIONS_TABLE_SQL,
         MOD_BOOTSTRAP_SETTINGS_TABLE_SQL,
+        MOD_INTEGRATION_SETTINGS_TABLE_SQL,
         MODPACK_BOOTSTRAP_SETTINGS_TABLE_SQL,
         *PUBLISHING_TABLES_SQL,
         PERSONAL_ACCESS_TOKENS_TABLE_SQL,
@@ -453,6 +483,25 @@ class Database:
     )
 
     JAR_COLUMN_MIGRATIONS = (
+        (
+            "modversion_download_overrides",
+            "installed_jar_filename",
+            "ALTER TABLE modversion_download_overrides "
+            "MODIFY jar_url VARCHAR(2048) NULL, "
+            "ADD COLUMN installed_jar_filename VARCHAR(255) NULL AFTER jar_url",
+        ),
+        (
+            "modversion_download_overrides",
+            "archive_jar_path",
+            "ALTER TABLE modversion_download_overrides "
+            "ADD COLUMN archive_jar_path VARCHAR(255) NULL",
+        ),
+        (
+            "modversion_download_overrides",
+            "archive_md5",
+            "ALTER TABLE modversion_download_overrides "
+            "ADD COLUMN archive_md5 CHAR(32) NULL",
+        ),
         (
             "modversions",
             "jarmd5",

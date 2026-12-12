@@ -47,7 +47,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         cls.client = cls.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
-        self.assertEqual(self.app_module.__version__, "1.11.0")
+        self.assertEqual(self.app_module.__version__, "1.11.1")
 
     def test_management_session_cookie_has_safe_defaults(self):
         self.assertTrue(self.app_module.app.config["SESSION_COOKIE_HTTPONLY"])
@@ -1554,6 +1554,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Example Maven", response.data)
         self.assertIn(b'data-name="Example Maven"', response.data)
+        self.assertIn(b'name="append_repository_to_slug"', response.data)
 
     def test_modversion_management_page_shows_stored_metadata(self):
         with self.client.session_transaction() as flask_session:
@@ -1694,6 +1695,28 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertIn(
             "example-pack_2.0.csv", response.headers["Content-Disposition"]
         )
+
+    def test_modrinth_browser_and_manifest_forward_link_permission(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["token"] = "valid-test-token"
+
+        manifest = Mock(includes_maven=False)
+        manifest.import_all.return_value = SimpleNamespace(created=0, existing=0, errors=[])
+        for allowed in (True, False):
+            with (
+                self.subTest(manage=allowed),
+                patch("asite.Session.verify_session", return_value=True),
+                patch("asite.Session.get_user_id", return_value=7),
+                patch("asite.User._permissions_for_token", return_value={
+                    "mods_create": 1, "mods_manage": int(allowed), "solder_full": 0,
+                }),
+                patch("asite.ModIntegration.import_project", return_value=(Mock(id=4), True)) as create,
+                patch("asite.IntegrationManifest.parse", return_value=manifest),
+            ):
+                self.client.post("/integrations", data={"import_project": "1", "project_id": "PROJECT"})
+                self.assertIs(create.call_args.kwargs["can_link_existing"], allowed)
+                self.client.post("/integrations/manifest")
+                manifest.import_all.assert_called_with(7, can_link_existing=allowed)
 
     def test_maven_manifest_requires_environment_permission(self):
         with self.client.session_transaction() as flask_session:
@@ -1839,6 +1862,9 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=SimpleNamespace(version=SimpleNamespace(id=33)),
             ) as materialize,
             patch(
+                "asite.ModDependency.inherited_for_build", return_value={9: {"LIB": {"fork"}}}
+            ) as rules,
+            patch(
                 "asite.Build_modversion.update_all_compatible", return_value=2
             ) as update_all,
         ):
@@ -1847,7 +1873,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 302)
-        materialize.assert_called_once_with(9, "7", "LATEST")
+        rules.assert_called_once_with("7")
+        materialize.assert_called_once_with(
+            9, "7", "LATEST", build=build, build_rules=rules.return_value
+        )
         update_all.assert_called_once_with("7", {9: 33})
 
     def test_check_updates_marks_rows_without_importing_or_updating(self):
@@ -2558,6 +2587,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 jar_md5,
                 modloader=["FORGE", "FABRIC"],
                 jarfilesize=len(jar_data),
+                archive_jar_path="browser-name.jar",
             )
             artifact_dir = Path(directory, "example-mod")
             self.assertEqual(
@@ -2859,7 +2889,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                 data={
                     "sync_github_ref_submit": "1",
                     "github_minecraft": "1.7.10",
-                    "github_modloader": "FORGE",
+                    "github_modloader": ["FORGE", "FABRIC"],
                     "github_ref": "main",
                     "github_version": "2.0",
                 },
@@ -2870,7 +2900,7 @@ class ApplicationSmokeTests(unittest.TestCase):
         sync.assert_called_once_with(
             mod,
             "1.7.10",
-            "FORGE",
+            "FORGE,FABRIC",
             "main",
             "2.0",
             7,
@@ -2906,6 +2936,7 @@ class ApplicationSmokeTests(unittest.TestCase):
                     "integration_version_id": "VERSION",
                     "integration_minecraft": "1.21.1",
                     "integration_modloader": "FABRIC",
+                    "installed_jar_filename": "+unimixins.jar",
                 },
             )
 
@@ -2920,6 +2951,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             "./mods/",
             r2_client=None,
             r2_bucket=None,
+            installed_jar_filename="+unimixins.jar",
         )
 
     def test_verify_zip_recalculates_hash_and_size_from_configured_repository(self):

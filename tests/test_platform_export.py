@@ -1077,10 +1077,7 @@ class PlatformPackExportTests(unittest.TestCase):
             )
             with (
                 self.subTest(optional_state=optional_state),
-                patch(
-                    "models.platform_export.ModrinthProvider.get_versions",
-                    return_value={},
-                ),
+                patch.object(ModrinthProvider, "_request_json", return_value=[]),
             ):
                 arguments = (
                     build(), [selected], "filedirector:V3i1l5tv",
@@ -1109,6 +1106,31 @@ class PlatformPackExportTests(unittest.TestCase):
                     [entry["url"] for entry in bundle["url"]],
                     [REPOSITORY + "native-mod/native-mod-1.0.jar"],
                 )
+
+    def test_missing_modrinth_versions_are_allowed_only_for_download_fallback(self):
+        project_versions = [("project123", "version123")]
+        with patch.object(ModrinthProvider, "_request_json", return_value=[]):
+            with self.assertRaisesRegex(IntegrationError, "no longer available"):
+                ModrinthProvider().get_versions(project_versions, "1.7.10", "FORGE")
+        with patch.object(ModrinthProvider, "_request_json", return_value={}):
+            with self.assertRaisesRegex(PlatformExportError, "could not be verified"):
+                PlatformPackExport.native_modrinth_files(build(), [modrinth_package()])
+
+    def test_partial_batch_keeps_available_native_files_and_checks_project_identity(self):
+        available = modrinth_package()
+        missing = replace(available, integration_project_id="other", integration_version_id="absent")
+        response = {
+            "id": "version123", "project_id": "project123",
+            "game_versions": ["1.7.10"], "loaders": ["forge"],
+            "files": [{"filename": "native.jar", "url": "https://cdn.modrinth.com/data/native.jar",
+                       "hashes": {"sha1": SHA1, "sha512": SHA512}, "size": 10}],
+        }
+        with patch.object(ModrinthProvider, "_request_json", return_value=[response]):
+            files = PlatformPackExport.native_modrinth_files(build(), [available, missing])
+            self.assertEqual(list(files), ["version123"])
+            response["project_id"] = "unrelated"
+            with self.assertRaisesRegex(PlatformExportError, "could not be verified"):
+                PlatformPackExport.native_modrinth_files(build(), [available, missing])
 
     def test_mrpack_hosted_filedirector_keeps_advanced_choices(self):
         for optional_state in (0, 1, 2):
@@ -1822,6 +1844,68 @@ class PlatformPackExportTests(unittest.TestCase):
             ),
             (disabled_for_solder,),
         )
+
+    def test_forced_version_uses_local_file_even_with_global_sync_enabled(self):
+        selected = package(tracking_modrinth_project_id="unverified")
+        blocked = SimpleNamespace(modrinth_project_id="unverified")
+        other = SimpleNamespace(modrinth_project_id="another")
+        for mode in ("hybrid", "solder"):
+            with self.subTest(mode=mode):
+                active = PlatformPackExport._active_export_overrides(
+                    [blocked, other], mode, [selected]
+                )
+                self.assertEqual(active, (other,))
+                plan = PlatformPackExport._package_plan(
+                    build(), [selected], mode, launcher_handles_modrinth=True
+                )
+                self.assertEqual(plan.downloader_packages, (selected,))
+                self.assertEqual(plan.native_entries, ())
+
+    def test_unlinked_release_keeps_local_delivery_with_sync_enabled(self):
+        selected = replace(manually_synced_package(), integration_version_id=None)
+        for mode in ("hybrid", "solder"):
+            for render, downloader, kwargs in (
+                (PlatformPackExport.render_mrpack, "filedirector:V3i1l5tv", {}),
+                (PlatformPackExport.render_curseforge, "filedirector:6436962", {"curseforge_api_key": "test"}),
+            ):
+                with self.subTest(mode=mode, export=render.__name__), patch.object(
+                    ModrinthProvider, "get_versions", side_effect=AssertionError("Unlinked lookup"),
+                ):
+                    archive = render(
+                        build(), [selected], downloader, REPOSITORY, "./mods/", APPLICATION,
+                        delivery="bundled", source_mode=mode, export_overrides=[export_override()], **kwargs,
+                    )
+                    with archive, zipfile.ZipFile(archive) as result:
+                        bundle = json.loads(result.read("overrides/config/mod-director/solder.bundle.json"))
+                        self.assertEqual([row["url"] for row in bundle["url"]],
+                                         [REPOSITORY + "native-mod/native-mod-1.0.jar"])
+                        if "manifest.json" in result.namelist():
+                            files = json.loads(result.read("manifest.json"))["files"]
+                            self.assertNotIn(706505, [row["projectID"] for row in files])
+
+    def test_mrpack_compares_downloader_and_native_destinations_case_insensitively(self):
+        for filename in ("NATIVE-mod.jar", "!MOD-director-launchwrapper-1.9.1.jar"):
+            with self.subTest(filename=filename), patch.object(
+                ModrinthProvider, "get_versions", return_value={"version123": external_version()},
+            ), self.assertRaisesRegex(PlatformExportError, "installed JAR filename"):
+                PlatformPackExport.render_mrpack(
+                    build(), [modrinth_package(), package(installed_jar_filename=filename)],
+                    "filedirector:V3i1l5tv", REPOSITORY, "./mods/", APPLICATION,
+                )
+
+    def test_curseforge_downloader_filename_is_reserved_when_known(self):
+        with self.assertRaisesRegex(PlatformExportError, "installed JAR filename"):
+            PlatformPackExport.render_curseforge(
+                build(), [package(installed_jar_filename="DOWNLOADER-6436962.jar")],
+                "filedirector:6436962", REPOSITORY, "./mods/", APPLICATION,
+                curseforge_api_key="test",
+            )
+
+    def test_hosted_loader_config_rejects_a_reserved_filename(self):
+        with self.assertRaisesRegex(PlatformExportError, "installed JAR filename"):
+            PlatformPackExport.render_solderpy_loader(
+                build(), APPLICATION, packages=[package(installed_jar_filename="!RELAUNCHER.jar")],
+            )
 
     def test_mrpack_solder_only_routes_every_mod_through_bundled_config(self):
         archive = PlatformPackExport.render_mrpack(

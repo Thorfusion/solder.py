@@ -287,11 +287,14 @@ build-specific optional status and declared dependencies:
 GET /api/modpack/example-pack/recommended?target=server
 ```
 
-Supplying an installed build in `from` also returns package-level additions,
-updates and removals:
+Trusted updaters can request package additions, updates and removals using
+`from`. This comparison requires a personal token with `modpacks_manage`
+and access to the pack. The dedicated bootstrap route still accepts `from`
+without a personal token.
 
-```text
+```http
 GET /api/modpack/example-pack/latest?target=server&from=1.0
+Authorization: Bearer {id}|{secret}
 ```
 
 The comparison describes Solder packages. A server updater remains responsible
@@ -715,8 +718,9 @@ R2_ACCESS_KEY=
 R2_SECRET_KEY=
 ```
 
-Object storage is enabled when `R2_BUCKET` is set. Keep credentials in the
-deployment `.env`, never in `compose.yml` or source control.
+Object storage is enabled when `R2_BUCKET` is set. To delete repository files
+from the mod library, grant the storage account `s3:DeleteObject` on `mods/*`.
+Keep credentials in the deployment `.env`, never in `compose.yml` or source control.
 
 ### Reverse proxy
 

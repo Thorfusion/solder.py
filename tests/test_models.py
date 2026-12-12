@@ -271,14 +271,16 @@ class ModelSerializationTests(unittest.TestCase):
             patch.object(Database, "get_connection", return_value=connection),
             patch.object(Mod, "get_by_id", return_value=linked) as get_by_id,
         ):
-            result = Mod.link_integration(9, "modrinth", "PROJECT")
+            result = Mod.link_integration(9, "modrinth", "PROJECT", side="CLIENT")
 
         query, parameters = cursor.execute.call_args.args
         self.assertIn("UPDATE mods", query)
         self.assertIn("integration_provider IS NULL", query)
         self.assertNotIn("modversions", query)
-        self.assertEqual(parameters[0:2], ("MODRINTH", "PROJECT"))
-        self.assertEqual(parameters[3], 9)
+        self.assertIn("side = COALESCE(%s, side)", query)
+        self.assertEqual(parameters[0:3], ("MODRINTH", "PROJECT", "CLIENT"))
+        self.assertIn("modtype = %s", query)
+        self.assertEqual(parameters[-2:], (9, "MOD"))
         connection.commit.assert_called_once_with()
         get_by_id.assert_called_once_with(9)
         self.assertIs(result, linked)
@@ -870,6 +872,7 @@ class ModelBehaviorTests(unittest.TestCase):
     def test_changing_launcher_version_syncs_build_modloader_version(self):
         connection = Mock()
         cursor = connection.cursor.return_value
+        cursor.fetchall.side_effect = [[], [{"mod_id": 1}]]
         cursor.fetchone.return_value = {
             "mod_id": 1,
             "version": "1.7.10-10.13.4.1614",
@@ -1091,10 +1094,17 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertIn(
             "UNIQUE KEY uq_modpack_publication_run_deduplication", schema
         )
-        self.assertIn(
-            "jar_url VARCHAR(2048) NOT NULL",
-            Database.MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL,
-        )
+
+    def test_sparse_download_overrides_allow_a_filename_without_a_url(self):
+        schema = Database.MODVERSION_DOWNLOAD_OVERRIDES_TABLE_SQL
+        self.assertIn("jar_url VARCHAR(2048) NULL", schema)
+        self.assertIn("installed_jar_filename VARCHAR(255) NULL", schema)
+        self.assertTrue(any(
+            table == "modversion_download_overrides"
+            and column == "installed_jar_filename"
+            and "MODIFY jar_url VARCHAR(2048) NULL" in repair
+            for table, column, repair in Database.JAR_COLUMN_MIGRATIONS
+        ))
 
     @patch("models.database.db_name", "solder_test")
     def test_mcil_package_type_is_migrated_to_bootstrap(self):
@@ -2106,9 +2116,11 @@ class ModelBehaviorTests(unittest.TestCase):
             patch(
                 "models.modversion.Modversion._add_required_dependencies"
             ) as add_dependencies,
+            patch.object(ModDependency, "build_state", return_value=({}, {1, 2})) as state,
         ):
             updated = Build_modversion.update_all_compatible(7)
 
+        state.assert_called_once_with(cursor, 7)
         self.assertEqual(updated, 1)
         self.assertEqual(cursor.execute.call_args.args[1], (7,))
         update_query = cursor.execute.call_args.args[0]
@@ -2126,7 +2138,7 @@ class ModelBehaviorTests(unittest.TestCase):
         connection.close.assert_called_once_with()
 
         add_dependencies.assert_called_once_with(
-            cursor, 7, "1.21.1", 1, "FABRIC"
+            cursor, 7, "1.21.1", 1, "FABRIC", build_state=state.return_value
         )
 
     def test_update_all_prefers_provider_version_over_newer_local_id(self):
@@ -2159,6 +2171,7 @@ class ModelBehaviorTests(unittest.TestCase):
             patch(
                 "models.modversion.Modversion._add_required_dependencies"
             ),
+            patch.object(ModDependency, "build_state", return_value=({}, {9})),
         ):
             updated = Build_modversion.update_all_compatible(7, {9: 102})
 
@@ -2195,6 +2208,7 @@ class ModelBehaviorTests(unittest.TestCase):
             patch(
                 "models.modversion.Modversion._add_required_dependencies"
             ) as add_dependencies,
+            patch.object(ModDependency, "build_state", return_value=({}, {1})) as state,
         ):
             updated = Build_modversion.update_all_compatible(7)
 
@@ -2206,7 +2220,7 @@ class ModelBehaviorTests(unittest.TestCase):
             ("1.7.10-10.13.4.1614", "FORGE", 7),
         )
         add_dependencies.assert_called_once_with(
-            cursor, 7, "1.7.10", 1, "FORGE"
+            cursor, 7, "1.7.10", 1, "FORGE", build_state=state.return_value
         )
 
     def test_jar_override_requires_a_plain_https_url(self):

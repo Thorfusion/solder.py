@@ -1,8 +1,9 @@
 """Build MCInstanceLoader archives from Solder builds."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -11,6 +12,7 @@ import stat
 import tempfile
 import zipfile
 
+from botocore.exceptions import ClientError
 import requests
 
 from .compatibility import (
@@ -19,8 +21,11 @@ from .compatibility import (
     version_is_compatible,
 )
 from .database import Database
+from .jar_destinations import JarDestinations
 from .mod import Mod, UploadVerificationError
+from .mod_files import publish_exclusive
 from .modversion import Modversion
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 from .repository_url import artifact_url
 
 
@@ -61,6 +66,55 @@ class _PreparedJarArtifact:
     staged_path: Path
     final_path: Path
     object_key: str
+    archive_md5: str
+    archive_jar_path: str | None
+
+
+@dataclass(frozen=True)
+class LinkJar:
+    hashes: dict[str, str]
+    size: int
+    missing: _PreparedJarArtifact | None
+    rollback: ExitStack
+    archive_jar_path: str | None = None
+
+    def publish(self, client, bucket):
+        if self.missing is None:
+            return
+        try:
+            publish_exclusive(self.missing.staged_path, self.missing.final_path, self.rollback)
+            if client is not None and bucket:
+                self._publish_remote(client, bucket)
+        except MCInstanceJarError:
+            raise
+        except Exception as error:
+            raise MCInstanceJarError("Could not publish the extracted JAR.") from error
+
+    def _publish_remote(self, client, bucket):
+        key = self.missing.object_key
+        try:
+            with self.missing.staged_path.open("rb") as source:
+                result = client.put_object(
+                    Bucket=bucket, Key=key, Body=source, ContentType="application/jar",
+                    IfNoneMatch="*",
+                )
+        except ClientError as error:
+            if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 412:
+                raise
+            # Replace an existing object, but never treat its key as newly created
+            # for rollback. Reopen the stream after the conditional request.
+            with self.missing.staged_path.open("rb") as source:
+                client.put_object(Bucket=bucket, Key=key, Body=source, ContentType="application/jar")
+            return
+        if result.get("ETag"):
+            self.rollback.callback(self._remove_remote, client, bucket, key, result["ETag"])
+
+    @staticmethod
+    def _remove_remote(client, bucket, key, etag):
+        try:
+            client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not roll back extracted JAR %r", key)
 
 
 @dataclass(frozen=True)
@@ -119,6 +173,8 @@ class MCInstancePackage:
     download_source_filesize: int | None = None
     curseforge_project_id: str | None = None
     curseforge_file_id: str | None = None
+    tracking_modrinth_project_id: str | None = None
+    installed_jar_filename: str | None = None
 
     @property
     def mod_slug(self):
@@ -249,7 +305,8 @@ class MCInstanceJar:
                 )
 
             Modversion.update_modversion_jarmd5(
-                version.id, prepared.jar_md5, prepared.jar_filesize
+                version.id, prepared.jar_md5, prepared.jar_filesize,
+                archive_md5=prepared.archive_md5, archive_jar_path=prepared.archive_jar_path,
             )
             return prepared.jar_md5
         except MCInstanceJarError:
@@ -266,6 +323,66 @@ class MCInstanceJar:
         except ValueError as error:
             raise MCInstanceJarError("The mod has an invalid repository path.") from error
         return destination_folder
+
+    @classmethod
+    @contextmanager
+    def prepare_link(cls, slug, version, repository_location, local_repo_root):
+        """Stage a missing JAR, but wait for provider and database checks before publishing."""
+        root = Path(local_repo_root).resolve()
+        folder = cls._destination_folder(root, slug)
+        MCInstanceExport._validate_artifact_component(version["version"], "mod version")
+        stem = f"{slug}-{version['version']}"
+        existing = folder / f"{stem}.jar"
+        package = folder / f"{stem}.zip"
+        expected_md5 = MCInstanceExport._normal_hash(version.get("jarmd5"))
+        try:
+            if existing.is_symlink() or package.is_symlink() or (root / slug).is_symlink():
+                raise MCInstanceJarError("Cannot verify linked repository files.")
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".solder-link-", dir=folder) as staging:
+                prepared = None
+                archive_jar_path = None
+                jar = existing
+                if package.is_file() or repository_location or not (expected_md5 and existing.is_file()):
+                    # A native Modrinth download would silently omit any other ZIP payload.
+                    prepared = cls._prepare_jar_artifact(
+                        slug, version["id"], version["version"], version["md5"],
+                        repository_location, root, Path(staging), require_only_jar=True,
+                    )
+                    archive_jar_path = prepared.archive_jar_path
+                    if existing.is_file():
+                        if existing.stat().st_size != prepared.jar_filesize:
+                            raise MCInstanceJarError("The existing JAR differs from the stored ZIP.")
+                        Mod.verify_file_md5(existing, prepared.jar_md5, "the existing JAR")
+                        prepared = None
+                    else:
+                        jar = prepared.staged_path
+                digests = {
+                    "md5": hashlib.md5(usedforsecurity=False),
+                    "sha1": hashlib.sha1(usedforsecurity=False),
+                    "sha256": hashlib.sha256(),
+                    "sha512": hashlib.sha512(),
+                }
+                size = 0
+                with jar.open("rb") as source:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        if size > _MAX_PACKAGE_SIZE:
+                            raise MCInstanceJarError("The stored JAR exceeds the verification limit.")
+                        for digest in digests.values():
+                            digest.update(chunk)
+                hashes = {key: digest.hexdigest() for key, digest in digests.items()}
+                if expected_md5 and hashes["md5"] != expected_md5:
+                    raise MCInstanceJarError("The local JAR does not match the stored JAR MD5.")
+                if not size:
+                    raise MCInstanceJarError("The existing JAR is empty.")
+                with ExitStack() as rollback:
+                    yield LinkJar(hashes, size, prepared, rollback, archive_jar_path)
+                    rollback.pop_all()
+        except UploadVerificationError as error:
+            raise MCInstanceJarError(str(error)) from error
+        except OSError as error:
+            raise MCInstanceJarError("Could not read the existing mod package.") from error
 
     @classmethod
     def _prepare_jar_artifact(
@@ -309,16 +426,19 @@ class MCInstanceJar:
 
         try:
             Mod.verify_file_md5(staged_zip, expected_zip_md5, "the stored ZIP")
-            Mod.extract_jar_from_zip(
+            # Legacy versions can include spaces and '+' in their repository
+            # names. Only the temporary extraction target needs a simple name.
+            staged_jar = staging_directory / "verified.jar"
+            archive_jar_path = Mod.extract_jar_from_zip(
                 staged_zip,
-                output_name=jar_filename,
+                output_name=staged_jar.name,
                 require_only_jar=require_only_jar,
                 allow_any_jar=allow_any_jar,
+                return_archive_path=True,
             )
         except UploadVerificationError as error:
             raise MCInstanceJarError(str(error)) from error
 
-        staged_jar = staging_directory / jar_filename
         return _PreparedJarArtifact(
             version_id=int(version_id),
             jar_md5=Mod.file_md5(staged_jar),
@@ -326,6 +446,8 @@ class MCInstanceJar:
             staged_path=staged_jar,
             final_path=destination_folder / jar_filename,
             object_key=f"mods/{mod_name}/{jar_filename}",
+            archive_md5=expected_zip_md5,
+            archive_jar_path=archive_jar_path,
         )
 
     @staticmethod
@@ -383,6 +505,10 @@ class MCInstanceJar:
                        WHERE id = %s""",
                     (item.jar_md5, item.jar_filesize, item.version_id),
                 )
+                if item.archive_jar_path:
+                    Modversion.store_archive_jar_path(
+                        cur, item.version_id, item.archive_md5, item.archive_jar_path
+                    )
             cur.execute(
                 """UPDATE mods SET modtype = 'MOD'
                    WHERE id = %s AND COALESCE(modtype, 'NONE') = 'NONE'""",
@@ -551,7 +677,7 @@ class MCInstanceExport:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT builds.id AS build_id,
+                f"""SELECT builds.id AS build_id,
                           builds.version AS build_version,
                           builds.minecraft,
                           builds.forge,
@@ -568,8 +694,9 @@ class MCInstanceExport:
                           mods.description,
                           mods.side,
                           mods.modtype,
-                          mods.integration_provider,
-                          mods.integration_project_id,
+                          {DELIVERY_PROVIDER_COLUMNS},
+                          CASE WHEN tracking_link.provider = 'MODRINTH'
+                               THEN tracking_link.project_id END AS tracking_modrinth_project_id,
                           build_modversion.id AS membership_id,
                           modversions.id AS modversion_id,
                           modversions.version AS mod_version,
@@ -584,7 +711,7 @@ class MCInstanceExport:
                           modversions.md5,
                           modversions.jarmd5,
                           modversions.modloader,
-                          modversions.integration_version_id,
+                          modversion_download_overrides.installed_jar_filename,
                           modversion_download_sources.provider
                               AS download_source_provider,
                           modversion_download_sources.url
@@ -609,16 +736,20 @@ class MCInstanceExport:
                    LEFT JOIN modversions
                        ON build_modversion.modversion_id = modversions.id
                    LEFT JOIN mods ON modversions.mod_id = mods.id
+                   {TRACKING_LINK_JOIN}
+                   LEFT JOIN modversion_download_overrides
+                       ON modversion_download_overrides.modversion_id = modversions.id
                    LEFT JOIN modversion_download_sources
                        ON modversion_download_sources.modversion_id =
                           modversions.id
                       AND modversion_download_sources.provider = 'MODRINTH'
+                      AND tracking_link.modversion_id IS NULL
                    LEFT JOIN modversion_provider_ids
                        ON modversion_provider_ids.modversion_id =
                           modversions.id
                       AND modversion_provider_ids.provider = 'CURSEFORGE'
                    WHERE builds.id = %s
-                   ORDER BY mods.name ASC, modversions.id ASC""",
+                   ORDER BY mods.name ASC, modversions.id ASC""",  # nosec B608
                 (build_id,),
             )
             rows = cur.fetchall()
@@ -669,6 +800,7 @@ class MCInstanceExport:
                 integration_provider=row.get("integration_provider"),
                 integration_project_id=row.get("integration_project_id"),
                 integration_version_id=row.get("integration_version_id"),
+                installed_jar_filename=row.get("installed_jar_filename"),
                 download_source_provider=row.get("download_source_provider"),
                 download_source_url=row.get("download_source_url"),
                 download_source_filename=row.get("download_source_filename"),
@@ -677,6 +809,7 @@ class MCInstanceExport:
                 download_source_filesize=row.get("download_source_filesize"),
                 curseforge_project_id=row.get("curseforge_project_id"),
                 curseforge_file_id=row.get("curseforge_file_id"),
+                tracking_modrinth_project_id=row.get("tracking_modrinth_project_id"),
             )
             for row in rows
             if row["mod_id"] is not None
@@ -724,6 +857,7 @@ class MCInstanceExport:
         )
         resources = []
         optionals = []
+        destinations = JarDestinations(MCInstanceExportError, optional_groups)
         written_paths = {
             "metadata.packconfig",
             "resources.packconfig",
@@ -783,6 +917,10 @@ class MCInstanceExport:
 
                     raw_hash = cls._normal_hash(package.jarmd5)
                     if modtype == "MOD" and raw_hash:
+                        destinations.add(
+                            package.installed_jar_filename or package.jar_filename,
+                            package.side, package.membership_id,
+                        )
                         resource_name = f"{package.name}"
                         resources.append(
                             cls._resource(
@@ -810,6 +948,7 @@ class MCInstanceExport:
                         local_repo_root,
                         public_repo_url,
                         written_paths,
+                        jar_destinations=destinations,
                     )
 
                 target.writestr("resources.packconfig", "\n".join(resources))
@@ -879,7 +1018,7 @@ class MCInstanceExport:
         lines = [
             f"[{resource_name}]",
             "type = url",
-            f"destination = mods/{jar_name}",
+            f"destination = mods/{package.installed_jar_filename or jar_name}",
             f"url = {url}",
             f"side = {side}",
             "optional = "
@@ -983,6 +1122,7 @@ class MCInstanceExport:
         public_repo_url,
         written_paths,
         destination_prefixes=None,
+        jar_destinations=None,
     ):
         cls._validate_artifact_component(package.name, "mod slug")
         cls._validate_artifact_component(package.version, "mod version")
@@ -1029,6 +1169,12 @@ class MCInstanceExport:
                         relative = cls._safe_archive_path(
                             info.filename, package.pretty_name
                         )
+                        if (
+                            jar_destinations is not None and len(relative.parts) == 2
+                            and relative.parts[0].casefold() == "mods"
+                            and relative.suffix.casefold() == ".jar"
+                        ):
+                            jar_destinations.add(relative.name, package.side)
                         mode = (info.external_attr >> 16) & 0o170000
                         if mode == stat.S_IFLNK:
                             raise MCInstanceExportError(

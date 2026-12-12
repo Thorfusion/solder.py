@@ -8,7 +8,9 @@ from urllib.parse import urlsplit
 from .repository_url import artifact_url
 
 from .database import Database
+from .jar_destinations import JarDestinations
 from .modpack import Modpack
+from .modversion_provider_id import DELIVERY_PROVIDER_COLUMNS, TRACKING_LINK_JOIN
 
 
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -71,6 +73,7 @@ class DistributionPackage:
     download_source_filesize: int | None = None
     curseforge_project_id: str | None = None
     curseforge_file_id: str | None = None
+    installed_jar_filename: str | None = None
 
     @property
     def jar_ready(self) -> bool:
@@ -190,20 +193,19 @@ class DistributionExport:
             raise DistributionExportError("The database is unavailable.")
         cursor = conn.cursor(dictionary=True)
         try:
-            query = """SELECT modversions.id,
+            query = f"""SELECT modversions.id,
                               build_modversion.id AS membership_id,
                               modversions.version,
                               modversions.md5,
                               modversions.jarmd5,
                               modversions.jarfilesize,
+                              modversion_download_overrides.installed_jar_filename,
                               mods.name AS mod_slug,
                               mods.pretty_name,
                               mods.description,
                               mods.side,
                               mods.modtype,
-                              mods.integration_provider,
-                              mods.integration_project_id,
-                              modversions.integration_version_id,
+                              {DELIVERY_PROVIDER_COLUMNS},
                               modversion_download_sources.provider
                                   AS download_source_provider,
                               modversion_download_sources.url
@@ -225,15 +227,19 @@ class DistributionExport:
                        INNER JOIN modversions
                            ON modversions.id = build_modversion.modversion_id
                        INNER JOIN mods ON mods.id = modversions.mod_id
+                       {TRACKING_LINK_JOIN}
+                       LEFT JOIN modversion_download_overrides
+                           ON modversion_download_overrides.modversion_id = modversions.id
                        LEFT JOIN modversion_download_sources
                            ON modversion_download_sources.modversion_id =
                               modversions.id
                           AND modversion_download_sources.provider = 'MODRINTH'
+                          AND tracking_link.modversion_id IS NULL
                        LEFT JOIN modversion_provider_ids
                            ON modversion_provider_ids.modversion_id =
                               modversions.id
                           AND modversion_provider_ids.provider = 'CURSEFORGE'
-                       WHERE build_modversion.build_id = %s"""
+                       WHERE build_modversion.build_id = %s"""  # nosec B608
             parameters = [build_id]
             if mod_slug is not None:
                 query += " AND mods.name = %s"
@@ -270,6 +276,7 @@ class DistributionExport:
             integration_provider=row.get("integration_provider"),
             integration_project_id=row.get("integration_project_id"),
             integration_version_id=row.get("integration_version_id"),
+            installed_jar_filename=row.get("installed_jar_filename"),
             download_source_provider=row.get("download_source_provider"),
             download_source_url=row.get("download_source_url"),
             download_source_filename=row.get("download_source_filename"),
@@ -365,7 +372,7 @@ class PackwizExport:
         )
         lines = [
             f"name = {cls._toml_string(package.pretty_name)}",
-            f"filename = {cls._toml_string(package.jar_filename)}",
+            f"filename = {cls._toml_string(package.installed_jar_filename or package.jar_filename)}",
             f"side = {cls._toml_string(side)}",
             "",
             "[download]",
@@ -399,6 +406,7 @@ class PackwizExport:
         lines = ['hash-format = "sha256"']
         excluded = 0
         seen_slugs = set()
+        destinations = JarDestinations(DistributionExportError)
         for package in packages:
             if not package.jar_ready:
                 excluded += 1
@@ -408,6 +416,7 @@ class PackwizExport:
                     "The build contains more than one version of a mod."
                 )
             seen_slugs.add(package.mod_slug)
+            destinations.add(package.installed_jar_filename or package.jar_filename, package.side)
             metadata = cls.mod_toml(
                 package,
                 public_repo_url,
@@ -486,6 +495,7 @@ class FileDirectorExport:
 
         ordered_packages = sorted(enumerate(packages), key=package_order)
         entries = []
+        destinations = JarDestinations(DistributionExportError, optional_groups)
         for _index, package in ordered_packages:
             grouped = grouped_items.get(getattr(package, "membership_id", None))
             optional_state = int(
@@ -497,6 +507,7 @@ class FileDirectorExport:
                 continue
             if package.jar_ready:
                 filename = package.jar_filename
+                destinations.add(package.installed_jar_filename or filename, package.side, package.membership_id)
                 native_file = native_files.get(package.integration_version_id)
                 entry = {
                     "url": (
@@ -506,7 +517,7 @@ class FileDirectorExport:
                             public_repo_url, package, filename
                         )
                     ),
-                    "fileName": filename,
+                    "fileName": package.installed_jar_filename or filename,
                     "metadata": {
                         "hash": {"MD5": package.jar_md5},
                     },

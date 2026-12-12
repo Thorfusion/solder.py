@@ -87,9 +87,10 @@ from models.maven import (
 from models.mod import DuplicateModError, Mod, UploadVerificationError
 from models.mod_bootstrap_settings import ModBootstrapSettings
 from models.mod_dependency import DependencyError, ModDependency
+from models.mod_files import ModFiles
 from models.modpack import Modpack
 from models.modpack_bootstrap_settings import ModpackBootstrapSettings
-from models.modversion import IncompatibleModVersionError, MissingDependencyVersionError, Modversion
+from models.modversion import IncompatibleModVersionError, MissingDependencyVersionError, ModDeletionError, Modversion
 from models.modversion_provider_id import (
     ModversionProviderId,
     ModversionProviderIdError,
@@ -175,13 +176,14 @@ R2 = boto3.client('s3',
                   aws_secret_access_key=R2_SECRET_KEY)
 
 
-def _materialize_integration_version(mod_id, build_id, version_id):
+def _materialize_integration_version(mod_id, build_id, version_id, *, build=None, build_rules=None):
     if User.get_permission_token(session["token"], "mods_manage") == 0:
         raise IntegrationError(
             "Mod management permission is required to import a provider version."
         )
     mod = Mod.get_by_id(mod_id)
-    build = Build.get_by_id(build_id)
+    if build is None:
+        build = Build.get_by_id(build_id)
     if mod is None or build is None:
         raise IntegrationError("The selected mod or build no longer exists.")
     try:
@@ -193,6 +195,7 @@ def _materialize_integration_version(mod_id, build_id, version_id):
             UPLOAD_FOLDER,
             r2_client=R2 if R2_BUCKET else None,
             r2_bucket=R2_BUCKET,
+            _build_rules=build_rules,
         )
     except IntegrationError:
         raise
@@ -333,6 +336,7 @@ def modversion(id):
         upstream_error=upstream_error,
         legacy_modversion_adding=legacy_modversion_adding,
         enforce=ModBootstrapSettings.get(id),
+        bucket_enabled=bool(R2_BUCKET),
     )
 
 
@@ -519,7 +523,7 @@ def newmodversion(id):
         mod = Mod.get_by_id(id)
         if mod is None or mod.integration_provider not in {MODRINTH, GITHUB}:
             flash("This mod has no detachable integration.", "error")
-        elif Mod.unlink_integration(id, mod.integration_provider) is None:
+        elif not Mod.unlink_integration(id, mod.integration_provider, mod.integration_project_id):
             flash("The integration could not be disconnected.", "error")
         else:
             flash(
@@ -542,6 +546,7 @@ def newmodversion(id):
                 UPLOAD_FOLDER,
                 r2_client=R2 if R2_BUCKET else None,
                 r2_bucket=R2_BUCKET,
+                installed_jar_filename=request.form.get("installed_jar_filename"),
             )
         except IntegrationError as error:
             flash(str(error), "error")
@@ -565,7 +570,7 @@ def newmodversion(id):
             common_arguments = (
                 mod,
                 request.form.get("github_minecraft"),
-                request.form.get("github_modloader"),
+                ",".join(request.form.getlist("github_modloader")) or None,
             )
             common_keywords = {
                 "r2_client": R2 if R2_BUCKET else None,
@@ -642,14 +647,34 @@ def newmodversion(id):
         clear_api_caches()
         flash("updated " + id, "success")
         return redirect(url_for("asite.modversion", id=id))
-    if "deleteversion_submit" in request.form:
+    if "deleteversion_submit" in request.form or "deletemod_submit" in request.form:
         if User.get_permission_token(session["token"], "mods_delete") == 0:
-                return _redirect_back()
-        if "delete_id" not in request.form:
-            return redirect(url_for("asite.modversion", id=id))
-        Modversion.delete_modversion(request.form["delete_id"])
-        flash("deleted " + id, "success")
-        return redirect(url_for("asite.modversion", id=id))
+            return _redirect_back()
+        files = None
+        if request.form.get("delete_files") == "1":
+            files = ModFiles(UPLOAD_FOLDER, R2, R2_BUCKET)
+        destination = url_for("asite.modversion", id=id)
+        try:
+            if "deleteversion_submit" in request.form:
+                version_id = request.form.get("delete_id", type=int)
+                if not version_id:
+                    return redirect(destination)
+                warning = Modversion.delete_modversion(version_id, mod_id=id, files=files)
+                message = "Mod version deleted."
+            else:
+                if request.form.get("mod_delete_id") != id or not id.isdecimal():
+                    return redirect(destination)
+                warning = Mod.delete_mod(int(id), files=files)
+                message = "Mod deleted."
+                destination = url_for("asite.modlibrary")
+        except ModDeletionError as error:
+            flash(str(error), "error")
+        else:
+            if warning:
+                flash(f"{message} {warning}", "warning")
+            else:
+                flash(message, "success")
+        return redirect(destination)
     if "addtoselbuild_submit" in request.form:
         if User.get_permission_token(session["token"], "modpacks_manage") == 0:
                 return _redirect_back()
@@ -657,7 +682,7 @@ def newmodversion(id):
             return redirect(url_for("asite.modversion", id=id))
         try:
             added_dependencies = Modversion.add_modversion_to_selected_build(request.form["addtoselbuild_id"], id, "0", "1", "0")
-        except (IncompatibleModVersionError, MissingDependencyVersionError) as error:
+        except (IncompatibleModVersionError, MissingDependencyVersionError, DependencyError) as error:
             flash(str(error), "error")
             return redirect(url_for("asite.modversion", id=id))
         message = "added to marked build " + id
@@ -665,14 +690,6 @@ def newmodversion(id):
             message += " with required dependencies: " + ", ".join(added_dependencies)
         flash(message, "success")
         return redirect(url_for("asite.modversion", id=id))
-    if "deletemod_submit" in request.form:
-        if User.get_permission_token(session["token"], "mods_delete") == 0:
-                return _redirect_back()
-        if "mod_delete_id" not in request.form:
-            return redirect(url_for("asite.modversion", id=id))
-        Mod.delete_mod(request.form["mod_delete_id"])
-        flash("deleted mod" + id, "success")
-        return redirect(url_for('asite.modlibrary'))
     if "newmodvermanual_submit" in request.form:
         if not legacy_modversion_adding:
             flash(
@@ -775,9 +792,10 @@ def integrations():
         try:
             if "import_project" in request.form:
                 mod, created = ModIntegration.import_project(
-                    request.form.get("provider"),
+                    MODRINTH,
                     request.form.get("project_id"),
                     user_id,
+                    can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage", quiet=True)),
                 )
                 if created:
                     flash(f"added {mod.pretty_name} to the mod library", "success")
@@ -914,7 +932,10 @@ def import_integration_manifest():
                 raise IntegrationManifestError(
                     "Confirm permission to download and rehost Maven artifacts."
                 )
-        result = manifest.import_all(Session.get_user_id(session["token"]))
+        result = manifest.import_all(
+            Session.get_user_id(session["token"]),
+            can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage", quiet=True)),
+        )
     except IntegrationManifestError as error:
         flash(str(error), "error")
         return redirect(url_for("asite.integrations"))
@@ -996,7 +1017,6 @@ def maven():
         return redirect(url_for("asite.index"))
 
     if request.method == "POST":
-        artifact = None
         try:
             if "add_repository" in request.form:
                 if not can_manage_repositories:
@@ -1024,42 +1044,34 @@ def maven():
                     raise MavenError(
                         "Confirm that this mod may be downloaded and rehosted."
                     )
-                artifact = MavenArtifact.new(
-                    request.form.get("repository_id"),
-                    request.form.get("group_id"),
-                    request.form.get("artifact_id"),
-                    request.form.get("classifier"),
-                    request.form.get("extension", "jar"),
-                    request.form.get("version_mode"),
-                    request.form.get("version_pattern"),
-                    request.form.get("fixed_minecraft"),
-                    request.form.get("modloader"),
-                    request.form.get("slug"),
-                    request.form.get("title"),
-                    request.form.get("description"),
-                    request.form.get("author"),
-                    request.form.get("link"),
-                    request.form.get("side"),
-                )
-                if request.form.get("solderpy_loader_direct") == "1":
-                    artifact = MavenArtifact.update_solderpy_loader_direct(
-                        artifact.id, True
-                    )
-                MavenCatalog.refresh(artifact)
-                mod, _created = ModIntegration.import_project(
-                    MAVEN, str(artifact.id),
+                artifact, _, created = ModIntegration.configure_maven(
                     Session.get_user_id(session["token"]),
+                    can_link_existing=can_manage_mods,
+                    repository_id=request.form.get("repository_id"),
+                    group_id=request.form.get("group_id"),
+                    artifact_id=request.form.get("artifact_id"),
+                    classifier=request.form.get("classifier"),
+                    extension=request.form.get("extension", "jar"),
+                    version_mode=request.form.get("version_mode"),
+                    version_pattern=request.form.get("version_pattern"),
+                    fixed_minecraft=request.form.get("fixed_minecraft"),
+                    modloader=request.form.get("modloader"),
+                    title=request.form.get("title"),
+                    description=request.form.get("description"),
+                    author=request.form.get("author"),
+                    link=request.form.get("link"),
+                    side=request.form.get("side"),
+                    append_repository_to_slug=request.form.get("append_repository_to_slug") == "1",
+                    solderpy_loader_direct=request.form.get("solderpy_loader_direct") == "1",
                 )
-                MavenArtifact.attach_mod(artifact.id, mod.id)
-                flash(f"added {artifact.title} from Maven", "success")
+                if created:
+                    flash(f"Added {artifact.title} from Maven.", "success")
+                else:
+                    flash(f"Linked existing mod {artifact.slug} to Maven.", "success")
                 return redirect(url_for("asite.maven_artifact", artifact_id=artifact.id))
         except (MavenError, IntegrationError, InvalidModloaderError) as error:
-            if artifact is not None:
-                MavenArtifact.delete_unlinked(artifact.id)
             flash(str(error), "error")
         except connector.IntegrityError:
-            if artifact is not None:
-                MavenArtifact.delete_unlinked(artifact.id)
             flash("That Maven repository, artifact, or mod already exists.", "error")
         return redirect(url_for("asite.maven"))
 
@@ -1793,10 +1805,11 @@ def modpackbuild(id):
                     integrated_mods, build, user_id
                 )
                 integration_errors.extend(lookup_errors)
+                build_rules = ModDependency.inherited_for_build(id) if latest_versions else {}
                 for mod_id, latest in latest_versions.items():
                     try:
                         materialized = _materialize_integration_version(
-                            mod_id, id, latest.version_id
+                            mod_id, id, latest.version_id, build=build, build_rules=build_rules
                         )
                         preferred_versions[mod_id] = materialized.version.id
                     except IntegrationError as error:
@@ -1813,9 +1826,11 @@ def modpackbuild(id):
                             "provider update failed"
                         )
 
-            updated = Build_modversion.update_all_compatible(
-                id, preferred_versions
-            )
+            try:
+                updated = Build_modversion.update_all_compatible(id, preferred_versions)
+            except (DependencyError, MissingDependencyVersionError) as error:
+                integration_errors.append(str(error))
+                updated = 0
             if updated:
                 flash(f"updated {updated} mod(s)", "success")
             elif not integration_errors:
@@ -1868,13 +1883,16 @@ def modpackbuild(id):
                         current.mod_id, id, integration_version
                     )
                     selected_version = materialized.version.id
-                Modversion.update_modversion_in_build(
+                added_dependencies = Modversion.update_modversion_in_build(
                     request.form["selmodver_oldver"], selected_version, id
                 )
             except (IncompatibleModVersionError, IntegrationError, ValueError) as error:
                 flash(str(error), "error")
                 return redirect(url_for("asite.modpackbuild", id=id))
-            flash("updated " + id, "success")
+            message = "updated " + id
+            if added_dependencies:
+                message += " with required dependencies: " + ", ".join(added_dependencies)
+            flash(message, "success")
             return redirect(url_for("asite.modpackbuild", id=id))
         if "delete_submit" in request.form:
             if User.get_permission_token(session["token"], "modpacks_delete") == 0:
@@ -3063,11 +3081,13 @@ def modlibrary_post():
                     )
                     staged_jar = None
                     actual_jarfilesize = None
+                    archive_jar_path = None
                     if jarmd5 != "0":
-                        Mod.extract_jar_from_zip(
+                        archive_jar_path = Mod.extract_jar_from_zip(
                             staged_zip,
                             output_name=jarfilename,
                             expected_md5=jarmd5,
+                            return_archive_path=True,
                             allow_any_jar=(
                                 str(getattr(mod, "modtype", "MOD")).upper()
                                 == "LAUNCHER"
@@ -3075,6 +3095,8 @@ def modlibrary_post():
                         )
                         staged_jar = Path(staging_directory, jarfilename)
                         actual_jarfilesize = staged_jar.stat().st_size
+                    elif str(getattr(mod, "modtype", "MOD")).upper() in {"MOD", "NONE"}:
+                        archive_jar_path = Mod.single_archive_jar_path(staged_zip)
 
                     actual_filesize = staged_zip.stat().st_size
                     final_zip = destination_folder / filename
@@ -3111,6 +3133,7 @@ def modlibrary_post():
                             jarmd5.lower(),
                             modloader=request.form.getlist("modloader"),
                             jarfilesize=actual_jarfilesize,
+                            archive_jar_path=archive_jar_path,
                         )
                     except Exception:
                         for moved_file in reversed(moved_files):

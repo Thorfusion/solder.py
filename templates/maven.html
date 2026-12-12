@@ -66,6 +66,11 @@
         <div class="col-md-4">
             <label for="slug" class="form-label">Solder slug</label>
             <input class="form-control" name="slug" id="slug" readonly>
+            <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" name="append_repository_to_slug" id="append_repository_to_slug" value="1" onchange="updatemavenslug();">
+                <label class="form-check-label" for="append_repository_to_slug">Append repository name to slug</label>
+            </div>
+            <div class="form-text">A matching manual mod will be linked to Maven.</div>
         </div>
         <div class="col-md-4">
             <label for="author" class="form-label">Author</label>

@@ -9,6 +9,7 @@
       "Do not add CurseForge-only projects, direct download URLs, local files, GitHub repositories, credentials, version files, or duplicate mods.",
       "name, description, author, link, and side describe the mod and should be accurate. side must be CLIENT, SERVER, or BOTH.",
       "For Maven, group_id and artifact_id are required; classifier is optional; extension must be jar; modloader may be FORGE, NEOFORGE, FABRIC, QUILT, LITELOADER, VANILLA, or omitted.",
+      "Maven slugs use the mod name by default. Set append_repository_to_slug to true only when the slug should also include the repository name.",
       "Maven minecraft.mode EMBEDDED requires pattern with {minecraft} and {version} exactly once. FIXED requires version. MANUAL leaves every upstream release for an administrator to map later.",
       "Return valid UTF-8 JSON with this exact format and version. solder.py ignores this instructions object and other unknown fields."
     ],

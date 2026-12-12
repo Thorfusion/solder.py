@@ -5,6 +5,7 @@ from flask import flash
 from .build import Build
 from .compatibility import primary_modloader
 from .database import Database
+from .mod_dependency import ModDependency
 
 
 @dataclass
@@ -356,6 +357,7 @@ class Build_modversion:
                 # model dependency becoming a module import cycle.
                 from .modversion import Modversion
 
+                build_state = ModDependency.build_state(cur, build_id)
                 for _replacement_id, membership_id in updates:
                     metadata = replacement_metadata[membership_id]
                     Modversion.sync_launcher_build_metadata(
@@ -380,6 +382,7 @@ class Build_modversion:
                         metadata.get("build_minecraft"),
                         metadata["mod_id"],
                         dependency_modloader,
+                        build_state=build_state,
                     )
             conn.commit()
             return len(updates)

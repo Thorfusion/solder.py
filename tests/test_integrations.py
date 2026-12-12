@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 from pathlib import Path
@@ -7,12 +8,16 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 import zipfile
 
+from botocore.exceptions import ClientError
+
 from tests.environment import configure_test_environment
 
 
 configure_test_environment()
 
 from models.integration import (  # noqa: E402
+    _ImportArtifacts,
+    GITHUB,
     MAVEN,
     MODRINTH,
     ExternalDependency,
@@ -198,6 +203,7 @@ class ProviderTests(unittest.TestCase):
                     "id": "AABBCCDD",
                     "project_type": "mod",
                     "team": "MMNNOOPP",
+                    "organization": "ORGANIZATION",
                     "slug": "example-mod",
                     "title": "Example Mod",
                     "description": "An example",
@@ -227,9 +233,36 @@ class ProviderTests(unittest.TestCase):
         project = ModrinthProvider(http=http).get_project("AABBCCDD")
 
         self.assertEqual(project.author, "owner, Helper")
+        self.assertEqual(http.get.call_count, 2)
         self.assertIn(
             "/project/AABBCCDD/members", http.get.call_args_list[1].args[0]
         )
+
+    def test_empty_modrinth_team_uses_verified_organization_name(self):
+        payload = {
+            "project_type": "mod", "id": "n8Lpf41o", "slug": "omniconfig",
+            "organization": "8UnqXHwL",
+        }
+        for organization in (
+            {"id": "8UnqXHwL", "name": "CrucibleMC"},
+            {"id": "unrelated", "name": "Wrong owner"},
+            {"id": "8UnqXHwL", "name": " "},
+        ):
+            with self.subTest(organization=organization):
+                http = Mock()
+                http.get.side_effect = [
+                    json_response(payload), json_response([]), json_response(organization)
+                ]
+                provider = ModrinthProvider(http=http)
+                if organization["name"] == "CrucibleMC":
+                    self.assertEqual(provider.get_project("n8Lpf41o").author, "CrucibleMC")
+                else:
+                    with self.assertRaisesRegex(IntegrationError, "organization name"):
+                        provider.get_project("n8Lpf41o")
+                self.assertEqual(
+                    http.get.call_args.args[0],
+                    "https://api.modrinth.com/v3/project/n8Lpf41o/organization",
+                )
 
     def test_modrinth_versions_are_sorted_by_publication_not_provider_id(self):
         def version(version_id, published):
@@ -524,6 +557,8 @@ class MaterializationTests(unittest.TestCase):
             "zCFNaupz",
             7,
             http=None,
+            can_link_existing=True,
+            _bootstrap=True,
             _change_context=ANY,
         )
         set_modtypes.assert_called_once()
@@ -531,14 +566,14 @@ class MaterializationTests(unittest.TestCase):
         self.assertEqual(set_modtypes.call_args.args[1], "BOOTSTRAP")
 
     def test_import_links_an_existing_manual_slug_and_keeps_its_versions(self):
-        project = ExternalProject(
-            MODRINTH,
-            "PROJECT",
-            "example-mod",
-            "Example Mod",
-            "Upstream description",
-            "Upstream Author",
-            "https://modrinth.com/mod/example-mod",
+        project = ModrinthProvider._project(
+            {
+                "id": "PROJECT",
+                "slug": "example-mod",
+                "title": "Example Mod",
+                "client_side": "required",
+                "server_side": "unsupported",
+            }
         )
         provider = Mock()
         provider.get_project.return_value = project
@@ -546,6 +581,8 @@ class MaterializationTests(unittest.TestCase):
             id=9,
             name="example-mod",
             pretty_name="Local Example Mod",
+            side="BOTH",
+            modtype="MOD",
             integration_provider=None,
             integration_project_id=None,
         )
@@ -553,10 +590,12 @@ class MaterializationTests(unittest.TestCase):
             id=9,
             name="example-mod",
             pretty_name="Local Example Mod",
+            side="CLIENT",
             integration_provider=MODRINTH,
             integration_project_id="PROJECT",
         )
 
+        context = {}
         with (
             patch("models.integration.provider_for_user", return_value=provider),
             patch("models.integration.Mod.get_by_integration", return_value=None),
@@ -567,13 +606,64 @@ class MaterializationTests(unittest.TestCase):
             patch("models.integration.Mod.new") as new,
         ):
             mod, created = ModIntegration.import_project(
-                MODRINTH, "PROJECT", 7
+                MODRINTH, "PROJECT", 7, _change_context=context, can_link_existing=True
             )
 
         self.assertIs(mod, linked)
         self.assertFalse(created)
-        link.assert_called_once_with(9, MODRINTH, "PROJECT")
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="CLIENT", expected_modtype="MOD")
         new.assert_not_called()
+
+        # A failed dependency import must restore the manual mod's original side.
+        with patch("models.database.Database.get_connection") as connect:
+            ModIntegration._rollback_modrinth_materialization(context)
+        cursor = connect.return_value.cursor.return_value
+        query, values = cursor.execute.call_args.args
+        self.assertIn("side = IF(side = %s, %s, side)", query)
+        self.assertEqual(values, ("CLIENT", "BOTH", 9, MODRINTH, "PROJECT"))
+
+    def test_manual_slug_import_honors_manifest_side_without_overwriting_later_edits(self):
+        project = ModrinthProvider._project(
+            {"id": "PROJECT", "slug": "example-mod", "environment": ["client_only"]}
+        )
+        existing = SimpleNamespace(
+            id=9, side="BOTH", modtype="MOD", integration_provider=None, integration_project_id=None
+        )
+        with (
+            patch("models.integration.provider_for_user") as provider,
+            patch("models.integration.Mod.get_by_integration", side_effect=[None, existing]),
+            patch("models.integration.Mod.get_by_name_api", return_value=existing),
+            patch("models.integration.Mod.link_integration", return_value=existing) as link,
+        ):
+            provider.return_value.get_project.return_value = project
+            ModIntegration.import_project(
+                MODRINTH, "PROJECT", 7, metadata={"side": "SERVER"}, can_link_existing=True
+            )
+            ModIntegration.import_project(MODRINTH, "PROJECT", 7)
+        link.assert_called_once_with(9, MODRINTH, "PROJECT", side="SERVER", expected_modtype="MOD")
+
+    def test_bootstrap_setup_only_links_mod_and_bootstrap_entries(self):
+        project = ExternalProject(MODRINTH, "LOADER", "loader", "Loader", "", "CI", "")
+        local = SimpleNamespace(
+            id=7, side="BOTH", modtype="BOOTSTRAP", integration_provider=None,
+            integration_project_id=None,
+        )
+        with (
+            patch("models.integration.provider_for_user") as provider,
+            patch("models.integration.Mod.get_by_integration", return_value=None),
+            patch("models.integration.Mod.get_by_name_api", return_value=local),
+            patch("models.integration.Mod.link_integration", return_value=local) as link,
+            patch("models.integration.Mod.set_modtypes"),
+        ):
+            provider.return_value.get_project.return_value = project
+            with self.assertRaisesRegex(IntegrationError, "Only MOD"):
+                ModIntegration.import_project(MODRINTH, "LOADER", 1, can_link_existing=True)
+            ModIntegration.ensure_bootstrap_projects(("LOADER",), 1)
+            self.assertEqual(link.call_args.kwargs["expected_modtype"], "BOOTSTRAP")
+            local.modtype = "CONFIG"
+            with self.assertRaisesRegex(IntegrationError, "Only MOD"):
+                ModIntegration.ensure_bootstrap_projects(("LOADER",), 1)
+            link.assert_called_once()
 
     def test_import_does_not_replace_another_slug_integration(self):
         project = ExternalProject(
@@ -800,6 +890,7 @@ class MaterializationTests(unittest.TestCase):
             "DEPPROJ1",
             7,
             http=provider.http,
+            can_link_existing=True,
             _change_context=import_project.call_args.kwargs["_change_context"],
         )
         provider.get_version_by_id.assert_called_once_with(
@@ -987,7 +1078,7 @@ class MaterializationTests(unittest.TestCase):
         def fail_after_dependency(*_args, **kwargs):
             context = kwargs["_dependency_context"]
             context["created_mods"].add(10)
-            context["created_versions"].add(42)
+            context["created_versions"][42] = _ImportArtifacts()
             context["dependency_edges"].append((9, 10))
             raise IntegrationError("root download failed")
 
@@ -1006,8 +1097,195 @@ class MaterializationTests(unittest.TestCase):
 
         context = rollback.call_args.args[0]
         self.assertEqual(context["created_mods"], {10})
-        self.assertEqual(context["created_versions"], {42})
+        self.assertEqual(set(context["created_versions"]), {42})
         self.assertEqual(context["dependency_edges"], [(9, 10)])
+
+
+class ImportRollbackTests(unittest.TestCase):
+    def test_rollback_protects_adopted_subgraph_and_removes_unused_sibling(self):
+        files = {v: Mock() for v in (11, 12, 13, 14)}
+        context = {
+            "created_versions": files, "created_mods": {1, 2, 3, 4},
+            "dependency_edges": [(1, 2), (5, 1), (5, 3), (5, 4)],
+        }
+        with patch("models.integration.transaction") as transaction:
+            cur = transaction.return_value.__enter__.return_value
+            cur.fetchall.return_value = [
+                dict(id=11, mod_id=1, membership=42, parent=5),
+                dict(id=12, mod_id=2, membership=None, parent=1),
+                dict(id=13, mod_id=3, membership=None, parent=5),
+                dict(id=14, mod_id=4, membership=None, parent=6),
+            ]
+            ModIntegration._rollback_modrinth_materialization(context)
+
+        files[13].rollback.assert_called_once_with(None, None)
+        for version in (11, 12, 14):
+            files[version].rollback.assert_not_called()
+        deletes = [c.args for c in cur.execute.call_args_list if c.args[0].startswith("DELETE")]
+        self.assertFalse(any("build_modversion" in sql for sql, _ in deletes))
+        self.assertNotIn((1, 2), [params for _, params in deletes])
+        self.assertEqual([params for sql, params in deletes if "DELETE FROM modversions" in sql], [(13,)])
+
+    def test_unlinked_release_names_are_never_reused(self):
+        mod = SimpleNamespace(id=7, name="legacy")
+        release = SimpleNamespace(version_id="VERSION", version_number="1.0")
+        occupied = set()
+        with patch("models.integration.Modversion.version_exists",
+                   side_effect=lambda _, name: name in occupied):
+            for _ in range(4):
+                name = ModIntegration._local_version(mod, release, "1.7.10")
+                self.assertNotIn(name, occupied)
+                occupied.add(name)
+        self.assertIn("1.7.10-1.0", occupied)
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "legacy"
+        self.folder.mkdir()
+        self.jar = self.folder / "legacy-1.7.10-1.0.jar"
+        self.archive = self.folder / "legacy-1.7.10-1.0.zip"
+        self.provider = Mock()
+        self.provider.download.side_effect = lambda _, path: (path.write_bytes(b"jar"), "a" * 32)
+        self.enterContext(patch("models.integration.Modversion.get_by_integration", return_value=None))
+        self.enterContext(patch("models.integration.Modversion.version_exists", return_value=False))
+        self.create = self.enterContext(patch("models.integration.Modversion.new"))
+
+    def materialize(self, provider=MODRINTH, bucket=None):
+        mod = SimpleNamespace(
+            id=7, name="legacy", modtype="CONFIG" if provider == GITHUB else "MOD",
+            integration_provider=provider, integration_project_id="PROJECT",
+        )
+        release = ExternalVersion(
+            provider, "PROJECT", "VERSION", "Release", "1.0", ("1.7.10",), ("FORGE",),
+            "release", None, "file.jar", "https://example.test/file.jar", {}, 3,
+        )
+        return ModIntegration.materialize(
+            mod, SimpleNamespace(minecraft="1.7.10", modloader="FORGE"), "VERSION", 1,
+            self.root, _external=release, _provider=self.provider, r2_client=bucket, r2_bucket="files",
+        )
+
+    def test_provider_failure_leaves_untracked_repository_files_untouched(self):
+        self.jar.write_bytes(b"old jar")
+        self.archive.write_bytes(b"old zip")
+        self.provider.download.side_effect = self.provider.build_config_package.side_effect = (
+            IntegrationError("provider failed")
+        )
+        for provider in (MODRINTH, MAVEN, GITHUB):
+            with self.subTest(provider=provider), self.assertRaisesRegex(IntegrationError, "provider failed"):
+                self.materialize(provider)
+            self.assertEqual(self.jar.read_bytes(), b"old jar")
+            self.assertEqual(self.archive.read_bytes(), b"old zip")
+        self.create.assert_not_called()
+
+    def test_zip_collision_rolls_back_only_the_new_jar(self):
+        self.archive.write_bytes(b"old zip")
+        with self.assertRaisesRegex(IntegrationError, "already exists"):
+            self.materialize()
+        self.assertEqual(self.archive.read_bytes(), b"old zip")
+        self.assertFalse(self.jar.exists())
+        self.create.assert_not_called()
+
+    def test_reimport_reuses_verified_bytes_and_hashes_the_retained_zip(self):
+        self.jar.write_bytes(b"jar")
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            entry = zipfile.ZipInfo("mods/" + self.jar.name, date_time=(2001, 1, 1, 0, 0, 0))
+            archive.writestr(entry, b"jar", compress_type=zipfile.ZIP_DEFLATED)
+        original = self.archive.read_bytes()
+        self.materialize(MAVEN)
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.create.call_args.args[3], hashlib.md5(original, usedforsecurity=False).hexdigest())
+        self.assertEqual(self.create.call_args.args[4], len(original))
+        self.create.side_effect = RuntimeError("insert failed")
+        with self.assertRaisesRegex(RuntimeError, "insert failed"):
+            self.materialize()
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.jar.read_bytes(), b"jar")
+
+    def test_retained_zip_requires_matching_install_path_and_contents(self):
+        self.jar.write_bytes(b"jar")
+        for name, content in (("mods/renamed.jar", b"jar"), ("mods/" + self.jar.name, b"bad")):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(self.archive, "w") as archive:
+                    archive.writestr(name, content)
+                original = self.archive.read_bytes()
+                with self.assertRaisesRegex(IntegrationError, "already exists"):
+                    self.materialize()
+                self.assertEqual(self.archive.read_bytes(), original)
+                self.assertEqual(self.jar.read_bytes(), b"jar")
+        self.create.assert_not_called()
+
+    def test_reimport_github_uses_retained_archive_metadata(self):
+        def package(_, path):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("config/a.cfg", b"value")
+
+        self.provider.build_config_package.side_effect = package
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("config/a.cfg"), b"value")
+        original = self.archive.read_bytes()
+        self.materialize(GITHUB)
+        self.assertEqual(self.create.call_args.args[3], hashlib.md5(original, usedforsecurity=False).hexdigest())
+        self.assertEqual(self.archive.read_bytes(), original)
+
+    def test_non_linking_volume_copies_exclusively_and_rolls_back_incomplete_files(self):
+        with patch("models.mod_files.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            with patch("models.mod_files.shutil.copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    self.materialize()
+                self.assertEqual(list(self.folder.iterdir()), [])
+            self.create.side_effect = RuntimeError("insert failed")
+            with self.assertRaisesRegex(RuntimeError, "insert failed"):
+                self.materialize()
+            self.assertEqual(list(self.folder.iterdir()), [])
+            self.create.side_effect = None
+            self.materialize()
+            self.assertEqual(self.jar.read_bytes(), b"jar")
+            with zipfile.ZipFile(self.archive) as archive:
+                self.assertEqual(archive.read("mods/" + self.jar.name), b"jar")
+            self.jar.write_bytes(b"different")
+            with self.assertRaisesRegex(IntegrationError, "already exists"):
+                self.materialize()
+            self.assertEqual(self.jar.read_bytes(), b"different")
+
+    def test_database_failure_does_not_delete_an_overwritten_bucket_key(self):
+        bucket = Mock()
+        bucket.head_object.side_effect = [
+            {"ETag": "existing"}, ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject"),
+            {"ETag": "new", "Metadata": {"solder-import": "test-marker"}},
+        ]
+        self.create.side_effect = RuntimeError("insert failed")
+        with (
+            patch("models.integration.secrets.token_hex", return_value="test-marker"),
+            self.assertRaisesRegex(RuntimeError, "insert failed"),
+        ):
+            self.materialize(bucket=bucket)
+        self.assertEqual(bucket.upload_file.call_count, 2)
+        self.assertEqual(
+            bucket.upload_file.call_args.kwargs["ExtraArgs"]["Metadata"],
+            {"solder-import": "test-marker"},
+        )
+        bucket.delete_object.assert_called_once_with(
+            Bucket="files", Key=f"mods/legacy/{self.jar.name}", IfMatch="new",
+        )
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_graph_rollback_leaves_another_upload_at_the_same_key_alone(self):
+        bucket = Mock()
+        bucket.head_object.side_effect = [
+            ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject"),
+            {"ETag": "another", "Metadata": {"solder-import": "different"}},
+        ]
+        artifacts = _ImportArtifacts()
+        artifacts.upload(bucket, "files", self.jar, "application/java-archive")
+        with patch("models.database.Database.get_connection") as connect:
+            connect.return_value.cursor.return_value.fetchall.return_value = [
+                dict(id=11, mod_id=9, membership=None, parent=None)
+            ]
+            ModIntegration._rollback_modrinth_materialization(
+                {"created_versions": {11: artifacts}}, r2_client=bucket, r2_bucket="files",
+            )
+        self.assertEqual(bucket.head_object.call_count, 2)
+        bucket.delete_object.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -255,9 +255,10 @@ def exercise_split_deployment(image, network, database_container, token):
             raise AssertionError("Management-only mode did not retain explicitly enabled write API")
 
         endpoint = f"{public_url}/api/mod"
+        assert_status(endpoint, 401)
         for selected in public_workers:
             with single_active_worker(public, public_workers, selected):
-                before = request_json(endpoint)["mods"]["ci-example-mod"]
+                before = request_json(endpoint, token=token)["mods"]["ci-example-mod"]
         opener, csrf = login(management_url)
         from setup_smoke import exercise_completed_setup
         exercise_completed_setup(opener, management_url, database_container, csrf)
@@ -289,7 +290,7 @@ def exercise_split_deployment(image, network, database_container, token):
         })
         for selected in public_workers:
             with single_active_worker(public, public_workers, selected):
-                after = request_json(endpoint)["mods"]["ci-example-mod"]
+                after = request_json(endpoint, token=token)["mods"]["ci-example-mod"]
                 if after != replacement:
                     raise AssertionError(f"Worker {selected} retained stale management data: {after}")
 

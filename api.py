@@ -17,6 +17,7 @@ from models.bootstrap_manifest import (
     BootstrapManifestError,
 )
 from models.bootstrap_signing import BootstrapSigning, BootstrapSigningError
+from models.jar_destinations import JarDestinations
 from models.key import Key
 from models.cache_revision import CacheRevision
 from models.api_cache import api_cached as _api_cached, clear_api_caches
@@ -49,15 +50,42 @@ def _cache_key(*path_parts):
     )
 
 
-def _read_principal():
-    """Authenticate Technic-style read requests when write API is enabled."""
-    if not current_app.config.get("WRITE_API", write_api):
-        return None
+def _read_principal(*, required=False):
+    """Protected reads also work on SELECT-only deployments without the write API."""
     if not hasattr(g, "read_api_principal"):
+        if not required and not current_app.config.get("WRITE_API", write_api):
+            return None
         g.read_api_principal = ApiToken.authenticate(
             request.headers.get("Authorization"), touch=False
         )
     return g.read_api_principal
+
+
+@api.before_request
+def authorize_management_read():
+    """Check the current token and permissions before any response cache lookup."""
+    if request.method == "OPTIONS":
+        return
+    if request.endpoint in {"api.mod", "api.mod_name", "api.mod_name_version"}:
+        permission = "mods_manage"
+    elif request.endpoint == "api.modpack_slug_build" and "from" in request.args:
+        permission = "modpacks_manage"
+    else:
+        return
+    g.protected_read = True
+    principal = _read_principal(required=True)
+    if principal is None:
+        return jsonify(error="Unauthenticated."), 401, {"WWW-Authenticate": "Bearer"}
+    if not principal.allows(permission):
+        return jsonify(error="Permission denied."), 403
+
+
+@api.after_request
+def prevent_shared_caching(response):
+    if getattr(g, "protected_read", False):
+        response.cache_control.private = True
+        response.cache_control.no_store = True
+    return response
 
 
 def _has_valid_api_key():
@@ -416,7 +444,10 @@ def modpack_slug_build(slugstring: str, buildstring: str):
     if not current_modpack:
         return jsonify({"error": "Modpack does not exist"}), 404
 
-    privileged = api_key or _principal_can_access(principal, current_modpack)
+    assigned = _principal_can_access(principal, current_modpack)
+    if "from" in request.args and not assigned:
+        return jsonify(error="Permission denied."), 403
+    privileged = api_key or assigned
     build, buildtag = _get_requested_build(
         current_modpack, buildstring, cid, privileged
     )
@@ -444,7 +475,7 @@ def modpack_slug_build(slugstring: str, buildstring: str):
         or buildstring in {"recommended", "latest"}
     )
     modversions = build.get_modversions_api(
-        target=target, include_optional=include_optional
+        target=target, include_optional=include_optional, include_download_overrides=True
     )
     modversions, bootstrap_entries = _technic_solderpy_loader_manifest(
         modversions,
@@ -454,6 +485,16 @@ def modpack_slug_build(slugstring: str, buildstring: str):
         expanded=expanded,
         extended=extended,
     )
+    # Technic extracts the supplied ZIPs. Check known JAR destinations on
+    # the actual selection, without fetching repository files during reads.
+    destinations = JarDestinations(BootstrapManifestError, reserve_loader=bool(bootstrap_entries))
+    try:
+        for package in modversions:
+            if str(getattr(package, "modtype", "")).upper() != "MOD":
+                continue
+            destinations.add_archive(package, target)
+    except BootstrapManifestError:
+        return jsonify(error="Duplicate installed JAR filename in build."), 422
     moddata = _mod_manifest_entries(
         modversions, build.id, expanded=expanded, extended=extended
     )

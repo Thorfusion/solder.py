@@ -11,8 +11,11 @@ Upstream references: [Modrinth API](https://docs.modrinth.com/api/) and the
 
 1. Open **Browse mods** and search Modrinth for a Minecraft mod.
 2. Add the project. solder.py creates a linked mod-library entry but downloads
-   no version files. If a manual mod already has the same slug, that existing
-   mod is linked instead; its local versions and build selections are kept.
+   no version files. Linking a matching manual `MOD` requires `mods_manage`
+   and preserves its local versions and build selections. Other mod types
+   cannot be claimed by an ordinary Modrinth import.
+   New entries use accepted project members as authors, falling back to the
+   owning organization's name when Modrinth lists no members.
 3. Open a modpack build and select that mod. The version dropdown requests only
    releases matching the build's exact Minecraft version and, when set, its
    modloader.
@@ -23,6 +26,14 @@ Upstream references: [Modrinth API](https://docs.modrinth.com/api/) and the
    enabled, the configured S3/R2 bucket. The resulting mod version is added to
    the build. A later selection of the same provider version reuses it without
    another download.
+
+To control load order, import the Modrinth or Maven release from the mod's
+version page before adding it to a build. Set **Installed JAR filename** to a
+name such as `+unimixins.jar`. The Technic ZIP and downloader exports install
+it as `mods/+unimixins.jar`. Repository URLs and bucket keys stay unchanged.
+CurseForge exports use the selected downloader for these files because its
+native manifest cannot specify a filename. Leave the field blank for the
+default naming behavior.
 
 When the selected Modrinth version declares required dependencies, solder.py
 also imports or links those projects, materializes their compatible versions,
@@ -36,17 +47,15 @@ Provider-managed mods cannot receive versions through the manual upload forms.
 Their already imported versions can still be rehashed, added to builds, or
 deleted like other Solder versions.
 
-A matching manual slug is converted only when it has no existing integration.
-solder.py changes the integration provider and project ID on the existing mod
-row; it does not replace the mod, its reviewed metadata, versions, repository
-files, dependencies, or build memberships. A slug already linked to Maven or a
-different Modrinth project produces an error instead of being reassigned.
-
 When the local slug differs, open the existing `MOD` entry and use **Link
-Modrinth**. Enter a Modrinth project URL, slug, or project ID. The local slug,
-metadata, versions, dependencies, repository files, and build memberships stay
-unchanged; only the existing provider fields are attached. **Disconnect
-Modrinth** removes that association without deleting materialized versions.
+Modrinth**. Enter a Modrinth project URL, slug, or project ID. A slug already
+linked to Maven or another Modrinth project cannot be reassigned during import.
+
+Both automatic and manual linking set **Side** from Modrinth's client and
+server support. All other local metadata, versions, dependencies, repository
+files and build memberships stay in place. Importing an already linked project
+preserves any later edits to **Side**. **Disconnect Modrinth** removes the
+association without deleting materialized versions.
 
 ## GitHub config repositories
 
@@ -151,11 +160,15 @@ The modloader configured on an artifact is copied into rule-generated version
 mappings. Individual version rows may override it. A blank modloader is
 loader-agnostic.
 
-Maven mods use a server-generated `<mod name>-<repository name>` Solder slug.
-The form initially copies the artifact ID into the mod name, then uses the same
-slug conversion as the normal new-mod form. You can edit the mod name before
-submitting; the server regenerates and validates the final slug. Repository
-badges identify the exact configured Maven source rather than only "Maven".
+The Maven form fills the mod name from the artifact ID. Edit the name to
+change the proposed slug. The default slug uses the mod name. Select
+**Append repository name to slug** to use `<mod name>-<repository name>`.
+The repository badge appears with either choice.
+
+If the slug matches a manual `MOD`, solder.py links that entry to Maven and
+keeps its metadata, versions, files, and builds. Linking an existing mod
+requires `mods_manage`. An entry already managed by another provider cannot
+be claimed. Existing slugs stay unchanged.
 
 Standard `.sha512`, `.sha256`, `.sha1`, and `.md5` sidecars are checked in that
 order. When the repository publishes no sidecar, solder.py still streams the
@@ -251,9 +264,11 @@ the exact export-time behavior when
 - `mods_manage` is required to link an existing mod to Modrinth or GitHub and
   to manually synchronize a GitHub config ref or tag.
 - A managed mod's version page lists provider versions that have not yet been
-  stored locally. Importing one there uses its selected Minecraft version and
-  modloader, verifies and packages it through the same path used by the build
+  stored locally. Importing one there uses its selected Minecraft versions and
+  modloaders, verifies and packages it through the same path used by the build
   editor, and leaves already imported provider IDs out of the upstream table.
+  For GitHub configs, enter Minecraft versions separated by commas and select
+  each applicable loader in the dropdown.
 - `mods_manage` is required to edit and refresh Maven version mappings.
 - The normal per-modpack permission check still applies.
 
@@ -268,7 +283,7 @@ Use **Export configured integrations** on the same page to download the
 currently configured Modrinth and Maven mods in this format. The export uses
 the reviewed local name, description, author, project link, and side together
 with each portable provider identifier. Maven entries also include their
-repository, exact coordinates, modloader, and Minecraft mapping rule. It does
+repository, exact coordinates, Solder slug, modloader, and Minecraft mapping rule. It does
 not contact an upstream provider and does not include local mod versions,
 downloaded files, internal notes, users, tokens, or credentials. The generated
 file can be reviewed, edited, and imported into another solder.py installation.
@@ -298,15 +313,20 @@ requires `provider: "maven"`, a `repository` object containing `name` and
 ```
 
 Use `FIXED` with `version`, or `MANUAL` when releases will be mapped later.
+Set `"append_repository_to_slug": true` on a Maven entry to include the
+repository name in its generated slug. Exported Maven entries preserve their
+exact `solder_slug`. This takes priority over slug generation even if the
+display name changes. Remove it to generate a new slug on import.
 Both provider types accept reviewed `name`, `description`, `author`, `link`,
-and `side` (`BOTH`, `CLIENT`, or `SERVER`). Metadata is applied only when a new
-local mod is created. A matching manual Modrinth slug is linked without
-overwriting its existing metadata.
+and `side` (`BOTH`, `CLIENT`, or `SERVER`) for new mods. When a manual mod
+matches a Modrinth slug, the manifest's `side` takes precedence over the
+project's side. All other local metadata is preserved.
 
 The complete file is validated before provider calls begin. Files are limited
 to 512 KiB. Maven entries require `mods_create`, `solder_env`, and the form's
 redistribution confirmation because they may add a trusted repository URL.
-Modrinth-only manifests require `mods_create`. Individual provider failures are
+Modrinth-only manifests require `mods_create`. Linking an existing manual
+`MOD` also requires `mods_manage`. Individual provider failures are
 reported while other valid items continue importing.
 
 ## Database compatibility

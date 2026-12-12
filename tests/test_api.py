@@ -11,6 +11,7 @@ configure_test_environment()
 
 import api as api_module  # noqa: E402 - settings must exist before this import
 from models.advanced_optional import AdvancedOptional
+from models.api_token import ApiPrincipal
 
 
 class ApiTests(unittest.TestCase):
@@ -58,6 +59,13 @@ class ApiTests(unittest.TestCase):
         ):
             view.cache.clear()
 
+    def _authorized_get(self, path, principal=None):
+        principal = principal or ApiPrincipal(3, 7, {"mods_manage": True})
+        with patch.object(api_module.ApiToken, "authenticate", return_value=principal) as authenticate:
+            response = self.client.get(path, headers={"Authorization": "Bearer 3|secret"})
+        authenticate.assert_called_once_with("Bearer 3|secret", touch=False)
+        return response
+
     def test_api_info_reports_name_and_version(self):
         response = self.client.get("/api/")
 
@@ -66,7 +74,7 @@ class ApiTests(unittest.TestCase):
             response.get_json(),
             {
                 "api": "solder.py",
-                "version": "v1.11.0",
+                "version": "v1.11.1",
                 "stream": "STABLE",
                 "capabilities": {
                     "advanced_optionals": True,
@@ -146,8 +154,6 @@ class ApiTests(unittest.TestCase):
     def test_bearer_read_lists_only_the_users_private_modpacks(
         self, authenticate, get_all, _get_by_cid, _get_key
     ):
-        from models.api_token import ApiPrincipal
-
         authenticate.return_value = ApiPrincipal(
             3, 7, {"modpacks": "2"}, frozenset()
         )
@@ -181,8 +187,6 @@ class ApiTests(unittest.TestCase):
     def test_bearer_read_can_fetch_an_assigned_private_build(
         self, authenticate, get_modpack, _get_by_cid, _get_key
     ):
-        from models.api_token import ApiPrincipal
-
         authenticate.return_value = ApiPrincipal(
             3, 7, {}, frozenset({2})
         )
@@ -296,6 +300,30 @@ class ApiTests(unittest.TestCase):
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
+    def test_technic_checks_only_known_zip_members_not_raw_jar_names(self, get_modpack):
+        build = Mock(id=7, minecraft="1.7.10", min_java=None, min_memory=None, forge=None)
+        get_modpack.return_value.get_build_api.return_value = build
+        legacy = SimpleNamespace(id=1, modname="legacy", modtype="MOD", version="2",
+                                 md5="b" * 32, jarmd5="a" * 32, filesize=40)
+        other = SimpleNamespace(id=2, modname="other", modtype="MOD", version="1",
+                                md5="c" * 32, filesize=42)
+        build.get_modversions_api.return_value = [legacy, other]
+        for member, other_path, expected in (
+            (None, "legacy-2.jar", 200),
+            ("original.jar", "legacy-2.jar", 200),
+            ("original.jar", "ORIGINAL.jar", 422),
+            ("legacy-2.jar", "LEGACY-2.jar", 422),
+        ):
+            with self.subTest(member=member, other=other_path):
+                api_module.modpack_slug_build.cache.clear()
+                legacy.archive_jar_path = member
+                other.archive_jar_path = other_path
+                response = self.client.get("/api/modpack/stable/42")
+                self.assertEqual(response.status_code, expected, response.data)
+                if expected == 422:
+                    self.assertIn("JAR filename", response.get_json()["error"])
+
+    @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
     def test_build_manifest_contains_download_information(
         self, _get_key, get_modpack
@@ -352,7 +380,7 @@ class ApiTests(unittest.TestCase):
             "42", cid="client-123", api_key=False
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=False
+            target="client", include_optional=False, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -680,7 +708,7 @@ class ApiTests(unittest.TestCase):
             ],
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=True
+            target="client", include_optional=True, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -707,7 +735,7 @@ class ApiTests(unittest.TestCase):
             "1.20.1-beta-2", cid="client-123", api_key=False
         )
         build.get_modversions_api.assert_called_once_with(
-            target="client", include_optional=False
+            target="client", include_optional=False, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -778,7 +806,7 @@ class ApiTests(unittest.TestCase):
             response.headers["ETag"], f'"{payload["manifest_hash"]}"'
         )
         build.get_modversions_api.assert_called_once_with(
-            target="server", include_optional=True
+            target="server", include_optional=True, include_download_overrides=True
         )
 
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
@@ -825,6 +853,7 @@ class ApiTests(unittest.TestCase):
         self, _get_key, get_modpack
     ):
         modpack = Mock(
+            id=2,
             slug="stable",
             enable_server=1,
             enable_optionals=0,
@@ -863,8 +892,9 @@ class ApiTests(unittest.TestCase):
         modpack.get_build_api.side_effect = [current, previous]
         get_modpack.return_value = modpack
 
-        response = self.client.get(
-            "/api/modpack/stable/2?target=server&from=1"
+        response = self._authorized_get(
+            "/api/modpack/stable/2?target=server&from=1",
+            ApiPrincipal(3, 7, {"modpacks_manage": True}, frozenset({2})),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -1110,6 +1140,12 @@ class ApiTests(unittest.TestCase):
             include_download_sources=True,
         )
 
+        comparison = self.client.get(
+            "/api/modpack/stable/42/bootstrap?cid=client-123&from=42"
+        )
+        self.assertEqual(comparison.status_code, 200)
+        self.assertEqual(comparison.get_json()["changes"]["from_manifest_hash"], payload["manifest_hash"])
+
         solder_response = self.client.get(
             "/api/modpack/stable/42/bootstrap?cid=client-123&source=solder"
         )
@@ -1221,6 +1257,55 @@ class ApiTests(unittest.TestCase):
             response.get_json(), {"error": "Invalid bootstrap options"}
         )
 
+    @patch.object(api_module.Key, "get_key")
+    @patch.object(api_module.Modpack, "get_by_cid_slug_api")
+    @patch.object(api_module.Mod, "get_by_name_api")
+    @patch.object(api_module.Mod, "get_all_api")
+    def test_protected_reads_reject_missing_token_before_lookup(
+        self, get_mods, get_mod, get_modpack, get_key
+    ):
+        for path in (
+            "/api/mod",
+            "/api/mod/example?cid=client&k=valid",
+            "/api/mod/example/1.0",
+            "/api/mod/example/integration-versions",
+            "/api/modpack/stable/2?from=1",
+            "/api/modpack/stable/2?target=server&from=1&k=valid",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+                self.assertTrue(response.cache_control.no_store)
+                self.assertEqual(self.client.head(path).status_code, 401)
+                denied = self._authorized_get(path, ApiPrincipal(3, 7, {"mods_create": True}))
+                self.assertEqual(denied.status_code, 403)
+        for lookup in (get_mods, get_mod, get_modpack, get_key):
+            lookup.assert_not_called()
+
+    @patch.object(api_module.Key, "get_key", return_value=True)
+    @patch.object(api_module.Modpack, "get_all_by_slug_api")
+    def test_comparison_requires_pack_assignment_even_with_a_key(self, get_pack, _get_key):
+        get_pack.return_value = Mock(id=3)
+        response = self._authorized_get(
+            "/api/modpack/stable/2?from=1&k=valid",
+            ApiPrincipal(3, 7, {"modpacks_manage": True}, frozenset({2})),
+        )
+        self.assertEqual(response.status_code, 403)
+        get_pack.return_value.get_build_api.assert_not_called()
+
+    @patch.object(api_module.Mod, "get_all_api", return_value=[])
+    def test_cached_catalog_rechecks_permissions_with_write_api_disabled(self, get_mods):
+        self.client.application.config["WRITE_API"] = False
+        response = self._authorized_get("/api/mod")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.cache_control.private)
+        self.assertTrue(response.cache_control.no_store)
+        self.assertEqual(self._authorized_get("/api/mod", ApiPrincipal(3, 7, {})).status_code, 403)
+        revoked = self.client.get("/api/mod", headers={"Authorization": "Bearer invalid"})
+        self.assertEqual(revoked.status_code, 401)
+        get_mods.assert_called_once()
+
     @patch.object(api_module.Mod, "get_all_api")
     def test_mod_catalog_matches_technic_read_api(self, get_mods):
         get_mods.return_value = [
@@ -1228,7 +1313,7 @@ class ApiTests(unittest.TestCase):
             SimpleNamespace(name="second", pretty_name="Second Mod"),
         ]
 
-        response = self.client.get("/api/mod")
+        response = self._authorized_get("/api/mod", ApiPrincipal(3, 7, {"solder_full": True}))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
@@ -1258,7 +1343,7 @@ class ApiTests(unittest.TestCase):
             }
         ]
 
-        response = self.client.get("/api/mod/example")
+        response = self._authorized_get("/api/mod/example")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["versions"], ["1.0", "2.0"])
@@ -1267,7 +1352,7 @@ class ApiTests(unittest.TestCase):
 
     @patch.object(api_module.Mod, "get_by_name_api", return_value=None)
     def test_missing_mod_returns_404(self, _get_mod):
-        response = self.client.get("/api/mod/missing")
+        response = self._authorized_get("/api/mod/missing")
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.get_json(), {"error": "Mod does not exist"})
@@ -1295,7 +1380,7 @@ class ApiTests(unittest.TestCase):
             }
         ]
 
-        response = self.client.get("/api/mod/example/2.0")
+        response = self._authorized_get("/api/mod/example/2.0?cid=client")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
@@ -1309,7 +1394,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.get_json()["modloader"], "FABRIC")
         self.assertEqual(response.get_json()["dependencies"][0]["id"], 4)
         self.get_mod_dependencies.assert_called_once_with(1)
-        version.get_builds_api.assert_called_once_with(cid=None, api_key=False)
+        version.get_builds_api.assert_called_once_with(cid="client", api_key=False, modpack_ids=())
 
     @patch.object(api_module.Mod, "get_by_name_api")
     def test_technic_zip_url_escapes_the_filename_with_or_without_a_trailing_slash(self, get_mod):
@@ -1323,7 +1408,7 @@ class ApiTests(unittest.TestCase):
         for base in ("https://cdn.example.test/mods", "https://cdn.example.test/mods/"):
             with self.subTest(base=base), patch.object(api_module, "public_repo_url", base):
                 api_module.clear_api_caches()
-                result = self.client.get("/api/mod/example/1.0%23hot%20fix")
+                result = self._authorized_get("/api/mod/example/1.0%23hot%20fix")
                 self.assertEqual(result.json["url"], expected)
                 self.assertEqual(api_module._mod_manifest_entry(version)["url"], expected)
 

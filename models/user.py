@@ -221,13 +221,14 @@ class User:
             conn.close()
 
     @staticmethod
-    def get_permission_token(token: str, db_column):
+    def get_permission_token(token: str, db_column, *, quiet=False):
         row = User._permissions_for_token(token)
         if row is None or db_column not in row:
-            flash("unable to check your permission", "error")
+            if not quiet:
+                flash("unable to check your permission", "error")
             return 0
         allowed = 1 if row["solder_full"] == 1 else row[db_column]
-        if allowed == 0:
+        if allowed == 0 and not quiet:
             flash("Permission Denied", "error")
         return allowed
         

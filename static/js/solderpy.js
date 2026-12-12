@@ -230,13 +230,18 @@ function string_to_slug(str) {
 
 function updatemavenslug() {
     const repository = document.getElementById("repository_id");
+    const appendRepository = document.getElementById("append_repository_to_slug");
     const modName = document.getElementById("title");
     const slug = document.getElementById("slug");
     if (!repository || !modName || !slug || repository.selectedIndex < 0) {
         return;
     }
     const repositoryName = repository.options[repository.selectedIndex].dataset.name || "";
-    slug.value = string_to_slug(modName.value + "-" + repositoryName);
+    const suffix = appendRepository && appendRepository.checked ? "-" + repositoryName : "";
+    // Match Maven's server-side normalization for accented names and punctuation.
+    const label = (modName.value + suffix).normalize("NFKD")
+        .replace(/[^\x00-\x7F]/g, "").replace(/[^a-zA-Z0-9]+/g, " ");
+    slug.value = modName.value.trim() ? string_to_slug(label) : "";
 }
 
 function updatemavenmodname() {

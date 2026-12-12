@@ -10,8 +10,8 @@ familiar with Technic Solder.
 
 ## What remains compatible
 
-- The standard `/api/`, `/api/modpack`, `/api/mod`, and build routes retain
-  their Technic-compatible defaults.
+- Technic discovery, modpack and build requests keep their usual defaults.
+  The `/api/mod` library routes require a [personal bearer token](api.md#protected-reads).
 - Solder package names remain `<slug>-<version>.zip`, with MD5 and file size in
   the database.
 - `latest` and `recommended`, published/private state, API keys, clients,
@@ -88,8 +88,8 @@ Provider-managed versions therefore continue to work with Technic Launcher and
 your Solder repository. They are not launcher-side hotlinks to a Maven server.
 
 When a Modrinth project has the same slug as an existing manual mod, solder.py
-links the existing mod to the project. Its current metadata, local versions,
-build memberships, and repository files remain in place. A slug already owned
+links the existing mod and sets **Side** from Modrinth. Local versions, build
+memberships, and repository files remain in place. A slug already owned
 by another integration is not overwritten.
 
 If the local and Modrinth slugs differ, the existing mod can instead be linked
