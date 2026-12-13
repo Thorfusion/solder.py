@@ -2041,7 +2041,8 @@ assert not build.get_modversions_api(include_download_sources=True)[0].download_
 
 
 def wait_for_application(container: str, endpoint: str) -> None:
-    deadline = time.monotonic() + 60
+    # Allow a full 60-second health interval plus startup and polling time.
+    deadline = time.monotonic() + 90
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
