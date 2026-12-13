@@ -76,21 +76,27 @@ class InstalledJarFilenameTests(unittest.TestCase):
         for source in (MODRINTH, MAVEN):
             provider = Mock()
             provider.download.side_effect = download
+            project = "17" if source == MAVEN else "PROJECT"
             provider.get_version.return_value = ExternalVersion(
-                source, "PROJECT", "RELEASE", "Release", "1.0", ("1.7.10",), ("FORGE",),
+                source, project, "RELEASE", "Release", "1.0", ("1.7.10",), ("FORGE",),
                 "release", None, "upstream.jar", "https://example.test/upstream.jar",
                 {"sha512": hashlib.sha512(data).hexdigest()}, len(data),
             )
             mod = SimpleNamespace(
-                id=7, name="mixins", integration_provider=source, integration_project_id="PROJECT",
+                id=7, name="mixins", integration_provider=source, integration_project_id=project,
             )
             connection = Mock()
             cursor = connection.cursor.return_value
             cursor.lastrowid = 13
-            cursor.fetchone.side_effect = [
-                dict(name=mod.name, integration_provider=source, integration_project_id="PROJECT"),
-                None,
-            ]
+            if source == MAVEN:
+                cursor.fetchone.side_effect = [
+                    dict(name=mod.name, integration_provider=None, integration_project_id=None),
+                    dict(id=17), None,
+                ]
+            else:
+                cursor.fetchone.side_effect = [
+                    dict(name=mod.name, integration_provider=source, integration_project_id=project), None,
+                ]
             bucket = Mock()
             with (
                 self.subTest(source=source),

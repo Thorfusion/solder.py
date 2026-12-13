@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .database import Database
+from .modversion_provider_id import BUILD_CANDIDATE_FILTER, VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN
 
 
 class Dashboard:
@@ -199,7 +200,7 @@ class Dashboard:
                 data["marked_build"] = cur.fetchone()
 
                 cur.execute(
-                    """SELECT COUNT(DISTINCT builds.id) AS item_count,
+                    f"""SELECT COUNT(DISTINCT builds.id) AS item_count,
                                MIN(builds.id) AS target_id
                         FROM build_modversion
                         INNER JOIN modversions current_version
@@ -222,6 +223,7 @@ class Dashboard:
                               SELECT 1 FROM modversions candidate
                               WHERE candidate.mod_id = current_version.mod_id
                                 AND candidate.id > current_version.id
+                                AND {BUILD_CANDIDATE_FILTER}
                                 AND (
                                      candidate.mcversion IS NULL
                                      OR candidate.mcversion = builds.minecraft
@@ -241,7 +243,7 @@ class Dashboard:
                                      OR FIND_IN_SET(builds.modloader,
                                                     candidate.modloader) > 0
                                      OR candidate.modloader IS NULL)
-                          )""",
+                          )""",  # nosec B608
                     params,
                 )
                 update_count = cur.fetchone() or {}
@@ -444,7 +446,7 @@ class Dashboard:
                     )
 
                 cur.execute(
-                    """SELECT modversions.mod_id AS item_id,
+                    f"""SELECT modversions.mod_id AS item_id,
                               'modversion' AS item_type,
                               CONCAT(mods.pretty_name, ' - ',
                                      modversions.version) AS title,
@@ -473,19 +475,13 @@ class Dashboard:
                                       ELSE ''
                                   END
                               ) AS detail,
-                              mods.integration_provider,
-                              COALESCE(maven_repositories.name,
-                                       mods.integration_provider)
-                                  AS integration_label,
+                              {VERSION_SOURCE_COLUMNS},
                               COALESCE(modversions.updated_at,
                                        modversions.created_at) AS updated_at
                        FROM modversions
                        INNER JOIN mods ON modversions.mod_id = mods.id
-                       LEFT JOIN maven_artifacts
-                           ON maven_artifacts.mod_id = mods.id
-                       LEFT JOIN maven_repositories
-                           ON maven_artifacts.repository_id = maven_repositories.id
-                       ORDER BY updated_at DESC, modversions.id DESC LIMIT 8"""
+                       {VERSION_SOURCE_JOIN}
+                       ORDER BY updated_at DESC, modversions.id DESC LIMIT 8"""  # nosec B608
                 )
                 recent.extend(cur.fetchall() or [])
 

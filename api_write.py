@@ -16,6 +16,8 @@ from models.build import (
     InvalidJavaRuntimeError,
     normalize_java_runtime,
 )
+from models.build_modversion import BuildUpdateConflict, Build_modversion
+from models.build_updates import prepare_build_updates
 from models.cache_revision import CacheRevision
 from models.common import (
     R2_ACCESS_KEY,
@@ -39,6 +41,7 @@ from models.integration import (
     IntegrationError,
     IntegrationLinkPermissionError,
     MAVEN,
+    MAX_MODRINTH_DEPENDENCY_PROJECTS,
     MODRINTH,
     ModIntegration,
     external_id,
@@ -330,6 +333,7 @@ def _mod_json(row):
     )
     result = {field: row.get(field) for field in fields}
     result["type"] = result["modtype"]
+    result["maven_artifact_ids"] = list(row.get("maven_artifact_ids") or ())
     result["enforce"] = bool(row.get("enforce", True))
     result["dependencies"] = ModDependency.get_by_mod_api(row["id"])
     return result
@@ -339,7 +343,8 @@ def _modversion_json(row):
     fields = (
         "id", "mod_id", "version", "mcversion", "modloader", "md5", "jarmd5",
         "jarfilesize", "jar_url_override", "installed_jar_filename", "filesize",
-        "integration_version_id", "created_at", "updated_at",
+        "integration_provider", "integration_project_id", "integration_version_id",
+        "created_at", "updated_at",
     )
     result = {field: row.get(field) for field in fields}
     result["minecraft_versions"] = list(
@@ -363,7 +368,7 @@ def authenticate_write_request():
     # record token use only on apply, so a dry run never mutates the database.
     g.deferred_token_touch = request.endpoint in {
         "write_api.import_library_version", "write_api.batch_library_versions",
-        "write_api.import_integration_manifest",
+        "write_api.import_integration_manifest", "write_api.build_updates",
     }
     principal = ApiToken.authenticate(
         request.headers.get("Authorization"),
@@ -530,17 +535,21 @@ def delete_build(slug, version):
     return _written({"success": "Build deleted."})
 
 
-def _release_options(data):
-    resolve = _boolean(data, "resolve_dependencies", True)
-    overrides = data.get("dependency_overrides", {})
-    if not isinstance(overrides, dict) or any(
-        not isinstance(project, str) or not _SLUG.fullmatch(project)
+def _dependency_overrides(overrides, resolve):
+    if not isinstance(overrides, dict) or len(overrides) > MAX_MODRINTH_DEPENDENCY_PROJECTS or any(
+        not isinstance(project, str) or len(project) > 64 or not _SLUG.fullmatch(project)
         or (slug is not None and (not isinstance(slug, str) or not _SLUG.fullmatch(slug)))
         for project, slug in overrides.items()
     ):
         _validation("dependency_overrides", "Map Modrinth project IDs to local mod slugs or null.")
     if overrides and not resolve:
         _validation("dependency_overrides", "Overrides require dependency resolution.")
+    return overrides
+
+
+def _release_options(data):
+    resolve = _boolean(data, "resolve_dependencies", True)
+    overrides = _dependency_overrides(data.get("dependency_overrides", {}), resolve)
     try:
         filename = Modversion.normalize_installed_jar_filename(data.get("installed_jar_filename"))
     except ValueError as error:
@@ -664,7 +673,7 @@ def _mod_values(data, *, partial=False):
         _string(data, "pretty_name", required=not partial),
     )
     for field, maximum in (
-        ("description", MYSQL_TEXT_MAX_BYTES),
+        ("description", MYSQL_TEXT_MAX_BYTES if partial else 255),
         ("author", 255),
         ("notes", 65535),
     ):
@@ -1039,8 +1048,8 @@ def create_maven_artifact():
 def link_maven_mod(slug):
     _permission("mods_manage")
     mod = _mod(slug)
-    if mod.get("integration_provider") or mod.get("integration_project_id"):
-        raise ApiRequestProblem("This mod already belongs to an integration.", 409)
+    if mod.get("integration_provider") not in (None, MODRINTH, MAVEN):
+        raise ApiRequestProblem("This mod cannot be linked to Maven.", 409)
     if mod.get("modtype") != "MOD":
         raise ApiRequestProblem("Only MOD entries can be linked to Maven.")
     return _create_maven_artifact(_payload(), mod=mod)
@@ -1077,7 +1086,7 @@ def _create_maven_artifact(data, *, mod=None):
             fixed_minecraft=_optional_string(data, "fixed_minecraft") or None,
             modloader=_loader(data, default=None),
             title=title,
-            description=_optional_string(data, "description", maximum=MYSQL_TEXT_MAX_BYTES),
+            description=_optional_string(data, "description"),
             author=_optional_string(data, "author"),
             link=None if (link := _url(data, "link")) is _MISSING else link,
             side=_enum(data, "side", _SIDES, mod.get("side") if mod else "BOTH"),
@@ -1273,6 +1282,7 @@ def list_library_versions(slug):
     return _response({
         "integration_provider": mod.integration_provider,
         "integration_project_id": mod.integration_project_id,
+        "maven_artifact_ids": list(getattr(mod, "maven_artifact_ids", ())),
         "versions": [
             dict(release.management_json(), integration_version_id=release.version_id,
                  hashes=release.hashes) for release in releases
@@ -1325,6 +1335,70 @@ def _dry_run(data, default):
     if len(request.args.getlist("dry_run")) + int("dry_run" in data) > 1:
         _validation("dry_run", "Specify dry_run once, in the URL or the request body.")
     return _boolean(request.args if "dry_run" in request.args else data, "dry_run", default)
+
+
+def _build_update_selection(entries, data):
+    for field in data.keys() - {"mods", "dry_run", "resolve_dependencies", "dependency_overrides"}:
+        _validation(field, "Unknown build update option.")
+    requested = _array(data, "mods")
+    if requested is not _MISSING:
+        if not requested or any(not isinstance(slug, str) or not slug.strip() for slug in requested):
+            _validation("mods", "Supply a non-empty array of mod slugs.")
+        selected = set(requested)
+        if len(selected) != len(requested):
+            _validation("mods", "Specify each mod only once.")
+        entries = [item for item in entries if item["name"] in selected]
+        if selected.difference(item["name"] for item in entries):
+            _validation("mods", "Every selected mod must belong to the build.")
+    if len({item["modid"] for item in entries}) != len(entries):
+        raise ApiRequestProblem("A selected mod has multiple entries in this build.", 409)
+
+    resolve = _boolean(data, "resolve_dependencies", True)
+    overrides = data.get("dependency_overrides", {})
+    modrinth = {item["name"] for item in entries if item["integration_provider"] == MODRINTH}
+    if not isinstance(overrides, dict) or overrides.keys() - modrinth:
+        _validation("dependency_overrides", "Provide overrides by selected Modrinth mod slug.")
+    if overrides and not resolve:
+        _validation("dependency_overrides", "Overrides require dependency resolution.")
+    for rules in overrides.values():
+        _dependency_overrides(rules, resolve)
+    return entries, resolve, overrides
+
+
+@write_api_blueprint.route("/api/modpack/<slug>/<version>/updates", methods=["GET", "POST"])
+def build_updates(slug, version):
+    _permission("mods_manage")
+    modpack = _modpack(slug, "modpacks_manage")
+    build = Build(**_build(modpack, version))
+    post = request.method == "POST"
+    if request.args.keys() - ({"dry_run"} if post else set()):
+        raise ApiRequestProblem("Send build update options in the POST body.")
+    data = _payload() if post else {}
+    dry_run = _dry_run(data, True)
+    entries, resolve, overrides = _build_update_selection(
+        Build_modversion.get_update_candidates(build.id), data
+    )
+    updates, errors, replacements, expected = prepare_build_updates(
+        entries, build, g.write_principal.user_id, dry_run=dry_run,
+        preview_dependencies=post, resolve_dependencies=resolve, overrides=overrides,
+        upload_folder=UPLOAD_FOLDER, r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET,
+    )
+    result = {
+        "modpack": slug, "build": build.version, "checked": len(entries),
+        "dry_run": dry_run, "updates": updates, "errors": errors, "updated": 0,
+    }
+    if dry_run:
+        return _response(result)
+    try:
+        if replacements:
+            result["updated"] = Build_modversion.update_all_compatible(
+                build.id, replacements, expected_versions=expected, resolve_dependencies=resolve,
+            )
+    except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
+        # Provider imports may already be stored even if the build transaction rolled back.
+        result["error"] = str(error)
+        return _written(result, 409 if isinstance(error, BuildUpdateConflict) else 422)
+    return _written(result)
 
 
 @write_api_blueprint.post("/api/mod/<slug>/integration-versions")
@@ -1414,7 +1488,7 @@ def link_modrinth_mod(slug):
     _permission("mods_manage")
     reference = _string(_payload(), "project_id", required=True)
     mod = _mod(slug)
-    if mod.get("integration_provider") or mod.get("integration_project_id"):
+    if mod.get("integration_provider") not in (None, MAVEN):
         if mod.get("integration_provider") == MODRINTH:
             provider = provider_for_user(MODRINTH, g.write_principal.user_id)
             project_id = provider.project_reference(reference)
@@ -1427,6 +1501,28 @@ def link_modrinth_mod(slug):
         Mod.get_by_id(mod["id"]), MODRINTH, reference, g.write_principal.user_id
     )
     return _written(_mod_json(_mod(slug)))
+
+
+def _maven_target(mod, data, *, current=None):
+    """Scope a version link or disconnect to one attached Maven artifact."""
+    ids = mod.get("maven_artifact_ids") or ()
+    if not ids and mod.get("integration_provider") == MAVEN:
+        # A legacy mod may still expose only its single Maven project.
+        project = str(mod.get("integration_project_id") or "")
+        ids = (int(project),) if project.isdigit() else ()
+    if not ids:
+        raise ApiRequestProblem("Link this MOD to a Maven artifact first.")
+    target = _integer(data, "maven_artifact_id", minimum=1)
+    if target is _MISSING:
+        if current and current.get("integration_provider") == MAVEN:
+            target = int(current["integration_project_id"])
+        elif len(ids) == 1:
+            target = ids[0]
+        else:
+            _validation("maven_artifact_id", "Select one of the mod's linked Maven artifacts.")
+    if target not in ids:
+        _validation("maven_artifact_id", "This Maven artifact is not linked to the selected mod.")
+    return dict(mod, integration_provider=MAVEN, integration_project_id=str(target))
 
 
 def _link_version_id(provider, mod, data, force):
@@ -1461,6 +1557,8 @@ def link_provider_version(provider, slug, version):
     force = _boolean(data, "force", default=False)
     mod = _mod(slug)
     provider = provider.upper()
+    if provider == MAVEN:
+        mod = _maven_target(mod, data)
     if (
         mod.get("integration_provider") != provider
         or not mod.get("integration_project_id")
@@ -1520,9 +1618,18 @@ def unlink_integration(provider, slug, version=None):
     _permission("mods_manage")
     mod = _mod(slug)
     provider = provider.upper()
-    if mod.get("integration_provider") not in (None, provider):
-        raise ApiRequestProblem("This mod is linked to another provider.", 409)
     current = _modversion(mod, version) if version is not None else None
+    if provider == MAVEN:
+        if len(request.args.getlist("maven_artifact_id")) > 1:
+            _validation("maven_artifact_id", "Select exactly one Maven artifact.")
+        mod = _maven_target(mod, request.args, current=current)
+    elif mod.get("integration_provider") not in (None, provider):
+        raise ApiRequestProblem("This mod is linked to another provider.", 409)
+    if current and current.get("integration_version_id") and (
+        current.get("integration_provider", provider) != provider or
+        str(current.get("integration_project_id", mod["integration_project_id"])) != str(mod["integration_project_id"])
+    ):
+        raise ApiRequestProblem("This version belongs to another integration.", 409)
     if not Mod.unlink_integration(
         mod["id"], provider, mod.get("integration_project_id"), version=current
     ):

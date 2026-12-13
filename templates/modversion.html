@@ -3,18 +3,36 @@
 <link rel="stylesheet" href="{{ url_for('static',filename='css/table.css') }}" /> {%endblock%}{%block main%}
 
 <div class="">
-    {%if mod.integration_provider%}
-    <div class="alert alert-info">
-        Versions for this mod are managed by {{mod.integration_label}} and are imported when selected in a build.
+    {%if mod.integration_provider or mod.modtype == 'MOD'%}
+    <div class="card mb-3"><div class="card-body">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <h5 class="mb-0">Integration sources</h5>
+            {%if mod.modtype == 'MOD'%}
+            <a class="btn btn-sm btn-primary ms-auto" href="{{url_for('asite.maven', mod_id=mod.id)}}">Link Maven artifact</a>
+            {%endif%}
+        </div>
         {%if mod.integration_provider in ['MODRINTH', 'GITHUB']%}
-        <form method="post" action="" class="mt-2">
+        <form method="post" action="" class="d-flex flex-wrap align-items-center gap-2 mt-2">
+            {{integration_badge(mod.integration_provider, mod.integration_label)}}
+            <code>{{mod.integration_project_id}}</code>
             <button class="btn btn-sm btn-outline-danger" type="submit" name="unlink_integration_submit" value="1">Disconnect {{mod.integration_provider|title}}</button>
         </form>
         {%endif%}
-    </div>
+        {%for artifact in maven_artifacts%}
+        <form method="post" class="d-flex flex-wrap align-items-center gap-2 mt-2">
+            {{integration_badge('MAVEN', artifact.repository_name)}}
+            <a href="{{url_for('asite.maven_artifact', artifact_id=artifact.id)}}">{{artifact.coordinates}}</a>
+            <span class="text-muted">{{artifact.fixed_minecraft if artifact.version_mode == 'FIXED' else artifact.version_mode|title}}</span>
+            <button class="btn btn-sm btn-outline-danger" type="submit" name="unlink_maven_submit" value="{{artifact.id}}">Disconnect Maven</button>
+        </form>
+        {%endfor%}
+        {%if maven_artifacts%}
+        <div class="form-text">Each mapped Minecraft version uses its Maven artifact. Modrinth supplies other versions when linked. Disconnecting a source keeps installed versions.</div>
+        {%endif%}
+    </div></div>
     {%endif%}
 
-    {%if not mod.integration_provider and mod.modtype == 'MOD'%}
+    {%if mod.integration_provider != 'MODRINTH' and mod.modtype == 'MOD'%}
     <div class="card mb-3">
         <div class="card-body">
             <h5 class="card-title">Link existing mod to Modrinth</h5>
@@ -97,7 +115,7 @@
     {%if mod.integration_provider%}
     <div class="card mb-3">
         <div class="card-body">
-            <h5 class="card-title">Versions available from {{mod.integration_label or mod.integration_provider|title}}</h5>
+            <h5 class="card-title">Versions available from {{'linked sources' if maven_artifacts else (mod.integration_label or mod.integration_provider|title)}}</h5>
             <p class="card-text text-muted">These upstream versions have not been added to the Solder repository. Importing downloads and verifies the source, creates the normal Solder ZIP{%if mod.modtype == 'MOD'%} and JAR{%endif%}, and records it as a local version.</p>
             {%if upstream_error%}
             <div class="alert alert-warning mb-0">{{upstream_error}}</div>
@@ -120,7 +138,7 @@
                         {%for upstream in upstream_versions%}
                         <tr>
                             <td>
-                                {{upstream.name}}
+                                {{upstream.name}} {{integration_badge(upstream.provider, upstream.integration_label)}}
                                 {%if upstream.version_number != upstream.name%}<div class="small text-muted">{{upstream.version_number}}</div>{%endif%}
                             </td>
                             <td>
@@ -234,7 +252,7 @@
         <tbody class="">
             {%for versions in modversions%}
             <tr>
-                <td>{{versions.version}} {{integration_badge(mod.integration_provider, mod.integration_label)}}</td>
+                <td>{{versions.version}} {{integration_badge(versions.integration_provider, versions.integration_label)}}</td>
                 <td>{{versions.mcversion_display or 'All'}}</td>
                 <td>{{versions.modloader or ''}}</td>
                 <td><code>{{versions.md5}}</code></td>

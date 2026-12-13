@@ -32,6 +32,7 @@ from models.maven import (  # noqa: E402
     artifact_file_url,
     normalize_base_url,
     maven_mod_slug,
+    maven_version_id,
     split_maven_version,
     validate_version_rule,
 )
@@ -126,7 +127,7 @@ class MavenRuleTests(unittest.TestCase):
             patch.object(MavenRepository, "get", return_value=SimpleNamespace(name="Repo")),
             patch("models.integration.MavenCatalog.refresh") as refresh,
         ):
-            for modtype, provider in (("MOD", "MODRINTH"), ("MOD", MAVEN), ("CONFIG", None)):
+            for modtype, provider in (("MOD", "GITHUB"), ("MOD", MAVEN), ("CONFIG", None)):
                 cursor.fetchall.return_value = [
                     dict(id=12, modtype=modtype, integration_provider=provider,
                          integration_project_id="P" if provider else None)
@@ -353,6 +354,54 @@ class MavenProviderTests(unittest.TestCase):
     def test_provider_is_selected_by_the_generic_integration_flow(self):
         self.assertIsInstance(provider_for_user(MAVEN, 4), MavenProvider)
 
+    def test_read_only_update_check_uses_live_metadata_and_manual_mappings_without_sync(self):
+        configured = artifact(project_url="https://example.test/mod")
+        mod = SimpleNamespace(integration_provider=MAVEN, integration_project_id="7")
+        build = SimpleNamespace(minecraft="1.7.10", modloader="FORGE")
+        http = Mock()
+        http.get.return_value = bytes_response(b"""<metadata><versioning><versions>
+            <version>1.7.10-1</version><version>custom</version>
+            <version>1.7.10-2</version><version>1.7.10-disabled</version>
+            <version>1.7.10-fabric</version><version>1.12.2-3</version>
+            <version>unmapped</version>
+        </versions></versioning></metadata>""")
+        stored = [
+            MavenVersion(1, 7, "custom", "a" * 64, "1.7.10", "manual", None,
+                         "MANUAL", True, False, 15),
+            MavenVersion(2, 7, "1.7.10-disabled", "b" * 64, "1.7.10", "off", "FORGE",
+                         "MANUAL", False, True, 14),
+            MavenVersion(3, 7, "1.7.10-fabric", "c" * 64, "1.7.10", "fabric", "FABRIC",
+                         "MANUAL", True, True, 13),
+            MavenVersion(4, 7, "removed", "d" * 64, "1.7.10", "gone", "FORGE",
+                         "MANUAL", True, True, 16),
+        ]
+        with (
+            patch.object(MavenArtifact, "get", return_value=configured),
+            patch.object(MavenVersion, "get_all", return_value=stored),
+            patch.object(Database, "get_connection") as connect,
+        ):
+            versions = ModIntegration.list_versions(mod, build, 4, http=http, read_only=True)
+
+        connect.assert_not_called()
+        self.assertEqual(http.get.call_count, 1)
+        self.assertTrue(http.get.call_args.args[0].endswith("/maven-metadata.xml"))
+        self.assertEqual([v.version_number for v in versions], ["2", "manual", "1"])
+        self.assertEqual(versions[0].version_id, maven_version_id(7, "1.7.10-2"))
+        self.assertEqual(versions[1].version_id, "a" * 64)
+        self.assertFalse(stored[0].available)
+
+    def test_read_only_manual_repository_does_not_guess_versions(self):
+        configured = artifact(version_mode="MANUAL")
+        with (
+            patch.object(MavenVersion, "get_all", return_value=[]),
+            patch.object(Database, "get_connection") as connect,
+        ):
+            self.assertEqual(
+                MavenVersion.preview_compatible(configured, ["1.7.10-2"], "1.7.10", "FORGE"),
+                [],
+            )
+        connect.assert_not_called()
+
     def test_compatible_versions_use_metadata_order_and_explicit_mapping(self):
         configured = artifact()
         mapping = MavenVersion(
@@ -501,6 +550,27 @@ class MavenProviderTests(unittest.TestCase):
                 MavenProvider(http=Mock()).get_version(
                     "7", "f" * 64, "1.20.1", "FORGE"
                 )
+            with self.assertRaisesRegex(IntegrationError, "modloader"):
+                MavenProvider(http=Mock()).get_version(
+                    "7", "f" * 64, "1.7.10", "FABRIC"
+                )
+
+    def test_build_without_a_loader_can_select_the_mapped_maven_release(self):
+        configured = artifact()
+        mapping = MavenVersion(
+            1, 7, "1.7.10-9.10.48", "f" * 64, "1.7.10", "9.10.48",
+            "FORGE", "RULE", True, True, 24,
+        )
+        with (
+            patch.object(MavenProvider, "_artifact", return_value=configured),
+            patch.object(MavenVersion, "get_by_integration_id", return_value=mapping),
+            patch.object(MavenMetadataClient, "checksums", return_value={}),
+        ):
+            version = MavenProvider(http=Mock()).get_version(
+                "7", mapping.integration_version_id, "1.7.10", None
+            )
+        self.assertEqual(version.loader_for_build(None), "FORGE")
+        version.validate_compatibility("1.7.10", version.loader_for_build(None))
 
 
 class MavenSchemaAndUiTests(unittest.TestCase):

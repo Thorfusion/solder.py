@@ -7,7 +7,7 @@
     <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
         <div>
             <h2>{{mod.pretty_name or mod.name}} {{version.version}}</h2>
-            <p class="text-muted mb-0"><code>{{mod.name}}</code> {{integration_badge(mod.integration_provider, mod.integration_label)}}</p>
+            <p class="text-muted mb-0"><code>{{mod.name}}</code> {%if version.integration_version_id%}{{integration_badge(mod.integration_provider, maven_artifact.repository_name if maven_artifact else mod.integration_label)}}{%endif%}</p>
         </div>
         <a class="btn btn-secondary" href="{{url_for('asite.modversion', id=mod.id)}}">Back to versions</a>
     </div>
@@ -22,8 +22,8 @@
                         <dt class="col-sm-5">Version</dt><dd class="col-sm-7">{{version.version}}</dd>
                         <dt class="col-sm-5">Minecraft versions</dt><dd class="col-sm-7">{{version.mcversion_display or 'All'}}</dd>
                         <dt class="col-sm-5">Modloaders</dt><dd class="col-sm-7">{{version.modloader or 'All'}}</dd>
-                        <dt class="col-sm-5">Provider</dt><dd class="col-sm-7">{{mod.integration_label or mod.integration_provider or 'Solder'}}</dd>
-                        <dt class="col-sm-5">Project ID</dt><dd class="col-sm-7 text-break">{{mod.integration_project_id or '—'}}</dd>
+                        <dt class="col-sm-5">Provider</dt><dd class="col-sm-7">{{maven_artifact.repository_name if maven_artifact else (mod.integration_label or mod.integration_provider or 'Solder') if version.integration_version_id else 'Solder'}}</dd>
+                        <dt class="col-sm-5">Project ID</dt><dd class="col-sm-7 text-break">{{mod.integration_project_id if version.integration_version_id and mod.integration_project_id else '—'}}</dd>
                         <dt class="col-sm-5">Provider version ID</dt><dd class="col-sm-7 text-break">{{version.integration_version_id or '—'}}</dd>
                         <dt class="col-sm-5">Created</dt><dd class="col-sm-7">{{version.created_at or '—'}}</dd>
                         <dt class="col-sm-5">Updated</dt><dd class="col-sm-7">{{version.updated_at or '—'}}</dd>

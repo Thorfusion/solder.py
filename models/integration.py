@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -31,7 +31,7 @@ from .compatibility import (
     normalize_modloaders,
     version_is_compatible,
 )
-from .database import MYSQL_TEXT_MAX_BYTES, fits_mysql_text, transaction
+from .database import transaction
 from .github_config import (
     GitHubClient,
     GitHubConfigError,
@@ -49,6 +49,7 @@ from .maven import (
     MavenRepository,
     MavenVersion,
     artifact_file_url,
+    validate_solder_slug,
 )
 from .mod import DuplicateModError, Mod
 from .mod_dependency import DependencyError, ModDependency
@@ -259,6 +260,8 @@ class ExternalVersion:
     def management_json(self):
         return {
             "id": self.version_id,
+            "provider": self.provider,
+            "project_id": self.project_id,
             "name": self.name,
             "version": self.version_number,
             "minecraft": list(self.game_versions),
@@ -1009,15 +1012,17 @@ class MavenProvider(ExternalProvider):
             integration_label=artifact.repository_name,
         )
 
-    def list_versions(self, project_id, minecraft, modloader=None):
+    def list_versions(self, project_id, minecraft, modloader=None, *, read_only=False):
         artifact = self._artifact(project_id)
         try:
-            MavenCatalog.refresh(artifact, http=self.http)
+            if read_only:
+                versions = MavenCatalog.upstream_versions(artifact, http=self.http)
+                mappings = MavenVersion.preview_compatible(artifact, versions, minecraft, modloader)
+            else:
+                MavenCatalog.refresh(artifact, http=self.http)
+                mappings = MavenVersion.get_compatible(artifact.id, minecraft, modloader)
         except MavenError as error:
             raise IntegrationError(str(error)) from error
-        mappings = MavenVersion.get_compatible(
-            artifact.id, minecraft, modloader
-        )
         return [self._external_version(artifact, mapping) for mapping in mappings]
 
     def list_all_versions(self, project_id):
@@ -1051,7 +1056,7 @@ class MavenProvider(ExternalProvider):
                 "The selected Maven version does not support this Minecraft version."
             )
         normalized_loader = normalize_modloader(modloader)
-        if mapping.modloader and normalized_loader != mapping.modloader:
+        if normalized_loader and mapping.modloader and normalized_loader != mapping.modloader:
             raise IntegrationError(
                 "The selected Maven version does not support this modloader."
             )
@@ -1183,12 +1188,17 @@ class ModIntegration:
         *,
         http=None,
         metadata=None,
+        solder_slug=None,
         target_mod_id=None,
         can_link_existing=False,
         _bootstrap=False,
         _change_context=None,
     ):
         provider_name = normalize_provider(provider_name)
+        if solder_slug is not None:
+            if provider_name != MODRINTH:
+                raise IntegrationError("Set the Maven slug when configuring the artifact.")
+            solder_slug = validate_solder_slug(solder_slug)
         if provider_name == GITHUB:
             raise IntegrationError(
                 "GitHub repositories must be linked from an existing CONFIG entry."
@@ -1207,19 +1217,21 @@ class ModIntegration:
 
         existing = Mod.get_by_integration(project.provider, project.project_id)
         if existing:
+            if solder_slug is not None and existing.name != solder_slug:
+                raise IntegrationError("That Modrinth project is already linked to a different Solder slug.")
             if target_mod_id is not None and existing.id != target_mod_id:
                 raise MavenConflict("The Maven artifact already belongs to another mod.")
             return existing, False
 
         metadata = metadata or {}
         title = str(metadata.get("name") or project.title)[:255]
-        description = str(metadata.get("description") or project.description)
+        description = str(metadata.get("description") or project.description)[:255]
         author = str(metadata.get("author") or project.author)[:255]
         link = str(metadata.get("link") or project.link)[:255]
         side = str(metadata.get("side") or project.side).upper()
         # A configured Maven artifact already has a server-generated slug or
         # an explicitly selected local slug, which may contain underscores.
-        slug = project.slug if project.provider == MAVEN else cls._slug(project.slug or title)
+        slug = project.slug if project.provider == MAVEN else solder_slug or cls._slug(project.slug or title)
 
         if project.provider in {MODRINTH, MAVEN}:
             existing_slug = Mod.get_by_name_api(slug)
@@ -1228,9 +1240,13 @@ class ModIntegration:
             ):
                 raise MavenConflict("The selected mod changed while loading Maven metadata.")
             if existing_slug is not None:
-                if (
-                    existing_slug.integration_provider
-                    or existing_slug.integration_project_id
+                allowed = {None, MAVEN, MODRINTH} if project.provider == MAVEN else {None, MAVEN}
+                # An indirect dependency must never claim a same-slug fork.
+                # Use a Maven override only on a deliberately linked project.
+                if _change_context is not None:
+                    allowed = {None}
+                if existing_slug.integration_provider not in allowed or (
+                    not existing_slug.integration_provider and existing_slug.integration_project_id
                 ):
                     raise IntegrationError(
                         f'The local mod slug "{slug}" is already managed by '
@@ -1244,7 +1260,7 @@ class ModIntegration:
                 else:
                     if not can_link_existing:
                         raise IntegrationLinkPermissionError(
-                            "Mod management permission is required to link an existing mod."
+                            "Mod management permission is required to link another integration to an existing mod."
                         )
                     if existing_slug.modtype != "MOD" and not (
                         _bootstrap and existing_slug.modtype == "BOOTSTRAP"
@@ -1262,7 +1278,9 @@ class ModIntegration:
                     mapped = Mod.get_by_integration(
                         project.provider, project.project_id
                     )
-                    if mapped and (target_mod_id is None or mapped.id == target_mod_id):
+                    if mapped and (target_mod_id is None or mapped.id == target_mod_id) and (
+                        solder_slug is None or mapped.name == solder_slug
+                    ):
                         return mapped, False
                     raise IntegrationError(
                         "This project is already linked to another mod."
@@ -1290,8 +1308,6 @@ class ModIntegration:
                     f'The local mod slug "{slug}" could not be linked safely.'
                 )
 
-        if not fits_mysql_text(description):
-            raise IntegrationError(f"Mod description may not exceed {MYSQL_TEXT_MAX_BYTES} UTF-8 bytes.")
         try:
             mod = Mod.new(
                 slug,
@@ -1309,7 +1325,7 @@ class ModIntegration:
             existing = Mod.get_by_integration(
                 project.provider, project.project_id
             )
-            if existing:
+            if existing and (solder_slug is None or existing.name == solder_slug):
                 return existing, False
             raise IntegrationError(
                 f'The local mod slug "{slug}" is already in use.'
@@ -1373,10 +1389,12 @@ class ModIntegration:
         """Attach a project, applying Modrinth's side and keeping local versions."""
         if mod is None:
             raise IntegrationError("The selected mod no longer exists.")
-        if mod.integration_provider or mod.integration_project_id:
+        provider_name = normalize_provider(provider_name)
+        if (mod.integration_provider or mod.integration_project_id) and not (
+            provider_name == MODRINTH and mod.integration_provider == MAVEN
+        ):
             raise IntegrationError("This mod is already managed by an integration.")
 
-        provider_name = normalize_provider(provider_name)
         if provider_name == MAVEN:
             raise IntegrationError("Maven artifacts are configured from the Maven page.")
         if provider_name == GITHUB:
@@ -1450,34 +1468,116 @@ class ModIntegration:
         return release.version_id, source, False
 
     @staticmethod
-    def list_versions(mod, build, user_id, *, http=None):
+    def _maven_sources(mod, *, minecraft=None, http=None, read_only=False, refresh=True):
+        """Group releases by Minecraft version before applying loader or import filters."""
+        artifact_ids = getattr(mod, "maven_artifact_ids", ())
+        if not artifact_ids:
+            return {}
+        artifacts = MavenArtifact.get_all_by_mod_id(mod.id)
+        if set(artifact_ids) != {artifact.id for artifact in artifacts}:
+            raise IntegrationError("The linked Maven artifacts changed. Reload the mod.")
+        sources = {}
+        try:
+            for artifact in artifacts:
+                refresh_artifact = refresh
+                if not refresh or (
+                    minecraft is not None and artifact.version_mode != "EMBEDDED"
+                    and artifact.fixed_minecraft != minecraft
+                ):
+                    rows = MavenVersion.get_all(artifact.id)
+                    # Fixed and manual mappings cannot acquire new Minecraft
+                    # versions from a metadata refresh. Skip unrelated repositories.
+                    if minecraft is not None and minecraft not in MavenVersion.covered_minecraft(artifact, rows):
+                        refresh_artifact = False
+                if refresh_artifact:
+                    if read_only:
+                        upstream = MavenCatalog.upstream_versions(artifact, http=http)
+                        rows = MavenVersion.preview_versions(artifact, upstream)
+                    else:
+                        rows = MavenCatalog.refresh(artifact, http=http)
+                for game in sorted(MavenVersion.covered_minecraft(artifact, rows)):
+                    if game in sources:
+                        raise IntegrationError(f"Multiple Maven artifacts cover Minecraft {game}.")
+                    sources[game] = (artifact, [])
+                for row in rows:
+                    if row.enabled and row.available and row.minecraft and row.mod_version:
+                        sources[row.minecraft][1].append(row)
+        except MavenError as error:
+            raise IntegrationError(str(error)) from error
+        return sources
+
+    @staticmethod
+    def _maven_releases(source, modloader=None):
+        artifact, rows = source
+        loader = normalize_modloader(modloader)
+        return [
+            MavenProvider._external_version(artifact, row) for row in rows
+            if not loader or not row.modloader or row.modloader == loader
+        ]
+
+    @staticmethod
+    def _source_for_import(mod, minecraft, version_id, sources):
+        """Scope an import to its mapped artifact even when the mod also has Modrinth."""
+        games = compatibility_values(minecraft)
+        if any(game in sources for game in games):
+            if len(games) != 1:
+                raise IntegrationError("Import each Maven-mapped Minecraft version separately.")
+            artifact, rows = sources[games[0]]
+            if not any(row.integration_version_id == version_id for row in rows):
+                raise IntegrationError(f"Minecraft {games[0]} requires a release from {artifact.repository_name}.")
+            return mod.for_maven(artifact.id)
+        if mod.integration_provider == MAVEN or any(
+            row.integration_version_id == version_id for _, rows in sources.values() for row in rows
+        ):
+            raise IntegrationError("There is no Maven mapping for the selected Minecraft version.")
+        return mod
+
+    @classmethod
+    def list_versions(cls, mod, build, user_id, *, http=None, read_only=False):
         if not mod.integration_provider or not mod.integration_project_id:
             return []
+        sources = {}
+        if getattr(mod, "maven_artifact_ids", ()):
+            sources = cls._maven_sources(mod, minecraft=build.minecraft, http=http, read_only=read_only)
+            if build.minecraft in sources:
+                return cls._maven_releases(sources[build.minecraft], build.modloader)
+            if mod.integration_provider == MAVEN:
+                return []
         provider = provider_for_user(mod.integration_provider, user_id, http=http)
         project = provider.get_project(mod.integration_project_id)
         if not project.available or not project.distribution_allowed:
             raise IntegrationError(
                 "This provider no longer permits this project to be imported."
             )
-        return provider.list_versions(
-            mod.integration_project_id,
-            build.minecraft,
-            build.modloader,
-        )
+        lookup = (mod.integration_project_id, build.minecraft, build.modloader)
+        if read_only and provider.provider == MAVEN:
+            return provider.list_versions(*lookup, read_only=True)
+        releases = provider.list_versions(*lookup)
+        if mod.integration_provider == MODRINTH and sources:
+            return cls._without_maven_games(releases, sources)
+        return releases
 
     @staticmethod
-    def list_unimported_versions(mod, user_id, *, http=None):
+    def _without_maven_games(releases, sources):
+        result = []
+        for release in releases:
+            games = tuple(game for game in release.game_versions if game not in sources)
+            if games:
+                result.append(replace(release, game_versions=games))
+        return result
+
+    @classmethod
+    def list_unimported_versions(cls, mod, user_id, *, http=None):
         if not mod.integration_provider or not mod.integration_project_id:
             return []
-        provider = provider_for_user(mod.integration_provider, user_id, http=http)
         imported = Modversion.get_integration_version_ids(mod.id)
-        return [
-            version
-            for version in provider.list_all_versions(
-                mod.integration_project_id
-            )
-            if version.version_id not in imported
-        ]
+        sources = cls._maven_sources(mod, http=http)
+        releases = [version for source in sources.values() for version in cls._maven_releases(source)]
+        if mod.integration_provider != MAVEN or not getattr(mod, "maven_artifact_ids", ()):
+            provider = provider_for_user(mod.integration_provider, user_id, http=http)
+            versions = provider.list_all_versions(mod.integration_project_id)
+            releases.extend(cls._without_maven_games(versions, sources) if sources else versions)
+        return [version for version in releases if version.version_id not in imported]
 
     @staticmethod
     def _import_compatibility(minecraft, modloader):
@@ -1789,6 +1889,20 @@ class ModIntegration:
         return versions[0]
 
     @classmethod
+    def _maven_dependency(cls, mod, build, minecraft, *, http, read_only):
+        """A linked Maven mapping replaces even a pinned Modrinth dependency."""
+        sources = cls._maven_sources(mod, minecraft=build.minecraft, http=http, read_only=read_only)
+        games = compatibility_values(minecraft or build.minecraft)
+        if not any(game in sources for game in games):
+            return None
+        if len(games) != 1:
+            raise IntegrationError("Import each Minecraft version with Maven dependencies separately.")
+        releases = cls._maven_releases(sources[games[0]], build.modloader)
+        if not releases:
+            raise IntegrationError(f'No compatible Maven release for "{mod.name}".')
+        return releases[0]
+
+    @classmethod
     def _materialize_modrinth_dependencies(
         cls,
         mod,
@@ -1931,7 +2045,7 @@ class ModIntegration:
             dependency_mod = mods.setdefault(project_id, None)
             dependency_version = dependency_context["externals"].get(project_id)
             if (
-                dependency_version is not None
+                dependency_version is not None and dependency_version.provider != MAVEN
                 and version_id
                 and dependency_version.version_id != version_id
             ):
@@ -1951,16 +2065,24 @@ class ModIntegration:
                             can_link_existing=True,
                             _change_context=dependency_context,
                         )
+                    mapped = cls._maven_dependency(
+                        dependency_mod, dependency_build, stored_minecraft,
+                        http=provider.http, read_only=preview is not None,
+                    )
+                    if dependency_version and (mapped or dependency_version.provider == MAVEN):
+                        if not mapped or dependency_version.version_id != mapped.version_id:
+                            raise IntegrationError("The Maven dependency mapping changed. Try again.")
+                    dependency_version = mapped or dependency_version
                     mods[project_id] = dependency_mod
                 if dependency_version is None:
                     dependency_version = resolved_version or cls._dependency_release(
                         provider, project_id, version_id, dependency_build, dependency_mod
                     )
-                    if preview is not None:
-                        dependency_version.validate_compatibility(
-                            stored_minecraft or dependency_build.minecraft,
-                            stored_modloader or dependency_build.modloader,
-                        )
+                if preview is not None:
+                    dependency_version.validate_compatibility(
+                        stored_minecraft or dependency_build.minecraft,
+                        stored_modloader or dependency_build.modloader,
+                    )
             except IntegrationError as error:
                 if preview is None:
                     raise
@@ -1970,15 +2092,21 @@ class ModIntegration:
                 preview["conflicts"].append(f"{project_id}: {error}")
                 continue
             dependency_context["externals"][project_id] = dependency_version
+            from_maven = dependency_version.provider == MAVEN
             if preview is not None:
                 entry.update(
                     mod_slug=dependency_mod.name, version_id=dependency_version.version_id,
                 )
+                if from_maven:
+                    entry.update(provider=MAVEN, maven_artifact_id=int(dependency_version.project_id))
 
             dependency_key = (project_id, dependency_version.version_id)
             if dependency_key not in dependency_context["processed"]:
+                # The catalog row is sufficient for a preview. Resolve the
+                # Maven URL and checksums through its own provider on apply.
+                selected_mod = dependency_mod.for_maven(int(dependency_version.project_id)) if from_maven else dependency_mod
                 cls.materialize(
-                    dependency_mod,
+                    selected_mod,
                     dependency_build,
                     dependency_version.version_id,
                     user_id,
@@ -1986,15 +2114,15 @@ class ModIntegration:
                     r2_client=r2_client,
                     r2_bucket=r2_bucket,
                     http=provider.http,
-                    _provider=provider,
-                    _external=dependency_version,
+                    _provider=None if from_maven else provider,
+                    _external=None if from_maven and preview is None else dependency_version,
                     _dependency_path=dependency_path,
                     _dependency_context=dependency_context,
                     _stored_minecraft=stored_minecraft,
                     _stored_modloader=stored_modloader,
                 )
                 dependency_context["processed"].add(dependency_key)
-            if preview is not None and project_id in dependency_context["reused"]:
+            if preview is not None and dependency_version.project_id in dependency_context["reused"]:
                 entry["action"] = "reuse"
             imported_dependencies.append(dependency_mod)
 
@@ -2082,6 +2210,10 @@ class ModIntegration:
                                   WHERE modversions.mod_id = mods.id
                               )
                               AND NOT EXISTS (
+                                  SELECT 1 FROM maven_artifacts
+                                  WHERE maven_artifacts.mod_id = mods.id
+                              )
+                              AND NOT EXISTS (
                                   SELECT 1 FROM mod_dependencies
                                   WHERE mod_dependencies.mod_id = mods.id
                                      OR mod_dependencies.dependency_mod_id = mods.id
@@ -2140,6 +2272,10 @@ class ModIntegration:
         _preview=False,
     ):
         """Materialize one graph and remove newly created rows on failure."""
+        sources = {}
+        if _external is None and _dependency_context is None and getattr(mod, "maven_artifact_ids", ()):
+            sources = cls._maven_sources(mod, refresh=False)
+            mod = cls._source_for_import(mod, _stored_minecraft or build.minecraft, integration_version_id, sources)
         root_graph = (
             _dependency_context is None
             and str(getattr(mod, "integration_provider", "") or "").upper()
@@ -2149,6 +2285,8 @@ class ModIntegration:
             raise IntegrationError("resolve_dependencies must be true or false.")
         saved = getattr(mod, "integration_settings", None) or ModIntegrationSettings()
         explicit_overrides = dependency_overrides is not None
+        if explicit_overrides and mod.integration_provider == MAVEN:
+            raise IntegrationError("Dependency overrides require Modrinth dependency resolution.")
         if dependency_overrides is None:
             dependency_overrides = saved.dependency_overrides if root_graph and resolve_dependencies else {}
         if (
@@ -2229,6 +2367,9 @@ class ModIntegration:
                     ModDependency.conflicts(graph, roots, dependency_overrides)
                 )
             if _preview:
+                if root_graph and sources and "minecraft" in plan.get("version", {}):
+                    version = plan["version"]
+                    version["minecraft"] = [game for game in version["minecraft"] if game not in sources]
                 return plan
             if reused:
                 return reused

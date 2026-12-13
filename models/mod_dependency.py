@@ -3,6 +3,7 @@ import json
 from mysql.connector import IntegrityError, errorcode
 
 from .database import Database, transaction
+from .modversion_provider_id import MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN
 
 
 class DependencyError(ValueError):
@@ -203,38 +204,25 @@ class ModDependency:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT mod_dependencies.id,
+                f"""SELECT mod_dependencies.id,
                           mods.id AS dependency_mod_id,
                           mods.name,
                           mods.pretty_name,
-                          mods.integration_provider,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
+                          {MOD_SOURCE_COLUMNS}
                    FROM mod_dependencies
                    INNER JOIN mods
                        ON mod_dependencies.dependency_mod_id = mods.id
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
+                   {MOD_SOURCE_JOIN}
                    WHERE mod_dependencies.mod_id = %s
-                   ORDER BY mods.pretty_name, mods.name""",
+                   ORDER BY mods.pretty_name, mods.name""",  # nosec B608
                 (mod_id,),
             )
             dependencies = cur.fetchall() or []
 
             cur.execute(
-                """SELECT mods.id, mods.name, mods.pretty_name,
-                          mods.integration_provider,
-                          COALESCE(maven_repositories.name,
-                                   mods.integration_provider)
-                              AS integration_label
+                f"""SELECT mods.id, mods.name, mods.pretty_name, {MOD_SOURCE_COLUMNS}
                    FROM mods
-                   LEFT JOIN maven_artifacts
-                       ON maven_artifacts.mod_id = mods.id
-                   LEFT JOIN maven_repositories
-                       ON maven_artifacts.repository_id = maven_repositories.id
+                   {MOD_SOURCE_JOIN}
                    WHERE mods.id <> %s
                      AND NOT EXISTS (
                          SELECT 1
@@ -242,7 +230,7 @@ class ModDependency:
                          WHERE mod_dependencies.mod_id = %s
                            AND mod_dependencies.dependency_mod_id = mods.id
                      )
-                   ORDER BY mods.pretty_name, mods.name""",
+                   ORDER BY mods.pretty_name, mods.name""",  # nosec B608
                 (mod_id, mod_id),
             )
             available_mods = cur.fetchall() or []

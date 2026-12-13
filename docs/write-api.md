@@ -45,6 +45,7 @@ Tokens may also manage the authenticated user's own tokens:
 | `POST` | `/api/modpack/{slug}/build` | `modpacks_manage` + access | Create or clone a build. |
 | `PUT` | `/api/modpack/{slug}/{version}` | `modpacks_manage` + access | Update a build. |
 | `DELETE` | `/api/modpack/{slug}/{version}` | `modpacks_manage` + access | Delete a build. |
+| `GET`, `POST` | `/api/modpack/{slug}/{version}/updates` | `modpacks_manage` + `mods_manage` + access | Check, preview or apply build updates. |
 | `POST` | `/api/modpack/{slug}/{version}/mod` | `modpacks_manage` + access | Add a mod version. |
 | `PUT` | `/api/modpack/{slug}/{version}/mod/{modSlug}` | `modpacks_manage` + access | Change its version or optional state. |
 | `DELETE` | `/api/modpack/{slug}/{version}/mod/{modSlug}` | `modpacks_manage` + access | Remove a mod. |
@@ -88,7 +89,9 @@ launcher-owned file during verification. Modpack updates preserve either
 policy when its field is omitted, and clones inherit both unless the clone
 request supplies a different value.
 
-Create-mod requests require `name` and `pretty_name`. They may include
+Create-mod requests require `name` and `pretty_name`. New mods, Maven artifacts
+and integration manifest imports accept descriptions up to 255 characters.
+Create-mod requests may include
 `author`, `description`, `link`, private management `notes`, `side`, `modtype`,
 `enforce`, and `dependencies`.
 `enforce` is a mod-wide boolean that defaults to `true`;
@@ -123,6 +126,57 @@ curl -X POST https://solder.example.com/api/modpack/example/1.0/mod \
   -H "Content-Type: application/json" \
   -d '{"mod_slug":"example-mod","mod_version":"1.20.1-2.0","optional":true}'
 ```
+
+## Check and apply build updates
+
+Use the exact build version. Both requests require a personal bearer token
+and `WRITE_API=True`, including for public builds.
+
+```http
+GET /api/modpack/example/1.0/updates
+Authorization: Bearer 12|TOKEN_SECRET
+```
+
+This checks the build against compatible stored versions, Modrinth releases,
+Maven mappings and GitHub config tags. Local candidates without a Minecraft
+version are skipped. The response lists each proposed change in `updates`
+with `mod_slug`, `current_version`, `available_version`, `provider` and
+`integration_version_id`. The last two are null for a local update.
+
+To preview selected mods and their Modrinth dependencies, send a POST.
+GET and previews fetch metadata without saving Maven catalog changes,
+downloading packages or editing the build.
+
+```http
+POST /api/modpack/example/1.0/updates
+Authorization: Bearer 12|TOKEN_SECRET
+Content-Type: application/json
+```
+
+```json
+{
+  "mods": ["angelica", "example-mod"],
+  "dry_run": true,
+  "dependency_overrides": {
+    "angelica": {"projectId": "local-fork", "otherId": null}
+  }
+}
+```
+
+POST defaults to a preview. Set `dry_run` to `false` to apply. Omit `mods` to
+include the entire build. For example, `{"dry_run":false}` updates all mods.
+Each request checks again, so a newer release can appear after a preview.
+
+Overrides are keyed by the selected Modrinth mod's slug, then by dependency
+project ID. A local slug substitutes a dependency and `null` skips it. Omit
+the map to reuse saved choices. To skip dependency resolution altogether,
+set `resolve_dependencies` to `false` and omit overrides.
+
+Check `errors` even on HTTP 200. A failed provider lookup or import skips
+that mod while other updates can proceed. `checked` counts selected mods
+and `updated` counts changed build entries. A concurrent change to a selected
+version can return `409`. Build changes roll back together on a conflict or
+dependency failure. Any releases already imported remain in the library.
 
 ## solder.py integration routes
 
@@ -205,7 +259,8 @@ Read a mod's own settings in `update_settings` on
 `GET /api/mod/{slug}/integration`. Omit either field to keep it. Send an
 empty object to reset the overrides or an empty filename to restore default
 naming on a new release. `resolve_dependencies: false` applies only to the
-current request. Disconnecting the project clears its update settings.
+current request. Disconnecting Modrinth clears dependency overrides.
+The installed filename is kept until the last source is disconnected.
 
 For new Maven and Modrinth imports, `"installed_jar_filename": "+unimixins.jar"`
 installs `mods/+unimixins.jar` inside the ZIP and uses that name for downloader
@@ -258,6 +313,9 @@ sends the JAR's SHA-512 hash to Modrinth. The files stay in your repository.
 
 For Maven, configure the artifact and then link a local version. The existing
 mod keeps its slug and side. The response includes the artifact and its catalog.
+Repeat the request with different coordinates to cover another Minecraft
+version. Maven replaces Modrinth only for the mapped Minecraft versions.
+Two Maven artifacts cannot cover the same Minecraft version.
 
 ```http
 PUT /api/integration/maven/mod/my-mod
@@ -278,6 +336,12 @@ Authorization: Bearer 12|TOKEN_SECRET
 Select one available, enabled Maven release by `upstream_version`, numeric
 `mapping_id`, or `version_id` (the catalog's `integration_version_id`). If the
 repository publishes no checksum, solder.py compares a temporary download.
+
+When several Maven artifacts are linked, include the numeric artifact ID in
+the version link request, for example `{"maven_artifact_id":7,"upstream_version":"2.1"}`.
+Read the IDs from `mod.maven_artifact_ids` in `GET /api/mod/{slug}/integration`.
+Each stored version reports its own `integration_provider` and
+`integration_project_id`. Available releases include `provider` and `project_id`.
 
 Both providers check the ZIP's MD5 and expect a single JAR under `mods/`.
 If the ZIP is missing locally, solder.py reads it from `MD5_REPO_LOCATION`.
@@ -301,16 +365,17 @@ project ownership, bypasses local integrity checks or replaces another link.
 **Unlink without removing files.** Send `DELETE` to the corresponding link
 path. Removing just a version link keeps the project. Removing a Maven project
 link also deletes its artifact and catalog but keeps the shared repository.
-To change providers, unlink the old project first. Conflicting links return
-`409`.
+For multiple Maven artifacts, select one with
+`DELETE /api/integration/maven/mod/{slug}?maven_artifact_id=7`.
+Deleting a version link can infer the artifact from the stored release.
+Other sources stay connected.
 
 ### Maven
 
 Creating a Maven artifact requires `repository_id`, `group_id`, `artifact_id`,
 `title`, and `redistribution_confirmed: true`. The slug comes from the title.
 Set `append_repository_to_slug: true` to append the repository name. A
-matching manual mod is linked in place. An existing provider blocks the
-import. A submitted `slug` is ignored. The route also accepts
+matching `MOD` is linked in place. A submitted `slug` is ignored. The route also accepts
 `classifier`, `extension` (`jar`), `author`, `description`, `link`, `side`,
 `modloader`, and one of these version mapping configurations:
 
@@ -333,7 +398,7 @@ JAR URL before the Solder fallback.
 Manual version updates accept `minecraft`, `mod_version`, `modloader`, and
 `enabled`. An enabled mapping requires both version strings. Maven repository
 creation requires `solder_env`. Creating an artifact through `POST` requires
-`mods_create` and also `mods_manage` if the slug matches a manual mod.
+`mods_create` and also `mods_manage` if the slug matches an existing mod.
 Catalog refreshes and mapping changes require `mods_manage`.
 
 ## Responses and errors

@@ -33,20 +33,26 @@ class IntegrationUnlinkTests(unittest.TestCase):
     def set_link(self, provider, project):
         link = dict(integration_provider=provider, integration_project_id=project)
         self.mod.return_value = dict(id=5, name="local", **link)
-        self.cursor.fetchone.return_value = link
+        if provider == "MAVEN":
+            self.mod.return_value["maven_artifact_ids"] = (int(project),)
+            self.cursor.fetchone.return_value = dict(integration_provider=None, integration_project_id=None)
+        else:
+            self.cursor.fetchone.return_value = link
 
     def test_maven_project_detaches_only_its_catalog_and_provider_metadata(self):
         self.set_link("MAVEN", "17")
+        self.cursor.fetchone.side_effect = [self.cursor.fetchone.return_value, dict(id=17)]
         self.mod.side_effect = [self.mod.return_value, dict(id=5, name="local")]
         response = self.client.delete("/api/integration/maven/mod/local")
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json["integration_provider"])
         calls = self.cursor.execute.call_args_list
         self.assertIn("FOR UPDATE", calls[0].args[0])
-        self.assertEqual(calls[1].args[1], ("MAVEN", "MAVEN", 5, None, None))
+        self.assertEqual(calls[1].args[1], (5, "17"))
+        self.assertEqual(calls[2].args[1], ("MAVEN", "MAVEN", 5, None, None, "17"))
         sql = " ".join(call.args[0] for call in calls)
-        self.assertIn("DELETE maven_versions", sql)
-        self.assertIn("DELETE FROM maven_artifacts WHERE mod_id = %s", sql)
+        self.assertIn("DELETE FROM maven_versions WHERE maven_artifact_id = %s", sql)
+        self.assertIn("DELETE FROM maven_artifacts WHERE mod_id = %s AND id = %s", sql)
         for table in ("maven_repositories", "modversion_download_overrides", "build_modversion"):
             self.assertNotIn(table, sql)
         self.conn.commit.assert_called_once()
@@ -96,6 +102,7 @@ class IntegrationUnlinkTests(unittest.TestCase):
         self.version.return_value = dict(id=8, version="old", integration_version_id="FIRST")
         self.cursor.fetchone.side_effect = [
             self.cursor.fetchone.return_value,
+            dict(id=17),
             dict(version="old", integration_version_id="SECOND"),
         ]
         response = self.client.delete("/api/integration/maven/mod/local/version/old")

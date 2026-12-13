@@ -25,6 +25,7 @@ from .compatibility import (
 from .database import Database, transaction
 from .mod_integration_settings import ModIntegrationSettings, VersionNameTaken
 from .mod_dependency import ModDependency
+from .modversion_provider_id import STORED_RELEASE_FILTER
 from .repository_url import is_repository_component
 
 
@@ -493,7 +494,7 @@ class Modversion:
             ModDependency.check_saved_overrides(graph, dependency_mod_id)
 
             cur.execute(
-                """SELECT id
+                f"""SELECT id
                    FROM modversions
                    WHERE mod_id = %s
                       AND (
@@ -510,6 +511,7 @@ class Modversion:
                               )
                           )
                       )
+                      AND {STORED_RELEASE_FILTER}
                       AND (%s IS NULL OR FIND_IN_SET(%s, modloader) > 0
                            OR modloader IS NULL)
                     ORDER BY CASE WHEN mcversion = %s
@@ -524,9 +526,11 @@ class Modversion:
                              CASE WHEN FIND_IN_SET(%s, modloader) > 0
                                   THEN 0 ELSE 1 END,
                             id DESC
-                   LIMIT 1 FOR UPDATE""",
+                   LIMIT 1 FOR UPDATE""",  # nosec B608
                 (
                     dependency_mod_id,
+                    minecraft,
+                    minecraft,
                     minecraft,
                     minecraft,
                     minecraft,

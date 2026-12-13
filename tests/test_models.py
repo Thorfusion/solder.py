@@ -24,7 +24,7 @@ from models.build import (  # noqa: E402
     InvalidJavaRuntimeError,
     normalize_java_runtime,
 )
-from models.build_modversion import Build_modversion  # noqa: E402
+from models.build_modversion import Build_modversion, BuildUpdateConflict  # noqa: E402
 from models.common import common  # noqa: E402
 from models.database import CORE_TABLES, Database  # noqa: E402
 from models.dashboard import Dashboard  # noqa: E402
@@ -280,7 +280,7 @@ class ModelSerializationTests(unittest.TestCase):
         self.assertIn("side = COALESCE(%s, side)", query)
         self.assertEqual(parameters[0:3], ("MODRINTH", "PROJECT", "CLIENT"))
         self.assertIn("modtype = %s", query)
-        self.assertEqual(parameters[-2:], (9, "MOD"))
+        self.assertEqual(parameters[-3:], (9, "MOD", "MODRINTH"))
         connection.commit.assert_called_once_with()
         get_by_id.assert_called_once_with(9)
         self.assertIs(result, linked)
@@ -664,6 +664,8 @@ class ModelBehaviorTests(unittest.TestCase):
             version_queries[0].args[1],
             (
                 2,
+                "1.21.1",
+                "1.21.1",
                 "1.21.1",
                 "1.21.1",
                 "1.21.1",
@@ -1995,6 +1997,8 @@ class ModelBehaviorTests(unittest.TestCase):
                     "pretty_name": "Second Mod",
                     "modid": 2,
                     "modtype": "CONFIG",
+                    "integration_provider": "MODRINTH",
+                    "integration_label": "MODRINTH",
                 },
             ],
             [
@@ -2013,11 +2017,14 @@ class ModelBehaviorTests(unittest.TestCase):
                     "modloader": "FABRIC",
                 },
                 {
-                    "id": 201,
+                    # The active Maven mapping hides installed release 201
+                    # from new selections, but it must stay selected here.
+                    "id": 202,
                     "mod_id": 2,
-                    "version": "2.0",
+                    "version": "2.1",
                     "mcversion": "1.21.1",
                     "modloader": None,
+                    "integration_label": "Example Maven",
                 },
                 {
                     "id": 301,
@@ -2051,13 +2058,13 @@ class ModelBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(editor.buildlist[0]["modtype"], "MOD")
         self.assertEqual(
-            [version["id"] for version in editor.buildlist[1]["versions"]],
-            [201],
+            [(v["id"], v["integration_label"]) for v in editor.buildlist[1]["versions"]],
+            [(202, "Example Maven"), (201, "MODRINTH")],
         )
         self.assertEqual(cursor.execute.call_count, 4)
         self.assertEqual(
             cursor.execute.call_args.args[1],
-            ("1.21.1", "1.21.1", "1.21.1", "FABRIC", "FABRIC"),
+            ("1.21.1", "1.21.1", "1.21.1", "FABRIC", "FABRIC", "1.21.1", "1.21.1"),
         )
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
@@ -2077,6 +2084,107 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 1)
         cursor.close.assert_called_once_with()
         connection.close.assert_called_once_with()
+
+    def test_update_candidates_include_only_build_members_and_keep_members_without_local_matches(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        row = dict(
+            membership_id=11, mod_id=1, current_version_id=101,
+            name="example", pretty_name="Example", modtype="MOD",
+            version="1.0", mcversion="1.20.1", modloader="FORGE",
+            integration_provider="MODRINTH", integration_project_id="P1",
+            maven_artifact_ids="[12, 3]",
+            integration_version_id="V1",
+            replacement_version_id=102, replacement_version="2.0",
+            replacement_mcversion="MULTI", replacement_modloader="FORGE,FABRIC",
+            replacement_integration_version_id="V2",
+        )
+        cursor.fetchall.return_value = [
+            row,
+            dict(row, replacement_version_id=101, replacement_version="1.0",
+                 replacement_integration_version_id="V1"),
+            dict(row, membership_id=12, mod_id=2, current_version_id=201,
+                 name="other", replacement_version_id=None),
+        ]
+        with patch.object(Database, "get_connection", return_value=connection):
+            first, second = Build_modversion.get_update_candidates(7)
+        self.assertEqual((first["id"], first["modid"], first["modverid"]), (11, 1, 101))
+        self.assertEqual(first["integration_version_id"], "V1")
+        self.assertEqual(first["maven_artifact_ids"], (3, 12))
+        self.assertEqual([version["id"] for version in first["versions"]], [102, 101])
+        self.assertEqual(first["versions"][0]["integration_version_id"], "V2")
+        self.assertEqual(second["versions"], [])
+        cursor.execute.assert_called_once()
+        sql, parameters = cursor.execute.call_args.args
+        self.assertIn("WHERE build_modversion.build_id = %s", sql)
+        self.assertIn("candidate.mcversion IS NOT NULL", sql)
+        self.assertIn("candidate.mcversion <> ''", sql)
+        self.assertIn("modversion_minecraft_versions", sql)
+        self.assertIn("FIND_IN_SET(COALESCE(builds.modloader, 'FORGE')", sql)
+        self.assertIn("candidate.id DESC", sql)
+        self.assertNotIn("FOR UPDATE", sql)
+        self.assertEqual(parameters, (7,))
+        connection.commit.assert_not_called()
+        cursor.close.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+    def test_checked_updates_apply_only_exact_versions_and_allow_skipping_dependencies(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        row = dict(
+            membership_id=11, mod_id=1, current_version_id=101, replacement_version_id=102,
+            modtype="LAUNCHER", replacement_version="1.7.10-10.13.4.1614", replacement_modloader="FORGE",
+        )
+        cursor.fetchall.return_value = [
+            dict(row, replacement_version_id=103), row,
+            dict(row, membership_id=12, mod_id=2, current_version_id=201, replacement_version_id=202),
+        ]
+        with (
+            patch.object(Database, "get_connection", return_value=connection) as connect,
+            patch.object(ModDependency, "build_state") as state,
+            patch.object(Modversion, "_add_required_dependencies") as add_dependencies,
+            patch.object(Modversion, "sync_launcher_build_metadata") as sync,
+        ):
+            self.assertEqual(Build_modversion.update_all_compatible(7, {}, expected_versions={}), 0)
+            connect.assert_not_called()
+            count = Build_modversion.update_all_compatible(
+                7, {1: 102}, expected_versions={1: 101}, resolve_dependencies=False
+            )
+        self.assertEqual(count, 1)
+        sql, parameters = cursor.execute.call_args.args
+        self.assertIn("FOR UPDATE", sql)
+        self.assertEqual(parameters, (7, 102))
+        self.assertEqual(cursor.executemany.call_args.args[1], [(102, 11)])
+        sync.assert_called_once_with(cursor, 7, "LAUNCHER", "1.7.10-10.13.4.1614", "FORGE")
+        state.assert_not_called()
+        add_dependencies.assert_not_called()
+        connection.commit.assert_called_once_with()
+
+    def test_checked_updates_reject_an_incomplete_stale_or_ambiguous_plan_before_writes(self):
+        first = dict(membership_id=11, mod_id=1, current_version_id=101, replacement_version_id=102)
+        second = dict(membership_id=12, mod_id=2, current_version_id=201, replacement_version_id=202)
+        for reason, rows in (
+            ("removed member", []),
+            ("incompatible replacement", [dict(second, replacement_version_id=203)]),
+            ("changed version", [dict(second, current_version_id=204)]),
+            ("ambiguous membership", [second, dict(second, membership_id=13)]),
+        ):
+            connection = Mock()
+            cursor = connection.cursor.return_value
+            cursor.fetchall.return_value = [first, *rows]
+            with (
+                self.subTest(reason=reason),
+                patch.object(Database, "get_connection", return_value=connection),
+                self.assertRaises(BuildUpdateConflict),
+            ):
+                Build_modversion.update_all_compatible(
+                    7, {1: 102, 2: 202}, expected_versions={1: 101, 2: 201}
+                )
+            cursor.executemany.assert_not_called()
+            connection.commit.assert_not_called()
+            connection.rollback.assert_called_once_with()
+            cursor.close.assert_called_once_with()
+            connection.close.assert_called_once_with()
 
     def test_update_all_uses_newest_compatible_version_per_build_entry(self):
         connection = Mock()
@@ -2146,6 +2254,10 @@ class ModelBehaviorTests(unittest.TestCase):
         cursor = connection.cursor.return_value
         cursor.fetchall.return_value = [
             {
+                "membership_id": 12, "mod_id": 10, "current_version_id": 104,
+                "replacement_version_id": 105,
+            },
+            {
                 "membership_id": 11,
                 "current_version_id": 101,
                 "mod_id": 9,
@@ -2173,7 +2285,7 @@ class ModelBehaviorTests(unittest.TestCase):
             ),
             patch.object(ModDependency, "build_state", return_value=({}, {9})),
         ):
-            updated = Build_modversion.update_all_compatible(7, {9: 102})
+            updated = Build_modversion.update_all_compatible(7, {9: 102}, skip_mods={10})
 
         self.assertEqual(updated, 1)
         cursor.executemany.assert_called_once_with(

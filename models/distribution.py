@@ -234,11 +234,13 @@ class DistributionExport:
                            ON modversion_download_sources.modversion_id =
                               modversions.id
                           AND modversion_download_sources.provider = 'MODRINTH'
+                          AND version_artifact.id IS NULL
                           AND tracking_link.modversion_id IS NULL
                        LEFT JOIN modversion_provider_ids
                            ON modversion_provider_ids.modversion_id =
                               modversions.id
                           AND modversion_provider_ids.provider = 'CURSEFORGE'
+                          AND version_artifact.id IS NULL
                        WHERE build_modversion.build_id = %s"""  # nosec B608
             parameters = [build_id]
             if mod_slug is not None:

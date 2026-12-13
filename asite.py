@@ -14,6 +14,7 @@ from models.build import (
 )
 from models.build_export import BuildCsvExport, BuildExportError
 from models.build_modversion import Build_modversion
+from models.build_updates import latest_provider_version, update_candidate
 from models.api_token import ApiToken
 from models.client import Client
 from models.client_modpack import Client_modpack
@@ -214,23 +215,23 @@ def _selected_integration_version(value):
     return external_id(value[len(prefix):])
 
 
-def _latest_provider_versions(integrated_mods, build, user_id):
+def _latest_provider_versions(integrated_mods, build, user_id, *, read_only=False):
     """Return newest compatible provider metadata without importing files."""
     latest = {}
-    errors = []
+    errors = {}
     for integrated_mod in integrated_mods or ():
+        mod_id = int(integrated_mod["id"])
         try:
-            mod = Mod.get_by_id(integrated_mod["id"])
-            versions = ModIntegration.list_versions(mod, build, user_id)
-            if versions:
-                latest[int(integrated_mod["id"])] = versions[0]
+            _, release = latest_provider_version(
+                mod_id, build, user_id, read_only=read_only
+            )
+            if release:
+                latest[mod_id] = release
         except IntegrationError as error:
-            errors.append(f'{integrated_mod["pretty_name"]}: {error}')
+            errors[mod_id] = f'{integrated_mod["pretty_name"]}: {error}'
         except Exception as error:
             ErrorPrinter.message("failed to check provider-managed mod", error)
-            errors.append(
-                f'{integrated_mod["pretty_name"]}: provider update check failed'
-            )
+            errors[mod_id] = f'{integrated_mod["pretty_name"]}: provider update check failed'
     return latest, errors
 
 def createFolder(dirName):
@@ -294,6 +295,11 @@ def modversion(id):
         return _redirect_back()
 
     mod = Mod.get_by_id(id)
+    if mod is None:
+        return render_template("404.html", error="Mod not found"), 404
+    maven_artifacts = (
+        MavenArtifact.get_all_by_mod_id(mod.id) if getattr(mod, "maven_artifact_ids", ()) else []
+    )
     upstream_versions = []
     upstream_error = None
 
@@ -333,6 +339,7 @@ def modversion(id):
         dependencies=dependencies,
         available_dependencies=available_dependencies,
         upstream_versions=upstream_versions,
+        maven_artifacts=maven_artifacts,
         upstream_error=upstream_error,
         legacy_modversion_adding=legacy_modversion_adding,
         enforce=ModBootstrapSettings.get(id),
@@ -360,6 +367,14 @@ def manage_modversion(mod_id, version_id):
         or int(version.mod_id) != int(mod.id)
     ):
         return render_template("404.html", error="Mod version not found"), 404
+
+    # A mod may also have a Modrinth project. Only the source of this stored
+    # release determines which provider settings belong on its management page.
+    maven_artifact = None
+    if getattr(mod, "maven_artifact_ids", ()) and getattr(version, "integration_version_id", None):
+        maven_artifact = MavenArtifact.get_by_release(mod.id, version.integration_version_id)
+    if maven_artifact:
+        mod = mod.for_maven(maven_artifact.id)
 
     if request.method == "POST":
         from models.api_cache import clear_api_caches
@@ -452,9 +467,6 @@ def manage_modversion(mod_id, version_id):
             )
         )
 
-    maven_artifact = None
-    if getattr(mod, "integration_provider", None) == MAVEN:
-        maven_artifact = MavenArtifact.get_by_mod_id(mod.id)
     curseforge_mapping = None
     curseforge_file_id = None
     if str(getattr(mod, "integration_provider", "") or "").upper() == MODRINTH:
@@ -517,6 +529,14 @@ def newmodversion(id):
                 f"project {project.title}.",
                 "success",
             )
+        return redirect(url_for("asite.modversion", id=id))
+
+    if "unlink_maven_submit" in request.form:
+        artifact_id = request.form.get("unlink_maven_submit", type=int)
+        if not artifact_id or not Mod.unlink_integration(id, MAVEN, str(artifact_id)):
+            flash("The Maven link changed. Reload the mod and try again.", "error")
+        else:
+            flash("Disconnected the Maven artifact. Local versions were kept.", "success")
         return redirect(url_for("asite.modversion", id=id))
 
     if "unlink_integration_submit" in request.form:
@@ -1016,6 +1036,14 @@ def maven():
     if not (can_create_mods or can_manage_mods or can_manage_repositories):
         return redirect(url_for("asite.index"))
 
+    target_mod = None
+    if "mod_id" in request.args:
+        if not can_manage_mods:
+            return redirect(url_for("asite.index"))
+        target_mod = Mod.get_by_id(request.args.get("mod_id", type=int))
+        if target_mod is None or target_mod.modtype != "MOD":
+            return render_template("404.html", error="Mod not found"), 404
+
     if request.method == "POST":
         try:
             if "add_repository" in request.form:
@@ -1036,7 +1064,7 @@ def maven():
                 MavenRepository.delete(request.form.get("repository_id"))
                 flash("deleted Maven repository", "success")
             elif "add_artifact" in request.form:
-                if not can_create_mods:
+                if target_mod is None and not can_create_mods:
                     raise MavenError(
                         "Mod creation permission is required to add an artifact."
                     )
@@ -1046,6 +1074,7 @@ def maven():
                     )
                 artifact, _, created = ModIntegration.configure_maven(
                     Session.get_user_id(session["token"]),
+                    target_mod=vars(target_mod) if target_mod else None,
                     can_link_existing=can_manage_mods,
                     repository_id=request.form.get("repository_id"),
                     group_id=request.form.get("group_id"),
@@ -1056,12 +1085,12 @@ def maven():
                     version_pattern=request.form.get("version_pattern"),
                     fixed_minecraft=request.form.get("fixed_minecraft"),
                     modloader=request.form.get("modloader"),
-                    title=request.form.get("title"),
+                    title=(target_mod.pretty_name or target_mod.name) if target_mod else request.form.get("title"),
                     description=request.form.get("description"),
                     author=request.form.get("author"),
                     link=request.form.get("link"),
-                    side=request.form.get("side"),
-                    append_repository_to_slug=request.form.get("append_repository_to_slug") == "1",
+                    side=target_mod.side if target_mod else request.form.get("side"),
+                    append_repository_to_slug=target_mod is None and request.form.get("append_repository_to_slug") == "1",
                     solderpy_loader_direct=request.form.get("solderpy_loader_direct") == "1",
                 )
                 if created:
@@ -1073,10 +1102,11 @@ def maven():
             flash(str(error), "error")
         except connector.IntegrityError:
             flash("That Maven repository, artifact, or mod already exists.", "error")
-        return redirect(url_for("asite.maven"))
+        return redirect(url_for("asite.maven", mod_id=target_mod.id if target_mod else None))
 
     return render_template(
         "maven.html",
+        target_mod=target_mod,
         repositories=MavenRepository.get_all(),
         artifacts=MavenArtifact.get_all(),
         version_modes=MAVEN_VERSION_MODES,
@@ -1791,6 +1821,7 @@ def modpackbuild(id):
             if integrated_mods and User.get_permission_token(
                 session["token"], "mods_manage"
             ) == 0:
+                skipped = {int(item["id"]) for item in integrated_mods}
                 integration_errors.append(
                     "Provider-managed mods need mod management permission."
                 )
@@ -1804,7 +1835,8 @@ def modpackbuild(id):
                 latest_versions, lookup_errors = _latest_provider_versions(
                     integrated_mods, build, user_id
                 )
-                integration_errors.extend(lookup_errors)
+                skipped = set(lookup_errors)
+                integration_errors.extend(lookup_errors.values())
                 build_rules = ModDependency.inherited_for_build(id) if latest_versions else {}
                 for mod_id, latest in latest_versions.items():
                     try:
@@ -1813,11 +1845,13 @@ def modpackbuild(id):
                         )
                         preferred_versions[mod_id] = materialized.version.id
                     except IntegrationError as error:
+                        skipped.add(mod_id)
                         integration_errors.append(
                             f'{integration_names.get(mod_id, f"Mod {mod_id}")}: '
                             f"{error}"
                         )
                     except Exception as error:
+                        skipped.add(mod_id)
                         ErrorPrinter.message(
                             "failed to update provider-managed mod", error
                         )
@@ -1827,7 +1861,7 @@ def modpackbuild(id):
                         )
 
             try:
-                updated = Build_modversion.update_all_compatible(id, preferred_versions)
+                updated = Build_modversion.update_all_compatible(id, preferred_versions, skip_mods=skipped)
             except (DependencyError, MissingDependencyVersionError) as error:
                 integration_errors.append(str(error))
                 updated = 0
@@ -1991,58 +2025,38 @@ def modpackbuild(id):
         return redirect(url_for("asite.modpacklibrary"))
 
     if request.args.get("check_updates") == "1":
-        update_memberships = set()
-        for combo in editor.buildlist:
-            compatible = [
-                version
-                for version in (combo.get("versions") or [])
-                if str(version.get("mcversion") or "").strip()
-            ]
-            if (
-                compatible
-                and int(compatible[0]["id"]) != int(combo["modverid"])
-            ):
-                update_memberships.add(int(combo["id"]))
-                combo["available_version"] = compatible[0]["version"]
-
         integrated_mods = Build_modversion.get_integrated_mods(id)
         integration_errors = []
         latest_versions = {}
         if integrated_mods and User.get_permission_token(
             session["token"], "mods_manage"
         ) == 0:
+            skipped = {int(item["id"]) for item in integrated_mods}
             integration_errors.append(
                 "Provider-managed mods need mod management permission."
             )
         else:
-            latest_versions, integration_errors = _latest_provider_versions(
+            latest_versions, lookup_errors = _latest_provider_versions(
                 integrated_mods,
                 editor.packbuild,
                 Session.get_user_id(session["token"]),
+                read_only=True,
             )
+            skipped = set(lookup_errors)
+            integration_errors.extend(lookup_errors.values())
 
+        update_count = 0
         for combo in editor.buildlist:
-            if not combo.get("integration_provider"):
-                continue
-            latest = latest_versions.get(int(combo["modid"]))
-            if latest is None:
-                continue
-            membership_id = int(combo["id"])
-            if str(combo.get("integration_version_id") or "") == str(
-                latest.version_id
-            ):
-                update_memberships.discard(membership_id)
-                combo.pop("available_version", None)
-            else:
-                update_memberships.add(membership_id)
-                combo["available_version"] = latest.version_number
+            mod_id = int(combo["modid"])
+            candidate = None if mod_id in skipped else update_candidate(combo, latest_versions.get(mod_id))
+            combo["update_available"] = candidate is not None
+            if candidate:
+                combo["available_version"] = candidate[0]
+                update_count += 1
 
-        for combo in editor.buildlist:
-            combo["update_available"] = int(combo["id"]) in update_memberships
-
-        if update_memberships:
+        if update_count:
             flash(
-                f"{len(update_memberships)} mod update(s) available.",
+                f"{update_count} mod update(s) available.",
                 "success",
             )
         elif not integration_errors:

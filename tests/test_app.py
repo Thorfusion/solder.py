@@ -1556,6 +1556,72 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertIn(b'data-name="Example Maven"', response.data)
         self.assertIn(b'name="append_repository_to_slug"', response.data)
 
+    def test_linking_maven_to_an_existing_mod_keeps_the_slug_and_side(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["token"] = "valid-test-token"
+        mod = SimpleNamespace(id=9, name="legacy_name", pretty_name="Legacy Mod",
+                              modtype="MOD", side="CLIENT", integration_provider="MODRINTH")
+        with (
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.Session.get_user_id", return_value=7),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Mod.get_by_id", return_value=mod),
+            patch("asite.MavenRepository.get_all", return_value=[SimpleNamespace(id=2, name="Repo")]),
+            patch("asite.MavenArtifact.get_all", return_value=[]),
+            patch("asite.Build.get_marked_build", return_value=0),
+            patch("asite.Modpack.get_by_pinned", return_value=[]),
+            patch("asite.ModIntegration.configure_maven", return_value=(SimpleNamespace(id=8, slug=mod.name), [], False)) as configure,
+        ):
+            response = self.client.get("/maven?mod_id=9")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b'action="/maven?mod_id=9"', response.data)
+            self.assertIn(b"legacy_name", response.data)
+            self.assertNotIn(b'name="append_repository_to_slug"', response.data)
+            response = self.client.post("/maven?mod_id=9", data={
+                "add_artifact": "1", "redistribution_confirmed": "1", "repository_id": "2",
+                "group_id": "example", "artifact_id": "First", "side": "SERVER",
+                "version_mode": "FIXED", "fixed_minecraft": "1.7.10",
+            })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(configure.call_args.kwargs["target_mod"], vars(mod))
+        self.assertEqual(configure.call_args.kwargs["side"], "CLIENT")
+
+    def test_modversion_lists_each_source_and_disconnects_only_the_selected_artifact(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["token"] = "valid-test-token"
+        mod = SimpleNamespace(
+            id=9, name="legacy_name", pretty_name="Legacy Mod", modtype="MOD",
+            integration_provider="MODRINTH", integration_project_id="PROJECT",
+            maven_artifact_ids=(7, 8), get_versions=Mock(return_value=[]),
+        )
+        artifacts = [
+            SimpleNamespace(id=number, coordinates=f"example:Mod{number}", repository_name="Repo",
+                            version_mode="FIXED", fixed_minecraft=game)
+            for number, game in ((7, "1.7.10"), (8, "1.12.2"))
+        ]
+        with (
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.Session.get_user_id", return_value=7),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Mod.get_by_id", return_value=mod),
+            patch("asite.MavenArtifact.get_all_by_mod_id", return_value=artifacts),
+            patch("asite.ModDependency.get_management_data", return_value=([], [])),
+            patch("asite.ModIntegration.list_unimported_versions", return_value=[]),
+            patch("asite.ModBootstrapSettings.get", return_value=True),
+            patch("asite.Build.get_marked_build", return_value=0),
+            patch("asite.Modpack.get_by_pinned", return_value=[]),
+            patch("asite.Mod.unlink_integration", return_value=True) as unlink,
+        ):
+            page = self.client.get("/modversion/9")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn(b"Disconnect Modrinth", page.data)
+            for artifact in artifacts:
+                self.assertIn(artifact.coordinates.encode(), page.data)
+                self.assertIn(artifact.fixed_minecraft.encode(), page.data)
+            response = self.client.post("/modversion/9", data={"unlink_maven_submit": "8"})
+        self.assertEqual(response.status_code, 302)
+        unlink.assert_called_once_with("9", "MAVEN", "8")
+
     def test_modversion_management_page_shows_stored_metadata(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
@@ -1877,7 +1943,25 @@ class ApplicationSmokeTests(unittest.TestCase):
         materialize.assert_called_once_with(
             9, "7", "LATEST", build=build, build_rules=rules.return_value
         )
-        update_all.assert_called_once_with("7", {9: 33})
+        update_all.assert_called_once_with("7", {9: 33}, skip_mods=set())
+
+    def test_failed_provider_lookup_skips_the_mod_in_update_all(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["token"] = "valid-test-token"
+        with (
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.Session.get_user_id", return_value=4),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Build.get_modpackid_by_id", return_value=3),
+            patch("asite.Build.get_by_id", return_value=SimpleNamespace(id=7)),
+            patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
+            patch("asite.Build_modversion.get_integrated_mods", return_value=[{"id": 9, "pretty_name": "Example"}]),
+            patch("asite.latest_provider_version", side_effect=IntegrationError("Maven unavailable")),
+            patch("asite.Build_modversion.update_all_compatible", return_value=0) as update_all,
+        ):
+            response = self.client.post("/modpackbuild/7", data={"update_all_mods_submit": "1"})
+        self.assertEqual(response.status_code, 302)
+        update_all.assert_called_once_with("7", {}, skip_mods={9})
 
     def test_check_updates_marks_rows_without_importing_or_updating(self):
         with self.client.session_transaction() as flask_session:
@@ -1952,7 +2036,8 @@ class ApplicationSmokeTests(unittest.TestCase):
             optional_mode=0,
         )
 
-        def provider_versions(mod, _build, _user_id):
+        def provider_versions(mod, _build, _user_id, *, read_only):
+            self.assertTrue(read_only)
             if mod.id == 9:
                 return [
                     SimpleNamespace(

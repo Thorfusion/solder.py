@@ -132,7 +132,7 @@ class LibraryApiTests(unittest.TestCase):
         self.assertEqual(response.json["version"]["integration_version_id"], "release")
         self.managed.assert_not_called()
 
-    def test_manifest_round_trip_preserves_long_technic_descriptions(self):
+    def test_manifest_export_shortens_only_the_copy_of_a_long_technic_description(self):
         description = "AppleCore " + "ø" * 335
         with patch("models.integration_manifest.Database.get_connection") as connect:
             connect.return_value.cursor.return_value.fetchall.return_value = [{
@@ -142,11 +142,38 @@ class LibraryApiTests(unittest.TestCase):
             }]
             response = self.client.get(MANIFEST)
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.json["mods"][0]["description"], description)
+        self.assertEqual(response.json["mods"][0]["description"], description[:255])
+        connect.return_value.cursor.return_value.execute.assert_called_once()
+        connect.return_value.commit.assert_not_called()
         with patch("models.integration_manifest.ModIntegration.import_project", return_value=(None, True)) as add:
             imported = self.client.post(MANIFEST, json=response.json)
         self.assertEqual(imported.status_code, 200)
-        self.assertEqual(add.call_args.kwargs["metadata"]["description"], description)
+        self.assertEqual(add.call_args.kwargs["metadata"]["description"], description[:255])
+
+    def test_overlong_descriptions_are_rejected_before_import(self):
+        data = {"format": MANIFEST_FORMAT, "version": MANIFEST_VERSION,
+                "mods": [{"provider": "modrinth", "project_id": "applecore", "description": "ø" * 256}]}
+        with patch("models.integration_manifest.ModIntegration.import_project") as add:
+            for dry_run in (True, False):
+                response = self.client.post(MANIFEST, json=dict(data, dry_run=dry_run))
+                self.assertEqual(response.status_code, 422)
+                self.assertIn("255 characters", response.json["error"])
+            add.assert_not_called()
+        with patch("api_write.ModIntegration.configure_maven") as configure:
+            response = self.client.post("/api/integration/maven/artifact", json={
+                "repository_id": 8, "group_id": "example.group", "artifact_id": "example",
+                "title": "Example", "description": "a" * 256, "redistribution_confirmed": True,
+            })
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("description", response.json["error"])
+            configure.assert_not_called()
+        with patch("api_write.WriteApiStore.create_mod") as create:
+            response = self.client.post("/api/mod", json={
+                "name": "example", "pretty_name": "Example", "description": "a" * 256,
+            })
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("description", response.json["error"])
+            create.assert_not_called()
 
     def test_manifest_validation_and_apply(self):
         data = {"format": MANIFEST_FORMAT, "version": MANIFEST_VERSION,
