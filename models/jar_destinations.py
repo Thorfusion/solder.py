@@ -14,28 +14,30 @@ class JarDestinations:
             self.add("!solderpy-loader.jar")
             self.add("!relauncher.jar")
 
-    def add(self, filename, side="BOTH", membership_id=None):
+    def add(self, filename, side="BOTH", membership_id=None, *, directory="mods"):
         """Disjoint sides and mutually exclusive choices cannot collide."""
         group = self.groups.get(membership_id)
         side = str(side or "BOTH").upper()
         targets = (side,) if side in {"CLIENT", "SERVER"} else ("CLIENT", "SERVER")
         for target in targets:
-            key = target, filename.casefold()
+            key = target, directory, filename.casefold()
             if key in self.paths and not (
                 group is not None and group.is_single and self.paths[key] is group
             ):
                 raise self.error(
-                    f'Multiple files install to "mods/{filename}" on the {target.lower()}. '
+                    f'Multiple files install to "{directory}/{filename}" on the {target.lower()}. '
                     "Choose a different installed JAR filename."
                 )
             self.paths[key] = group
 
     def add_archive(self, package, side, membership_id=None):
+        from .mod import Mod
+
         # A raw JAR's repository name tells us nothing about its path in a
         # legacy ZIP. Only compare paths observed when producing or reading it.
         path = getattr(package, "archive_jar_path", getattr(package, "installed_jar_filename", None))
         if path:
-            self.add(path, side, membership_id)
+            self.add(path, side, membership_id, directory=Mod.jar_directory(getattr(package, "modtype", None)))
 
     def add_packages(self, packages):
         """Register the raw JARs delivered by a platform's downloader."""

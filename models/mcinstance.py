@@ -240,9 +240,9 @@ class MCInstanceJar:
         if mod is None or version is None or str(version.mod_id) != str(mod.id):
             raise MCInstanceJarError("The selected mod version no longer exists.")
         modtype = str(mod.modtype or "").upper()
-        if modtype not in {"MOD", "LAUNCHER"}:
+        if modtype not in {"MOD", "PLUGIN", "LAUNCHER"}:
             raise MCInstanceJarError(
-                "Only MOD and LAUNCHER packages can provide raw JARs."
+                "Only MOD, PLUGIN and LAUNCHER packages can provide raw JARs."
             )
         root = Path(local_repo_root).resolve()
         destination_folder = cls._destination_folder(root, mod.name)
@@ -284,7 +284,7 @@ class MCInstanceJar:
                     repository_url,
                     root,
                     Path(staging_directory),
-                    allow_any_jar=modtype == "LAUNCHER",
+                    modtype=modtype,
                 )
                 if (
                     expected_jar_md5
@@ -326,7 +326,7 @@ class MCInstanceJar:
 
     @classmethod
     @contextmanager
-    def prepare_link(cls, slug, version, repository_location, local_repo_root):
+    def prepare_link(cls, slug, version, repository_location, local_repo_root, *, modtype="MOD"):
         """Stage a missing JAR, but wait for provider and database checks before publishing."""
         root = Path(local_repo_root).resolve()
         folder = cls._destination_folder(root, slug)
@@ -347,7 +347,7 @@ class MCInstanceJar:
                     # A native Modrinth download would silently omit any other ZIP payload.
                     prepared = cls._prepare_jar_artifact(
                         slug, version["id"], version["version"], version["md5"],
-                        repository_location, root, Path(staging), require_only_jar=True,
+                        repository_location, root, Path(staging), require_only_jar=True, modtype=modtype,
                     )
                     archive_jar_path = prepared.archive_jar_path
                     if existing.is_file():
@@ -396,7 +396,7 @@ class MCInstanceJar:
         staging_directory,
         *,
         require_only_jar=False,
-        allow_any_jar=False,
+        modtype="MOD",
     ):
         MCInstanceExport._validate_artifact_component(version_name, "mod version")
         expected_zip_md5 = str(expected_md5 or "").strip().lower()
@@ -433,7 +433,8 @@ class MCInstanceJar:
                 staged_zip,
                 output_name=staged_jar.name,
                 require_only_jar=require_only_jar,
-                allow_any_jar=allow_any_jar,
+                allow_any_jar=modtype == "LAUNCHER",
+                modtype=modtype,
                 return_archive_path=True,
             )
         except UploadVerificationError as error:
@@ -1175,10 +1176,10 @@ class MCInstanceExport:
                         )
                         if (
                             jar_destinations is not None and len(relative.parts) == 2
-                            and relative.parts[0].casefold() == "mods"
+                            and relative.parts[0].casefold() in {"mods", "plugins"}
                             and relative.suffix.casefold() == ".jar"
                         ):
-                            jar_destinations.add(relative.name, package.side)
+                            jar_destinations.add(relative.name, package.side, directory=relative.parts[0].casefold())
                         mode = (info.external_attr >> 16) & 0o170000
                         if mode == stat.S_IFLNK:
                             raise MCInstanceExportError(

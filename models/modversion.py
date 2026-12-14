@@ -22,7 +22,7 @@ from .compatibility import (
     resolved_minecraft_versions,
     version_is_compatible,
 )
-from .database import Database, transaction
+from .database import Database, JAR_PACKAGE_TYPES, transaction
 from .mod_integration_settings import ModIntegrationSettings, VersionNameTaken
 from .mod_dependency import ModDependency
 from .modversion_provider_id import STORED_RELEASE_FILTER
@@ -322,8 +322,8 @@ class Modversion:
         cur.execute(
             """UPDATE mods SET modtype = 'MOD'
                WHERE id = %s
-                 AND (modtype IS NULL OR modtype NOT IN ('MOD', 'BOOTSTRAP', 'LAUNCHER'))""",
-            (mod_id,),
+                 AND (modtype IS NULL OR modtype NOT IN (%s, %s, %s, %s))""",
+            (mod_id, *JAR_PACKAGE_TYPES),
         )
         return True
 
@@ -652,10 +652,8 @@ class Modversion:
                        INNER JOIN modversions ON modversions.mod_id = mods.id
                        SET mods.modtype = 'MOD'
                        WHERE modversions.id = %s
-                         AND (mods.modtype IS NULL
-                              OR mods.modtype NOT IN
-                                 ('MOD', 'BOOTSTRAP', 'LAUNCHER'))""",
-                    (id,),
+                         AND (mods.modtype IS NULL OR mods.modtype NOT IN (%s, %s, %s, %s))""",
+                    (id, *JAR_PACKAGE_TYPES),
                 )
             conn.commit()
         except Exception:

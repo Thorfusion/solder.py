@@ -490,7 +490,7 @@ def modpack_slug_build(slugstring: str, buildstring: str):
     destinations = JarDestinations(BootstrapManifestError, reserve_loader=bool(bootstrap_entries))
     try:
         for package in modversions:
-            if str(getattr(package, "modtype", "")).upper() != "MOD":
+            if str(getattr(package, "modtype", "")).upper() not in {"MOD", "PLUGIN"}:
                 continue
             destinations.add_archive(package, target)
     except BootstrapManifestError:

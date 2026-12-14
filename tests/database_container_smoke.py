@@ -1350,6 +1350,23 @@ def exercise_write_api(base_url: str, database_container: str, token: str) -> No
     if status != 401:
         raise AssertionError(f"Invalid write token returned HTTP {status}")
 
+    # Exercise the new enum on fresh, Technic and older solder.py databases.
+    status, plugin = write_request_json(
+        f"{base_url}/api/mod", token,
+        payload={"name": "ci-plugin", "pretty_name": "CI Plugin", "modtype": "PLUGIN"},
+    )
+    if status != 201 or plugin.get("side") != "SERVER" or plugin.get("modtype") != "PLUGIN":
+        raise AssertionError(f"Write API did not create a server plugin: {status} {plugin}")
+    status, version = write_request_json(
+        f"{base_url}/api/mod/ci-plugin/version", token,
+        payload={"version": "1.21.1-1.0", "mcversion": "1.21.1", "md5": "a" * 32, "jarmd5": "b" * 32},
+    )
+    if status != 201:
+        raise AssertionError(f"Write API did not create a plugin version: {status} {version}")
+    status, plugin = write_request_json(f"{base_url}/api/mod/ci-plugin", token, method="GET")
+    if status != 200 or plugin.get("type") != "PLUGIN" or plugin.get("versions") != ["1.21.1-1.0"]:
+        raise AssertionError(f"Saving a JAR hash changed the plugin type: {status} {plugin}")
+
     status, created_mod = write_request_json(
         f"{base_url}/api/mod",
         token,
@@ -1899,6 +1916,50 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     assert Build_modversion.update_all_compatible(pack.id, {replacement.mod_id: replacement.id}) == 1
     assert members(pack) == {'ci-maven-mod', 'ci-middle', 'ci-upper'}, members(pack)
     assert not Mod.get_by_integration('MODRINTH', 'ORIGINAL')
+
+    # One project publishes the same release number for Forge and Paper.
+    # Importing the plugin first must leave the ordinary mod slug available.
+    upstream('MIXED', 1)
+    responses['/project/MIXED'].update(loaders=['forge', 'paper'], server_side='required')
+    forge = responses['/version/MIXED1']
+    forge['loaders'] = ['forge']
+    paper = dict(forge, id='PAPER1', loaders=['paper'])
+    responses['/version/PAPER1'] = paper
+    responses['/project/MIXED/version'].append(paper)
+    variants = [('PLUGIN', 'ci-mixed-plugin', 'PAPER1', 'plugins'), ('MOD', 'ci-mixed', 'MIXED1', 'mods')]
+    for kind, slug, _, _ in variants:
+        added = client.post('/api/integration/modrinth/mod', headers=headers,
+                            json=dict(project_id='MIXED', modtype=kind))
+        assert added.status_code == 201, added.data
+        row = added.json
+        assert (row['name'], row['modtype'], row['integration_provider'], row['integration_project_id']) == (
+            slug, kind, 'MODRINTH', 'MIXED'), row
+        if kind == 'PLUGIN':
+            assert row['side'] == 'SERVER' and 'MIXED' not in Mod.get_integration_project_ids('MODRINTH')
+
+    for kind, slug, release_id, directory in variants:
+        entry = Mod.get_by_integration('MODRINTH', 'MIXED', plugin=kind == 'PLUGIN')
+        assert (entry.name, entry.modtype, entry.integration_provider, entry.integration_project_id) == (
+            slug, kind, 'MODRINTH', 'MIXED')
+        path = '/api/mod/' + slug + '/integration-versions'
+        catalog = client.get(path, headers=headers)
+        assert catalog.status_code == 200, catalog.data
+        assert [v['integration_version_id'] for v in catalog.json['versions']] == [release_id], catalog.data
+        imported = client.post(path, headers=headers,
+                               json=dict(integration_version_id=release_id, minecraft=['1.21.1']))
+        assert imported.status_code == 201, imported.data
+        base = slug + '-' + imported.json['version']
+        with zipfile.ZipFile(Path('/app/mods') / slug / (base + '.zip')) as archive:
+            installed = directory + '/' + base + '.jar'
+            assert archive.namelist() == [installed] and archive.read(installed) == jar, archive.namelist()
+
+    detached = client.delete('/api/integration/modrinth/mod/ci-mixed-plugin', headers=headers)
+    assert detached.status_code == 200 and detached.json['integration_provider'] is None, detached.data
+    assert not Mod.get_by_integration('MODRINTH', 'MIXED', plugin=True)
+    remaining = client.get('/api/mod/ci-mixed/integration', headers=headers)
+    assert remaining.status_code == 200, remaining.data
+    assert remaining.json['mod']['integration_project_id'] == 'MIXED', remaining.data
+    assert [v['integration_version_id'] for v in remaining.json['versions']] == ['MIXED1'], remaining.data
 """
     docker("exec", "--interactive", application_container, "python", "-", token,
            input=command, timeout=90)

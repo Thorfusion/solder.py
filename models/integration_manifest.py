@@ -8,6 +8,7 @@ from mysql.connector import IntegrityError
 from .compatibility import InvalidModloaderError, normalize_modloader
 from .database import Database
 from .integration import IntegrationError, MAVEN, MODRINTH, ModIntegration
+from .modversion_provider_id import project_row
 from .maven import (
     DEFAULT_VERSION_PATTERN,
     MavenArtifact,
@@ -53,6 +54,7 @@ class ManifestMod:
     side: str | None = None
     append_repository_to_slug: bool = False
     solder_slug: str | None = None
+    modtype: str | None = None
 
     @property
     def display_name(self):
@@ -68,6 +70,7 @@ class ManifestMod:
                 "author": self.author,
                 "link": self.link,
                 "side": self.side,
+                "modtype": self.modtype,
             }.items()
             if value is not None
         }
@@ -172,7 +175,7 @@ class IntegrationManifest:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute(
-                """SELECT mods.id, mods.name, mods.pretty_name,
+                """SELECT mods.id, mods.name, mods.pretty_name, mods.modtype,
                           mods.description, mods.author, mods.link, mods.side,
                           mods.integration_provider,
                           mods.integration_project_id,
@@ -193,7 +196,7 @@ class IntegrationManifest:
                        ON maven_artifacts.mod_id = mods.id
                    LEFT JOIN maven_repositories
                        ON maven_repositories.id = maven_artifacts.repository_id
-                   WHERE mods.integration_provider IN (%s, %s)
+                   WHERE mods.integration_provider IN (%s, %s, 'MODRINTH_PLUGIN')
                       OR maven_artifacts.id IS NOT NULL
                    ORDER BY LOWER(COALESCE(NULLIF(mods.pretty_name, ''),
                                            mods.name)),
@@ -212,7 +215,7 @@ class IntegrationManifest:
         mods = []
         exported_projects = set()
         for row in rows:
-            provider = str(row["integration_provider"]).upper()
+            provider = str(project_row(row)["integration_provider"]).upper()
             metadata = {
                 "name": cls._export_text(
                     row.get("pretty_name") or row.get("name")
@@ -230,12 +233,14 @@ class IntegrationManifest:
                         f'Modrinth mod "{metadata["name"]}" has no project ID.'
                     )
                 # One row per attached artifact, but only one Modrinth project.
-                if project_id not in exported_projects:
-                    exported_projects.add(project_id)
+                plugin = row.get("modtype") == "PLUGIN"
+                if (project_id, plugin) not in exported_projects:
+                    exported_projects.add((project_id, plugin))
                     mods.append(ManifestMod(
                         provider=MODRINTH,
                         project_id=project_id,
-                        solder_slug=row["name"] if row.get("maven_artifact_id") else None,
+                        modtype="PLUGIN" if plugin else None,
+                        solder_slug=row["name"] if plugin or row.get("maven_artifact_id") else None,
                         **metadata,
                     ))
                 if not row.get("maven_artifact_id"):
@@ -368,6 +373,11 @@ class IntegrationManifest:
             raise IntegrationManifestError("Each mod must be an object.")
         provider = _text(entry, "provider", required=True, maximum=16).upper()
         metadata = _metadata(entry)
+        if "modtype" in entry:
+            modtype = _text(entry, "modtype", required=True, maximum=16).upper()
+            if modtype not in {"MOD", "PLUGIN"} or (modtype == "PLUGIN" and provider != MODRINTH):
+                raise IntegrationManifestError('Use "MOD" or "PLUGIN" for Modrinth and "MOD" for Maven.')
+            metadata["modtype"] = modtype
         solder_slug = validate_solder_slug(entry["solder_slug"]) if "solder_slug" in entry else None
         if provider == MODRINTH:
             project_id = _text(

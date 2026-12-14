@@ -7,6 +7,20 @@ from .database import Database
 _PROVIDER = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 _VERSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,191}$")
 
+
+# The existing unique (provider, project ID) key must distinguish two
+# listings of one project. Only the mods table uses this internal key.
+def project_provider_key(provider, *, plugin):
+    return "MODRINTH_PLUGIN" if plugin and provider == "MODRINTH" else provider
+
+
+def project_row(row):
+    """Expose the upstream provider for a direct read from mods."""
+    if row and row.get("integration_provider") == "MODRINTH_PLUGIN":
+        row["integration_provider"] = "MODRINTH"
+    return row
+
+
 # A mod can have multiple Maven artifacts and a separate Modrinth link.
 # Keep one row per mod for lists and never use the representative ID for downloads.
 MOD_SOURCE_JOIN = """
@@ -21,7 +35,10 @@ MOD_SOURCE_JOIN = """
 
 # Stale legacy Maven references are never an authority for an artifact. Use
 # the relationship through mod_id even when the old columns have not been cleared.
-_PROJECT_PROVIDER = "NULLIF(mods.integration_provider, 'MAVEN')"
+_PROJECT_PROVIDER = """CASE mods.integration_provider
+    WHEN 'MODRINTH_PLUGIN' THEN 'MODRINTH'
+    WHEN 'MAVEN' THEN NULL
+    ELSE mods.integration_provider END"""
 _PROJECT_ID = "IF(mods.integration_provider = 'MAVEN', NULL, mods.integration_project_id)"
 MOD_SOURCE_COLUMNS = f"""
     COALESCE({_PROJECT_PROVIDER}, IF(mod_sources.artifact_id IS NOT NULL, 'MAVEN', NULL))

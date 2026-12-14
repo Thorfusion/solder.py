@@ -13,7 +13,7 @@ from .mod_integration_settings import SETTINGS_COLUMNS
 from .modpack_bootstrap_settings import ModpackBootstrapSettings
 from .modversion import Modversion
 from .modversion_provider_id import (
-    MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, TRACKING_LINK_JOIN, TRACKING_ONLY_JOIN,
+    MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, TRACKING_LINK_JOIN, TRACKING_ONLY_JOIN, project_row,
     VERSION_PROVIDER, VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN, ModversionProviderId, maven_artifact_ids,
 )
 
@@ -880,7 +880,7 @@ class WriteApiStore:
                     """SELECT name, modtype, integration_provider, integration_project_id
                        FROM mods WHERE id = %s FOR UPDATE""", (mod["id"],),
                 )
-            parent = cur.fetchone()
+            parent = project_row(cur.fetchone())
             current = cls._version_by_id(cur, version["id"], lock=True)
             if not parent or not current:
                 raise WriteApiProblem("The selected mod version no longer exists.", 404)

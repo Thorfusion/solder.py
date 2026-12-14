@@ -928,7 +928,8 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertIn("SET mods.modtype = 'MOD'", query)
         self.assertIn("CHAR_LENGTH(TRIM(modversions.jarmd5)) = 32", query)
         self.assertIn("NOT REGEXP '[^0-9A-Fa-f]'", query)
-        self.assertIn("NOT IN ('MOD', 'BOOTSTRAP', 'LAUNCHER')", query)
+        self.assertIn("NOT IN", query)
+        self.assertEqual(cursor.execute.call_args.args[1], ("MOD", "BOOTSTRAP", "LAUNCHER", "PLUGIN"))
 
     def test_jar_filesize_column_is_in_the_current_database_migration(self):
         migration = next(
@@ -1124,9 +1125,22 @@ class ModelBehaviorTests(unittest.TestCase):
             any("SET modtype = 'BOOTSTRAP'" in query for query in queries)
         )
         self.assertIn(
-            "ENUM('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE')",
+            "ENUM('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE','PLUGIN')",
             queries[-1],
         )
+
+    def test_existing_bootstrap_schema_adds_plugin_once(self):
+        cursor = Mock()
+        previous = "enum('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE')"
+        current = "enum('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE','PLUGIN')"
+        cursor.fetchone.side_effect = [(1,), (previous,), (1,), (current,)]
+
+        Database.migrate_bootstrap_modtype(cursor)
+        Database.migrate_bootstrap_modtype(cursor)
+
+        repairs = [call.args[0] for call in cursor.execute.call_args_list if call.args[0].startswith("ALTER")]
+        self.assertEqual(len(repairs), 1)
+        self.assertIn(current.upper(), repairs[0])
 
     @patch("models.database.db_name", "solder_test")
     def test_modversion_modloader_column_expands_for_compatibility_sets(self):
@@ -1297,10 +1311,10 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertEqual(parameters[7], 99)
         self.assertEqual(
             calls[1].args[1],
-            (3,),
+            (3, "MOD", "BOOTSTRAP", "LAUNCHER", "PLUGIN"),
         )
         self.assertIn("SET modtype = 'MOD'", calls[1].args[0])
-        self.assertIn("NOT IN ('MOD', 'BOOTSTRAP', 'LAUNCHER')", calls[1].args[0])
+        self.assertIn("NOT IN", calls[1].args[0])
         self.assertEqual(version.id, 42)
         self.assertEqual(version.modloader, "FABRIC")
         self.assertEqual(version.jarfilesize, 99)
@@ -1450,7 +1464,7 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertEqual(parameters, ("a" * 32, 456, 9))
         promotion_query = cursor.execute.call_args_list[1].args[0]
         self.assertIn("NOT IN", promotion_query)
-        self.assertIn("('MOD', 'BOOTSTRAP', 'LAUNCHER')", promotion_query)
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], (9, "MOD", "BOOTSTRAP", "LAUNCHER", "PLUGIN"))
         connection.commit.assert_called_once_with()
 
     def test_repository_file_source_keeps_the_configured_origin(self):

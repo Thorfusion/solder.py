@@ -108,7 +108,7 @@ class DependencyControlsTests(unittest.TestCase):
     def test_preview_follows_nested_dependencies_and_identifies_stored_versions(self):
         self.releases["LIB"] = release("LIB", ExternalDependency("CHILD", "CHILDVER"))
         self.releases["CHILD"] = release("CHILD")
-        self.linked.side_effect = lambda _, project: mod_row(2, "LIB") if project == "LIB" else None
+        self.linked.side_effect = lambda _, project, *, plugin: mod_row(2, "LIB") if project == "LIB" and not plugin else None
         self.stored.side_effect = lambda mod_id, _: mod_id == 2
         plan = self.preview()
         self.assertEqual(plan["dependencies"], [

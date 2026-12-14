@@ -59,6 +59,7 @@ formats.
 | Type | Use |
 | --- | --- |
 | `MOD` | An ordinary runtime mod. JAR uploads are packaged under `mods/` and can retain a separately hashed raw JAR for newer exporters. |
+| `PLUGIN` | A server-only JAR installed under `plugins/`. Add it manually or import it from Modrinth. |
 | `LAUNCHER (MODLOADER)` | A legacy Technic launcher/bootstrap package, commonly the package containing `bin/modpack.jar`. It remains in Technic builds but is excluded from formats whose launcher installs the loader. |
 | `RESOURCE PACK` / `RES` | A package primarily containing resource files. |
 | `CONFIG` | A package primarily containing configuration or other instance overrides. |
@@ -69,9 +70,8 @@ For normal Solder ZIPs, the paths inside the archive still decide where files
 are extracted. Selecting `CONFIG`, `RES`, or `NONE` does not rearrange a badly
 structured ZIP. Mod type supplies API and export semantics.
 
-When a manual JAR is uploaded, solder.py packages it as `MOD` because it has
-been detected as a runtime mod. Existing versions with a verified raw JAR hash
-are normalized to `MOD`, except deliberate `BOOTSTRAP` and `LAUNCHER` packages.
+JAR detection normally sets the type to `MOD`. It preserves `PLUGIN`,
+`BOOTSTRAP` and `LAUNCHER` when uploading or verifying a JAR.
 
 The **Enforce package files on every launch** choice belongs to the mod, not an
 individual version, and only SolderPy Modpack Loader uses it. It is enabled by
@@ -107,11 +107,23 @@ raw JAR hash, open **Manage** and select **Create JAR**. solder.py verifies the
 existing ZIP, extracts and stores the JAR, and leaves the original version and
 ZIP in place. The same button is shown as **Verify JAR** after a hash is stored.
 
+## Add a server plugin
+
+1. Open **Mod Library → Plugins → New plugin**. The form selects `PLUGIN`
+   and the side is always `SERVER`.
+2. Save the entry, choose **Select**, and upload its JAR. Enter the Minecraft
+   version and plugin version. The ZIP installs the JAR under `plugins/`.
+3. Add the version to the build as usual. Only server manifests include it.
+   Check that your server software supports the plugin's platform.
+
+Changing the type leaves previously stored ZIPs untouched. For managed
+updates, use [Modrinth plugins](integrations.md#modrinth-plugins).
+
 ## Link or import mods
 
 ### Modrinth
 
-Open **Browse mods**, search, and select **Add mod**. Adding a project stores
+Open **Modrinth → Mods**, search, and select **Add mod**. Adding a project stores
 its identity and metadata but does not download every release. Compatible
 versions appear when the mod is selected in a build. The chosen release is then
 downloaded, hash-checked, validated as a JAR, and packaged in the Solder
