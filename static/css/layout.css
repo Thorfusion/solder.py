@@ -107,6 +107,37 @@ main {
     min-height: 5vh;
 }
 
+.badge[data-modtype] {
+    background-color: var(--bs-secondary);
+}
+
+.badge[data-modtype="MOD"] {
+    background-color: var(--bs-blue);
+}
+
+.badge[data-modtype="PLUGIN"] {
+    background-color: var(--bs-purple);
+}
+
+.badge[data-modtype="RES"] {
+    background-color: var(--bs-pink);
+}
+
+.badge[data-modtype="LAUNCHER"] {
+    background-color: var(--bs-orange);
+    color: var(--bs-dark);
+}
+
+.badge[data-modtype="CONFIG"] {
+    background-color: var(--bs-yellow);
+    color: var(--bs-dark);
+}
+
+.badge[data-modtype="BOOTSTRAP"] {
+    background-color: var(--bs-teal);
+    color: var(--bs-dark);
+}
+
 [data-bs-theme="dark"] .asideright {
     background-color: var(--bs-body-bg) !important;
 }
