@@ -1900,9 +1900,11 @@ class ApplicationSmokeTests(unittest.TestCase):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
 
-        mod = SimpleNamespace(id=9)
+        mod = SimpleNamespace(id=9, name="example", integration_provider="MODRINTH", integration_project_id="PROJ")
+        entry = dict(modid=9, name="example", modverid=12, mcversion="1.21.1", version="1.0",
+                     integration_provider="MODRINTH", integration_project_id="PROJ", versions=[])
         build = SimpleNamespace(id=7, minecraft="1.21.1", modloader="FABRIC")
-        latest = SimpleNamespace(version_id="LATEST")
+        latest = SimpleNamespace(version_id="LATEST", version_number="1.1")
         with (
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.Session.get_user_id", return_value=4),
@@ -1914,18 +1916,17 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=True,
             ),
             patch(
-                "asite.Build_modversion.get_integrated_mods",
-                return_value=[
-                    {"id": 9, "name": "example", "pretty_name": "Example"}
-                ],
+                "asite.Build_modversion.get_update_candidates", return_value=[entry],
             ),
             patch("asite.Mod.get_by_id", return_value=mod),
+            patch("asite.Modversion.get_by_integration", return_value=None),
             patch(
-                "asite.ModIntegration.list_versions", return_value=[latest]
+                "asite.ModIntegration.list_versions",
+                return_value=[SimpleNamespace(version_id="BACKFILL", version_number="0.9"), latest],
             ),
             patch(
-                "asite._materialize_integration_version",
-                return_value=SimpleNamespace(version=SimpleNamespace(id=33)),
+                "asite.ModIntegration.materialize",
+                return_value=SimpleNamespace(version=SimpleNamespace(id=33, version="1.1")),
             ) as materialize,
             patch(
                 "asite.ModDependency.inherited_for_build", return_value={9: {"LIB": {"fork"}}}
@@ -1939,11 +1940,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 302)
-        rules.assert_called_once_with("7")
-        materialize.assert_called_once_with(
-            9, "7", "LATEST", build=build, build_rules=rules.return_value
-        )
-        update_all.assert_called_once_with("7", {9: 33}, skip_mods=set())
+        rules.assert_called_once_with(7)
+        self.assertEqual(materialize.call_args.args[:4], (mod, build, "LATEST", 4))
+        self.assertEqual(materialize.call_args.kwargs["_build_rules"], rules.return_value)
+        update_all.assert_called_once_with("7", {9: 33}, expected_versions={9: 12})
 
     def test_failed_provider_lookup_skips_the_mod_in_update_all(self):
         with self.client.session_transaction() as flask_session:
@@ -1955,13 +1955,19 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Build.get_modpackid_by_id", return_value=3),
             patch("asite.Build.get_by_id", return_value=SimpleNamespace(id=7)),
             patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
-            patch("asite.Build_modversion.get_integrated_mods", return_value=[{"id": 9, "pretty_name": "Example"}]),
-            patch("asite.latest_provider_version", side_effect=IntegrationError("Maven unavailable")),
+            patch("asite.Build_modversion.get_update_candidates", return_value=[
+                dict(modid=9, name="example", version="1.0", mcversion="1.21.1", versions=[],
+                     integration_provider="MAVEN", integration_project_id="1")
+            ]),
+            patch("asite.Mod.get_by_id", return_value=SimpleNamespace(
+                name="example", integration_provider="MAVEN", integration_project_id="1")),
+            patch("asite.ModIntegration.list_versions", side_effect=IntegrationError("Maven unavailable")) as lookup,
             patch("asite.Build_modversion.update_all_compatible", return_value=0) as update_all,
         ):
             response = self.client.post("/modpackbuild/7", data={"update_all_mods_submit": "1"})
         self.assertEqual(response.status_code, 302)
-        update_all.assert_called_once_with("7", {}, skip_mods={9})
+        lookup.assert_called_once()
+        update_all.assert_not_called()
 
     def test_check_updates_marks_rows_without_importing_or_updating(self):
         with self.client.session_transaction() as flask_session:
@@ -2036,6 +2042,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             optional_mode=0,
         )
 
+        for row in editor.buildlist:
+            row.update(name=f"example-{row['modid']}", version="1.0", mcversion=build.minecraft,
+                       integration_project_id="PROJ" if row["integration_provider"] else None)
+
         def provider_versions(mod, _build, _user_id, *, read_only):
             self.assertTrue(read_only)
             if mod.id == 9:
@@ -2064,21 +2074,15 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=editor,
             ),
             patch(
-                "asite.Build_modversion.get_integrated_mods",
-                return_value=[
-                    {"id": 9, "pretty_name": "Provider Update"},
-                    {"id": 11, "pretty_name": "Provider Current"},
-                ],
+                "asite.Build_modversion.get_update_candidates", return_value=editor.buildlist,
             ),
-            patch(
-                "asite.Mod.get_by_id",
-                side_effect=lambda mod_id: SimpleNamespace(id=mod_id),
-            ),
-            patch(
-                "asite.ModIntegration.list_versions",
-                side_effect=provider_versions,
-            ),
-            patch("asite._materialize_integration_version") as materialize,
+            patch("asite.Mod.get_by_id", side_effect=lambda mod_id: SimpleNamespace(
+                id=mod_id, name=f"example-{mod_id}", integration_project_id="PROJ",
+                integration_provider="MODRINTH" if mod_id == 9 else "MAVEN"
+            )),
+            patch("asite.Modversion.get_by_integration", return_value=None),
+            patch("asite.ModIntegration.list_versions", side_effect=provider_versions),
+            patch("asite.ModIntegration.materialize") as materialize,
             patch("asite.Build_modversion.update_all_compatible") as update_all,
             patch(
                 "asite.DistributionSettings.get_all",

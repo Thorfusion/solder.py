@@ -295,13 +295,14 @@ class DependencyControlsTests(unittest.TestCase):
             [dict(membership_id=i, mod_id=i, current_version_id=i, replacement_version_id=i+10,
                   build_minecraft="1.7.10", build_modloader="FORGE") for i in (1, 2)],
             [{"mod_id": 1}, {"mod_id": 2}],
+            [{"id": 13}],
         ]
-        cursor.fetchone.return_value = {"id": 13}
         self.graph.return_value = {
             i: [dict(dependency_mod_id=3, dependency_name="Shared")] for i in (1, 2)
         }
         with patch("models.build_modversion.Database.get_connection", return_value=conn):
-            self.assertEqual(Build_modversion.update_all_compatible(22), 2)
+            count = Build_modversion.update_all_compatible(22, {1: 11, 2: 12}, expected_versions={1: 1, 2: 2})
+            self.assertEqual(count, 2)
         self.graph.assert_called_once_with(cursor)
         inserts = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO" in c.args[0]]
         self.assertEqual(inserts, [(13, 22)])
@@ -312,8 +313,8 @@ class DependencyControlsTests(unittest.TestCase):
         selected = dict(mod_id=1, current_mod_id=1, minecraft="1.7.10", build_modloader="FORGE",
                         version="1.7.10-2", mcversion="1.7.10", modloader="FORGE", modtype="MOD")
         self.graph.return_value = {1: [dict(dependency_mod_id=2, dependency_name="Library")]}
-        cursor.fetchone.side_effect = [None, selected, None]
-        cursor.fetchall.return_value = [{"mod_id": 1}]
+        cursor.fetchone.side_effect = [None, selected]
+        cursor.fetchall.side_effect = [[{"mod_id": 1}], []]
         with patch("models.modversion.Database.get_connection", return_value=conn):
             with self.assertRaisesRegex(ValueError, "no longer exists"):
                 Modversion.update_modversion_in_build(10, 11, 22)

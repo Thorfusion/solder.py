@@ -241,9 +241,10 @@ and the configured Modrinth, Maven, or GitHub provider. A green down arrow to
 the left of a selected version marks an available update; its tooltip shows the
 new version. No provider file is imported and the build is not changed.
 
-**Update all mods** checks provider-managed entries and replaces them only with
-available, enabled versions compatible with the build's Minecraft version and
-modloader. Review the changed build before publishing it.
+**Update all mods** uses the same check and takes the first compatible release
+with a higher version number in the existing list order. A later upload of an
+older release is skipped. Use the version dropdown for downgrades or custom
+versions that solder.py cannot compare.
 
 Use the build table to change a single selected version or remove a mod. Its
 checkbox follows the modpack's optional mode: in Basic mode it directly changes

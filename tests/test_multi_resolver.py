@@ -83,7 +83,7 @@ class MultiSourceTests(unittest.TestCase):
 
     def test_read_only_check_reports_maven_and_rejects_modrinth_overrides(self):
         entry = dict(
-            name="lib", modid=12, version="1.0", modverid=1,
+            name="lib", modid=12, version="1.0", modverid=1, mcversion="1.7.10", versions=[],
             integration_provider=MODRINTH, integration_project_id="LIB",
         )
         self.stub("Mod.get_by_id", return_value=self.mod)

@@ -13,8 +13,8 @@ from models.build import (
     MOJANG_JAVA_RUNTIME_OPTIONS,
 )
 from models.build_export import BuildCsvExport, BuildExportError
-from models.build_modversion import Build_modversion
-from models.build_updates import latest_provider_version, update_candidate
+from models.build_modversion import Build_modversion, BuildUpdateConflict
+from models.build_updates import prepare_build_updates
 from models.api_token import ApiToken
 from models.client import Client
 from models.client_modpack import Client_modpack
@@ -177,14 +177,13 @@ R2 = boto3.client('s3',
                   aws_secret_access_key=R2_SECRET_KEY)
 
 
-def _materialize_integration_version(mod_id, build_id, version_id, *, build=None, build_rules=None):
+def _materialize_integration_version(mod_id, build_id, version_id):
     if User.get_permission_token(session["token"], "mods_manage") == 0:
         raise IntegrationError(
             "Mod management permission is required to import a provider version."
         )
     mod = Mod.get_by_id(mod_id)
-    if build is None:
-        build = Build.get_by_id(build_id)
+    build = Build.get_by_id(build_id)
     if mod is None or build is None:
         raise IntegrationError("The selected mod or build no longer exists.")
     try:
@@ -196,7 +195,6 @@ def _materialize_integration_version(mod_id, build_id, version_id, *, build=None
             UPLOAD_FOLDER,
             r2_client=R2 if R2_BUCKET else None,
             r2_bucket=R2_BUCKET,
-            _build_rules=build_rules,
         )
     except IntegrationError:
         raise
@@ -215,24 +213,24 @@ def _selected_integration_version(value):
     return external_id(value[len(prefix):])
 
 
-def _latest_provider_versions(integrated_mods, build, user_id, *, read_only=False):
-    """Return newest compatible provider metadata without importing files."""
-    latest = {}
-    errors = {}
-    for integrated_mod in integrated_mods or ():
-        mod_id = int(integrated_mod["id"])
-        try:
-            _, release = latest_provider_version(
-                mod_id, build, user_id, read_only=read_only
-            )
-            if release:
-                latest[mod_id] = release
-        except IntegrationError as error:
-            errors[mod_id] = f'{integrated_mod["pretty_name"]}: {error}'
-        except Exception as error:
-            ErrorPrinter.message("failed to check provider-managed mod", error)
-            errors[mod_id] = f'{integrated_mod["pretty_name"]}: provider update check failed'
-    return latest, errors
+def _management_updates(build, *, dry_run):
+    entries = Build_modversion.get_update_candidates(build.id)
+    errors = []
+    if not User.get_permission_token(session["token"], "mods_manage"):
+        local = [entry for entry in entries if not entry["integration_provider"]]
+        if len(local) != len(entries):
+            errors.append("Provider-managed mods need mod management permission.")
+        entries = local
+    if len({entry["modid"] for entry in entries}) != len(entries):
+        return [], ["A selected mod has multiple entries in this build."], {}, {}
+    changes, failures, replacements, expected = prepare_build_updates(
+        entries, build, Session.get_user_id(session["token"]), dry_run=dry_run,
+        preview_dependencies=False, resolve_dependencies=True, overrides={},
+        upload_folder=UPLOAD_FOLDER, r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET,
+    )
+    errors.extend(f'{item["mod_slug"]}: {item["error"]}' for item in failures)
+    return changes, errors, replacements, expected
+
 
 def createFolder(dirName):
     os.makedirs(dirName, exist_ok=True)
@@ -1825,60 +1823,21 @@ def modpackbuild(id):
             flash("updated " + id, "success")
             return redirect(url_for("asite.modpackbuild", id=id))
         if "update_all_mods_submit" in request.form:
-            integration_errors = []
-            preferred_versions = {}
-            integrated_mods = Build_modversion.get_integrated_mods(id)
-            if integrated_mods and User.get_permission_token(
-                session["token"], "mods_manage"
-            ) == 0:
-                skipped = {int(item["id"]) for item in integrated_mods}
-                integration_errors.append(
-                    "Provider-managed mods need mod management permission."
-                )
-            else:
-                build = Build.get_by_id(id)
-                user_id = Session.get_user_id(session["token"])
-                integration_names = {
-                    int(item["id"]): item["pretty_name"]
-                    for item in integrated_mods
-                }
-                latest_versions, lookup_errors = _latest_provider_versions(
-                    integrated_mods, build, user_id
-                )
-                skipped = set(lookup_errors)
-                integration_errors.extend(lookup_errors.values())
-                build_rules = ModDependency.inherited_for_build(id) if latest_versions else {}
-                for mod_id, latest in latest_versions.items():
-                    try:
-                        materialized = _materialize_integration_version(
-                            mod_id, id, latest.version_id, build=build, build_rules=build_rules
-                        )
-                        preferred_versions[mod_id] = materialized.version.id
-                    except IntegrationError as error:
-                        skipped.add(mod_id)
-                        integration_errors.append(
-                            f'{integration_names.get(mod_id, f"Mod {mod_id}")}: '
-                            f"{error}"
-                        )
-                    except Exception as error:
-                        skipped.add(mod_id)
-                        ErrorPrinter.message(
-                            "failed to update provider-managed mod", error
-                        )
-                        integration_errors.append(
-                            f'{integration_names.get(mod_id, f"Mod {mod_id}")}: '
-                            "provider update failed"
-                        )
-
+            build = Build.get_by_id(id)
+            if build is None:
+                abort(404)
+            _, integration_errors, replacements, expected = _management_updates(build, dry_run=False)
             try:
-                updated = Build_modversion.update_all_compatible(id, preferred_versions, skip_mods=skipped)
-            except (DependencyError, MissingDependencyVersionError) as error:
+                updated = Build_modversion.update_all_compatible(
+                    id, replacements, expected_versions=expected
+                ) if replacements else 0
+            except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
                 integration_errors.append(str(error))
                 updated = 0
             if updated:
                 flash(f"updated {updated} mod(s)", "success")
             elif not integration_errors:
-                flash("all mods are already up to date", "success")
+                flash("No automatic updates available.", "success")
             if integration_errors:
                 flash("; ".join(integration_errors), "error")
             return redirect(url_for("asite.modpackbuild", id=id))
@@ -2035,42 +1994,17 @@ def modpackbuild(id):
         return redirect(url_for("asite.modpacklibrary"))
 
     if request.args.get("check_updates") == "1":
-        integrated_mods = Build_modversion.get_integrated_mods(id)
-        integration_errors = []
-        latest_versions = {}
-        if integrated_mods and User.get_permission_token(
-            session["token"], "mods_manage"
-        ) == 0:
-            skipped = {int(item["id"]) for item in integrated_mods}
-            integration_errors.append(
-                "Provider-managed mods need mod management permission."
-            )
-        else:
-            latest_versions, lookup_errors = _latest_provider_versions(
-                integrated_mods,
-                editor.packbuild,
-                Session.get_user_id(session["token"]),
-                read_only=True,
-            )
-            skipped = set(lookup_errors)
-            integration_errors.extend(lookup_errors.values())
-
-        update_count = 0
+        changes, integration_errors, _, _ = _management_updates(editor.packbuild, dry_run=True)
+        available = {change["mod_slug"]: change["available_version"] for change in changes}
         for combo in editor.buildlist:
-            mod_id = int(combo["modid"])
-            candidate = None if mod_id in skipped else update_candidate(combo, latest_versions.get(mod_id))
-            combo["update_available"] = candidate is not None
-            if candidate:
-                combo["available_version"] = candidate[0]
-                update_count += 1
+            combo["update_available"] = combo["name"] in available
+            if combo["update_available"]:
+                combo["available_version"] = available[combo["name"]]
 
-        if update_count:
-            flash(
-                f"{update_count} mod update(s) available.",
-                "success",
-            )
+        if changes:
+            flash(f"{len(changes)} mod update(s) available.", "success")
         elif not integration_errors:
-            flash("All checked mods are up to date.", "success")
+            flash("No automatic updates available.", "success")
         if integration_errors:
             flash("; ".join(integration_errors), "error")
 

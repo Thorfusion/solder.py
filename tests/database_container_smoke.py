@@ -1082,8 +1082,8 @@ def exercise_maven_write_api(
     mysql(database_container, """
         INSERT INTO mods (name, pretty_name, modtype, side, description)
         VALUES ('ci-maven-mod', 'Existing CI Mod', 'MOD', 'CLIENT', REPEAT('a', 345));
-        INSERT INTO modversions (mod_id, version, md5)
-        VALUES (LAST_INSERT_ID(), 'legacy', MD5('existing package'));
+        INSERT INTO modversions (mod_id, version, mcversion, md5)
+        VALUES (LAST_INSERT_ID(), '1.21.1-1.0', '1.21.1', MD5('existing package'));
     """)
     status, artifact = write_request_json(
         f"{base_url}/api/integration/maven/artifact",
@@ -1117,7 +1117,7 @@ def exercise_maven_write_api(
         WHERE m.name = 'ci-maven-mod' AND m.integration_provider IS NULL
           AND m.integration_project_id IS NULL;
     """)
-    if preserved != "Existing CI Mod\tCLIENT\tlegacy":
+    if preserved != "Existing CI Mod\tCLIENT\t1.21.1-1.0":
         raise AssertionError(f"Matching a manual Maven slug lost existing data: {preserved}")
     mapping_id = artifact["versions"][0]["id"]
     integration_id = artifact["versions"][0]["integration_version_id"]
@@ -1128,7 +1128,7 @@ def exercise_maven_write_api(
         method="PUT",
         payload={
             "minecraft": "1.21.1",
-            "mod_version": "2.0-ci",
+            "mod_version": "2.0.0.1",
             "modloader": None,
             "enabled": True,
         },
@@ -1155,7 +1155,7 @@ def exercise_maven_write_api(
     if (
         status != 200
         or refreshed_mapping.get("mapping_source") != "MANUAL"
-        or refreshed_mapping.get("mod_version") != "2.0-ci"
+        or refreshed_mapping.get("mod_version") != "2.0.0.1"
     ):
         raise AssertionError(
             f"Maven refresh did not preserve a manual mapping: {status} {catalog}"
@@ -1207,7 +1207,7 @@ def exercise_maven_write_api(
     if status != 200 or len(metadata["versions"]) != 2:
         raise AssertionError(f"Bad integration metadata: {status} {metadata}")
     status, details = write_request_json(
-        f"{library}/1.21.1-2.0-ci/integration", token, method="GET",
+        f"{library}/1.21.1-2.0.0.1/integration", token, method="GET",
     )
     if status != 200 or details["version"]["jarmd5"] != imported["jarmd5"]:
         raise AssertionError(f"Bad release details: {status} {details}")
@@ -1215,7 +1215,7 @@ def exercise_maven_write_api(
         "exec", application_container, "python", "-c",
         "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); "
         "assert z.namelist() == ['mods/+unimixins.jar'], z.namelist()",
-        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.zip",
+        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0.0.1.zip",
     )
     endpoint = f"{base_url}/api/integration/manifest"
     status, manifest = write_request_json(endpoint, token, method="GET")
@@ -1247,7 +1247,7 @@ def exercise_maven_write_api(
     # A preview must see it without changing availability or the build.
     build_url = f"{base_url}/api/modpack/ci-example-pack/1.0"
     status, previous = write_request_json(
-        f"{build_url}/mod/{mod_slug}", token, method="PUT", payload={"mod_version": "legacy"}
+        f"{build_url}/mod/{mod_slug}", token, method="PUT", payload={"mod_version": "1.21.1-1.0"}
     )
     if status != 200:
         raise AssertionError(f"Could not select the legacy Maven version: {status} {previous}")
@@ -1273,15 +1273,15 @@ def exercise_maven_write_api(
         "AND mv.integration_version_id = modversions.integration_version_id "
         f"WHERE mods.name = '{mod_slug}' AND modversions.integration_version_id IS NOT NULL;",
     )
-    if stored != f"{artifact_id}\t1.21.1-2.0-ci\t1.21.1\t32\t32":
+    if stored != f"{artifact_id}\t1.21.1-2.0.0.1\t1.21.1\t32\t32":
         raise AssertionError(f"Unexpected stored Maven version: {stored}")
     bootstrap = request_json(f"{base_url}/api/modpack/ci-example-pack/1.0/bootstrap?cid=ci-client-id-not-a-secret")
     download = next(package["download"] for package in bootstrap["packages"] if package["name"] == mod_slug)
-    if download["path"] != "mods/+unimixins.jar" or not download["url"].endswith(f"/{mod_slug}-1.21.1-2.0-ci.jar"):
+    if download["path"] != "mods/+unimixins.jar" or not download["url"].endswith(f"/{mod_slug}-1.21.1-2.0.0.1.jar"):
         raise AssertionError(f"Bootstrap lost the custom name or changed the JAR URL: {download}")
     for filename in (
-        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.jar",
-        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0-ci.zip",
+        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0.0.1.jar",
+        f"/app/mods/{mod_slug}/{mod_slug}-1.21.1-2.0.0.1.zip",
     ):
         result = subprocess.run(
             ["docker", "exec", application_container, "test", "-f", filename],
@@ -1302,8 +1302,10 @@ def exercise_build_updates(base_url: str, database_container: str, token: str, b
         INSERT INTO build_modversion (build_id, modversion_id, optional)
         VALUES ({build_id}, 2, 1), ({build_id}, 3, 0);
         INSERT INTO modversions (mod_id, version, mcversion, modloader, md5)
-        VALUES (3, 'ci-fabric', '1.21.1', 'FABRIC', MD5('fabric')),
-               (3, 'ci-forge', '1.21.1', 'FORGE', MD5('forge'));
+        VALUES (3, '1.21.1-1.10', '1.21.1', 'FABRIC', MD5('fabric')),
+               (3, '1.21.1-2.0', '1.21.1', 'FORGE', MD5('forge')),
+               (3, '1.21.1-0.9', '1.21.1', 'FABRIC', MD5('backfill')),
+               (3, 'ci-fabric', '1.21.1', 'FABRIC', MD5('unknown'));
     """)
     membership = f"""SELECT GROUP_CONCAT(CONCAT(v.version, ':', b.optional) ORDER BY v.mod_id)
                      FROM build_modversion b JOIN modversions v ON v.id = b.modversion_id
@@ -1318,7 +1320,7 @@ def exercise_build_updates(base_url: str, database_container: str, token: str, b
 
     check = updates()
     available = {item["mod_slug"]: item["available_version"] for item in check["updates"]}
-    if available != {"ci-required-library": "1.21.1-2.0", "ci-parent-mod": "ci-fabric"}:
+    if available != {"ci-required-library": "1.21.1-2.0", "ci-parent-mod": "1.21.1-1.10"}:
         raise AssertionError(f"Incorrect compatible versions: {check}")
     selected = {"mods": ["ci-required-library"]}
     preview = updates({**selected, "dry_run": True})
@@ -1333,7 +1335,7 @@ def exercise_build_updates(base_url: str, database_container: str, token: str, b
         raise AssertionError("Updating the remaining mod did not leave the build up to date")
     mysql(database_container, f"""
         DELETE FROM build_modversion WHERE build_id = {build_id};
-        DELETE FROM modversions WHERE mod_id = 3 AND version IN ('ci-fabric', 'ci-forge');
+        DELETE FROM modversions WHERE mod_id = 3 AND version IN ('1.21.1-1.10', '1.21.1-2.0', '1.21.1-0.9', 'ci-fabric');
     """)
 
 
@@ -1913,7 +1915,10 @@ with patch.object(ModrinthProvider, '_request_json', side_effect=lambda path, **
     assign(add_version('UPPER', 1, pack, dependency_overrides={'ORIGINAL': 'ci-maven-mod'}), pack)
     upstream('MIDDLE', 2, ['ORIGINAL'])
     replacement = add_version('MIDDLE', 2, pack)
-    assert Build_modversion.update_all_compatible(pack.id, {replacement.mod_id: replacement.id}) == 1
+    previous = Modversion.get_by_integration(replacement.mod_id, 'MIDDLE1')
+    assert Build_modversion.update_all_compatible(
+        pack.id, {replacement.mod_id: replacement.id}, expected_versions={replacement.mod_id: previous.id}
+    ) == 1
     assert members(pack) == {'ci-maven-mod', 'ci-middle', 'ci-upper'}, members(pack)
     assert not Mod.get_by_integration('MODRINTH', 'ORIGINAL')
 

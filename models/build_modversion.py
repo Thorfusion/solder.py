@@ -16,6 +16,25 @@ class BuildUpdateConflict(ValueError):
     """The requested replacements no longer match the build."""
 
 
+COMPATIBLE_UPDATE_SQL = f"""candidate.mcversion IS NOT NULL
+          AND candidate.mcversion <> ''
+          AND {BUILD_CANDIDATE_FILTER}
+          AND (
+               candidate.mcversion = builds.minecraft
+               OR FIND_IN_SET(builds.minecraft, candidate.mcversion) > 0
+               OR (
+                   candidate.mcversion = 'MULTI'
+                   AND EXISTS (
+                       SELECT 1 FROM modversion_minecraft_versions compatibility
+                       WHERE compatibility.modversion_id = candidate.id
+                         AND compatibility.minecraft_version = builds.minecraft
+                   )
+               )
+          )
+          AND ((builds.modloader IS NULL AND COALESCE(builds.forge, '') = '')
+               OR FIND_IN_SET(COALESCE(builds.modloader, 'FORGE'), candidate.modloader) > 0
+               OR candidate.modloader IS NULL)"""
+
 # Keep entries without a compatible stored version visible for provider checks.
 _UPDATE_CANDIDATES_SQL = f"""
     SELECT build_modversion.id AS membership_id,
@@ -37,24 +56,7 @@ _UPDATE_CANDIDATES_SQL = f"""
     {MOD_SOURCE_JOIN}
     LEFT JOIN modversions AS candidate
            ON candidate.mod_id = current.mod_id
-          AND candidate.mcversion IS NOT NULL
-          AND candidate.mcversion <> ''
-          AND {BUILD_CANDIDATE_FILTER}
-          AND (
-               candidate.mcversion = builds.minecraft
-               OR FIND_IN_SET(builds.minecraft, candidate.mcversion) > 0
-               OR (
-                   candidate.mcversion = 'MULTI'
-                   AND EXISTS (
-                       SELECT 1 FROM modversion_minecraft_versions compatibility
-                       WHERE compatibility.modversion_id = candidate.id
-                         AND compatibility.minecraft_version = builds.minecraft
-                   )
-               )
-          )
-          AND ((builds.modloader IS NULL AND COALESCE(builds.forge, '') = '')
-               OR FIND_IN_SET(COALESCE(builds.modloader, 'FORGE'), candidate.modloader) > 0
-               OR candidate.modloader IS NULL)
+          AND {COMPATIBLE_UPDATE_SQL}
     WHERE build_modversion.build_id = %s"""
 _UPDATE_ORDER = " ORDER BY build_modversion.id, candidate.id DESC"
 
@@ -298,30 +300,6 @@ class Build_modversion:
         )
 
     @staticmethod
-    def get_integrated_mods(build_id):
-        """Return integration-managed mods currently assigned to a build."""
-        conn = Database.get_connection()
-        cur = conn.cursor(dictionary=True)
-        try:
-            cur.execute(
-                """SELECT DISTINCT mods.id, mods.name, mods.pretty_name
-                   FROM build_modversion
-                   INNER JOIN modversions
-                       ON build_modversion.modversion_id = modversions.id
-                   INNER JOIN mods ON modversions.mod_id = mods.id
-                   WHERE build_modversion.build_id = %s
-                     AND ((mods.integration_provider <> 'MAVEN'
-                           AND mods.integration_project_id IS NOT NULL)
-                          OR EXISTS (SELECT 1 FROM maven_artifacts WHERE mod_id = mods.id))
-                   ORDER BY mods.name""",
-                (build_id,),
-            )
-            return cur.fetchall() or []
-        finally:
-            cur.close()
-            conn.close()
-
-    @staticmethod
     def get_update_candidates(build_id):
         """Load only this build's members and their compatible stored versions."""
         conn = Database.get_connection()
@@ -362,44 +340,30 @@ class Build_modversion:
             conn.close()
 
     @staticmethod
-    def update_all_compatible(
-        build_id, preferred_versions=None, *, expected_versions=None, resolve_dependencies=True, skip_mods=()
-    ):
-        """Use newest compatible versions or apply only an exact set of checked changes."""
-        preferred_versions = preferred_versions or {}
-        query = _UPDATE_CANDIDATES_SQL
-        parameters = (build_id,)
-        if expected_versions is not None:
-            if not expected_versions:
-                return 0
-            if preferred_versions.keys() != expected_versions.keys():
-                raise BuildUpdateConflict("Every selected mod needs exactly one replacement.")
-            placeholders = ", ".join(["%s"] * len(preferred_versions))
-            query += f" AND candidate.id IN ({placeholders})"
-            parameters += tuple(preferred_versions.values())
+    def update_all_compatible(build_id, preferred_versions, *, expected_versions, resolve_dependencies=True):
+        """Apply only the exact replacements the update check approved."""
+        if preferred_versions.keys() != expected_versions.keys():
+            raise BuildUpdateConflict("Every selected mod needs exactly one replacement.")
+        if not preferred_versions:
+            return 0
+        placeholders = ", ".join(["%s"] * len(preferred_versions))
+        query = _UPDATE_CANDIDATES_SQL + f" AND candidate.id IN ({placeholders})"
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
-            cur.execute(query + _UPDATE_ORDER + " FOR UPDATE", parameters)
+            cur.execute(query + " FOR UPDATE", (build_id, *preferred_versions.values()))
             replacement_metadata = {}
             checked_mods = set()
             for row in cur.fetchall() or []:
-                membership_id = row["membership_id"]
                 mod_id = row["mod_id"]
-                replacement_id = row["replacement_version_id"]
-                if replacement_id is None or mod_id in skip_mods:
+                if mod_id not in preferred_versions or row["replacement_version_id"] != preferred_versions[mod_id]:
                     continue
-                preferred = preferred_versions.get(mod_id) == replacement_id
-                if expected_versions is not None:
-                    if not preferred:
-                        continue
-                    if mod_id in checked_mods or row["current_version_id"] != expected_versions[mod_id]:
-                        raise BuildUpdateConflict("The selected build membership changed or is ambiguous.")
-                    checked_mods.add(mod_id)
-                if preferred or membership_id not in replacement_metadata:
-                    replacement_metadata[membership_id] = row
+                if mod_id in checked_mods or row["current_version_id"] != expected_versions[mod_id]:
+                    raise BuildUpdateConflict("The selected build membership changed or is ambiguous.")
+                checked_mods.add(mod_id)
+                replacement_metadata[row["membership_id"]] = row
 
-            if expected_versions is not None and checked_mods != expected_versions.keys():
+            if checked_mods != expected_versions.keys():
                 raise BuildUpdateConflict("A selected mod or compatible replacement is no longer available.")
 
             updates = [

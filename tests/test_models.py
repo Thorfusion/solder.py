@@ -478,13 +478,12 @@ class ModelBehaviorTests(unittest.TestCase):
         )
 
     def test_dashboard_checks_updates_only_on_each_modpacks_newest_build(self):
-        connection = Mock()
+        connection = MagicMock()
         cursor = connection.cursor.return_value
         cursor.fetchone.side_effect = [
             {"solder_full": 1, "mods_manage": 1, "modpacks_manage": 1},
             {"modpacks": 0, "builds": 0, "unpublished_builds": 0},
             None,
-            {"item_count": 0, "target_id": None},
             {"item_count": 0, "target_id": None},
             {"item_count": 0, "target_id": None},
             {"mods": 0, "modversions": 0},
@@ -645,8 +644,8 @@ class ModelBehaviorTests(unittest.TestCase):
                 },
             ],
             [{"mod_id": 1}, {"mod_id": 3}],
+            [{"id": 202}],
         ]
-        cursor.fetchone.return_value = {"id": 202}
 
         added = Modversion._add_required_dependencies(
             cursor, 10, "1.21.1", 1, "FABRIC"
@@ -663,6 +662,7 @@ class ModelBehaviorTests(unittest.TestCase):
         self.assertEqual(
             version_queries[0].args[1],
             (
+                "FABRIC",
                 2,
                 "1.21.1",
                 "1.21.1",
@@ -670,10 +670,6 @@ class ModelBehaviorTests(unittest.TestCase):
                 "1.21.1",
                 "1.21.1",
                 "FABRIC",
-                "FABRIC",
-                "1.21.1",
-                "1.21.1",
-                "1.21.1",
                 "FABRIC",
             ),
         )
@@ -695,8 +691,8 @@ class ModelBehaviorTests(unittest.TestCase):
                 }
             ],
             [{"mod_id": 1}],
+            [],
         ]
-        cursor.fetchone.return_value = None
 
         with self.assertRaisesRegex(
             MissingDependencyVersionError,
@@ -710,7 +706,6 @@ class ModelBehaviorTests(unittest.TestCase):
         cursor.fetchone.side_effect = [
             {"mod_id": 1, "minecraft": "1.21.1"},
             None,
-            None,
         ]
         cursor.fetchall.side_effect = [
             [
@@ -721,6 +716,7 @@ class ModelBehaviorTests(unittest.TestCase):
                 }
             ],
             [{"mod_id": 1}],
+            [],
         ]
 
         with (
@@ -2200,7 +2196,7 @@ class ModelBehaviorTests(unittest.TestCase):
             cursor.close.assert_called_once_with()
             connection.close.assert_called_once_with()
 
-    def test_update_all_uses_newest_compatible_version_per_build_entry(self):
+    def test_update_all_uses_checked_version_per_build_entry(self):
         connection = Mock()
         cursor = connection.cursor.return_value
         cursor.fetchall.return_value = [
@@ -2240,11 +2236,11 @@ class ModelBehaviorTests(unittest.TestCase):
             ) as add_dependencies,
             patch.object(ModDependency, "build_state", return_value=({}, {1, 2})) as state,
         ):
-            updated = Build_modversion.update_all_compatible(7)
+            updated = Build_modversion.update_all_compatible(7, {1: 103}, expected_versions={1: 101})
 
         state.assert_called_once_with(cursor, 7)
         self.assertEqual(updated, 1)
-        self.assertEqual(cursor.execute.call_args.args[1], (7,))
+        self.assertEqual(cursor.execute.call_args.args[1], (7, 103))
         update_query = cursor.execute.call_args.args[0]
         self.assertIn("candidate.mcversion IS NOT NULL", update_query)
         self.assertIn("candidate.mcversion <> ''", update_query)
@@ -2299,7 +2295,7 @@ class ModelBehaviorTests(unittest.TestCase):
             ),
             patch.object(ModDependency, "build_state", return_value=({}, {9})),
         ):
-            updated = Build_modversion.update_all_compatible(7, {9: 102}, skip_mods={10})
+            updated = Build_modversion.update_all_compatible(7, {9: 102}, expected_versions={9: 101})
 
         self.assertEqual(updated, 1)
         cursor.executemany.assert_called_once_with(
@@ -2336,7 +2332,7 @@ class ModelBehaviorTests(unittest.TestCase):
             ) as add_dependencies,
             patch.object(ModDependency, "build_state", return_value=({}, {1})) as state,
         ):
-            updated = Build_modversion.update_all_compatible(7)
+            updated = Build_modversion.update_all_compatible(7, {1: 103}, expected_versions={1: 101})
 
         self.assertEqual(updated, 1)
         cursor.execute.assert_any_call(

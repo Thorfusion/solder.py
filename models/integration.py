@@ -59,6 +59,7 @@ from .modversion import Modversion
 from .modversion_provider_id import project_provider_key
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
+from .version_selection import is_upgrade
 
 
 logger = logging.getLogger(__name__)
@@ -1938,19 +1939,35 @@ class ModIntegration:
         return replacement
 
     @staticmethod
-    def _dependency_release(provider, project_id, version_id, build, mod):
+    def _preferred_dependency_release(releases, minecraft):
+        """Keep provider order unless a comparable release is clearly newer."""
+        candidates = iter(releases)
+        selected = next(candidates, None)
+        for candidate in candidates:
+            if is_upgrade(
+                selected.version_number, candidate.version_number, minecraft,
+                current_channel=selected.release_type, candidate_channel=candidate.release_type,
+            ):
+                selected = candidate
+        return selected
+
+    @classmethod
+    def _dependency_release(cls, provider, project_id, version_id, build, mod):
         if version_id:
             return provider.get_version(
                 project_id, version_id, build.minecraft, build.modloader
             )
         versions = provider.list_versions(project_id, build.minecraft, build.modloader)
-        versions = [v for v in versions if ModrinthProvider.matches_type(v, getattr(mod, "modtype", None))]
-        if not versions:
+        modtype = getattr(mod, "modtype", None)
+        release = cls._preferred_dependency_release(
+            (v for v in versions if ModrinthProvider.matches_type(v, modtype)), build.minecraft
+        )
+        if release is None:
             raise IntegrationError(
                 f'Required dependency "{mod.pretty_name}" '
                 "has no compatible Modrinth version for this build."
             )
-        return versions[0]
+        return release
 
     @classmethod
     def _maven_dependency(cls, mod, build, minecraft, *, http, read_only):
@@ -1962,9 +1979,10 @@ class ModIntegration:
         if len(games) != 1:
             raise IntegrationError("Import each Minecraft version with Maven dependencies separately.")
         releases = cls._maven_releases(sources[games[0]], build.modloader)
-        if not releases:
+        release = cls._preferred_dependency_release(releases, games[0])
+        if release is None:
             raise IntegrationError(f'No compatible Maven release for "{mod.name}".')
-        return releases[0]
+        return release
 
     @classmethod
     def _materialize_modrinth_dependencies(

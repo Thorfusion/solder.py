@@ -139,8 +139,10 @@ Authorization: Bearer 12|TOKEN_SECRET
 ```
 
 This checks the build against compatible stored versions, Modrinth releases,
-Maven mappings and GitHub config tags. Local candidates without a Minecraft
-version are skipped. The response lists each proposed change in `updates`
+Maven mappings and GitHub config tags. The first clearly newer compatible
+release in the existing list order wins. Entries with missing Minecraft
+versions or unrecognized version labels are skipped.
+The response lists each proposed change in `updates`
 with `mod_slug`, `current_version`, `available_version`, `provider` and
 `integration_version_id`. The last two are null for a local update.
 
