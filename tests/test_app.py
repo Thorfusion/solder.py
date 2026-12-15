@@ -1930,6 +1930,31 @@ class ApplicationSmokeTests(unittest.TestCase):
         )
         manifest.render.assert_called_once_with()
 
+    def test_build_editor_uses_live_version_menus_for_provider_rows_and_add_mod(self):
+        from flask import render_template
+
+        installed = dict(id=12, version="1.7.10-2.8.24", mcversion="1.7.10", modloader="FORGE",
+                         integration_provider="MODRINTH", integration_version_id="old")
+        local = dict(id=15, version="2.0")
+        with self.client.application.test_request_context("/modpackbuild/7"):
+            page = render_template(
+                "modpackbuild.html", packbuild=SimpleNamespace(id=7), optional_mode=0,
+                buildlist=[
+                    dict(modid=9, modverid=12, integration_provider="MODRINTH", versions=[installed]),
+                    dict(modid=10, modverid=15, versions=[local]),
+                ],
+                listmod=[dict(id=11, integration_provider="MAVEN")],
+                listmodversions=[dict(local, id=16, mod_id=11)],
+            )
+        self.assertEqual(page.count('class="dropdown version-dropdown"'), 2)
+        self.assertIn('data-current-version="12" data-integration-url="/modpackbuild/7/integration-versions/9"', page)
+        self.assertIn('data-integration-url="/modpackbuild/7/integration-versions/11"', page)
+        self.assertIn('data-mod-id="11" hidden', page)
+        self.assertIn('name="modversion" id="modversion"', page)
+        self.assertIn('<select class="form-select form-select-sm version-select" name="selmodver_10"', page)
+        self.assertIn('js/build-versions.js', page)
+        self.assertNotIn('onfocus=', page)
+
     def test_build_version_labels_match_before_and_after_import(self):
         with self.client.session_transaction() as state:
             state["token"] = "valid-test-token"

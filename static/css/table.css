@@ -58,8 +58,25 @@
   width: 20%;
 }
 
-.table .version-select {
+.table .version-select,
+.table .version-dropdown {
   min-width: min(18rem, 22vw);
+}
+
+.version-dropdown .dropdown-menu {
+  min-width: 100%;
+  max-width: min(32rem, 90vw);
+  max-height: min(20rem, 45vh);
+  font-size: 0.875rem;
+}
+
+.asideright .version-dropdown .dropdown-menu {
+  width: 100%;
+}
+
+.version-dropdown .dropdown-item {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* Native selects keep the same text on browsers without styled options. */

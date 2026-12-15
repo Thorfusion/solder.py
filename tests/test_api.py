@@ -519,6 +519,7 @@ class ApiTests(unittest.TestCase):
             filesize=100,
             membership_id=41,
             modtype="MOD",
+            jarmd5="c" * 32,
             optional=0,
         )
         get_groups.return_value = [
@@ -532,6 +533,7 @@ class ApiTests(unittest.TestCase):
             modname="ordinary",
             version="2.0",
             md5="b" * 32,
+            jarmd5="a" * 32,
             filesize=200,
             modtype="MOD",
         )
@@ -583,6 +585,50 @@ class ApiTests(unittest.TestCase):
         )
         get_groups.assert_called_once_with(build.id)
 
+    @patch.object(AdvancedOptional, "get_active_groups", return_value=[])
+    @patch.object(api_module.Modpack, "get_by_cid_slug_api")
+    def test_technic_delegates_zip_only_mods_to_signed_bootstrap(self, get_modpack, _groups):
+        # A legacy Solder ZIP can contain multiple JARs and have no raw JAR hash.
+        packages = [
+            SimpleNamespace(
+                id=i, mod_id=i, membership_id=i, modname=name, version="1.0",
+                optional=0, modtype=kind, md5=str(i) * 32, jarmd5=jar_md5, filesize=100,
+            )
+            for i, (name, kind, jar_md5) in enumerate([
+                ("ordinary", "MOD", "A" * 32), ("amunra", "MOD", None),
+                ("galacticraft", "MOD", "0"), ("settings", "CONFIG", None),
+            ], start=1)
+        ]
+        build = SimpleNamespace(
+            id=7, version="2.10.3", minecraft="1.7.10", min_java="8",
+            min_memory=2048, forge="10.13.4.1614", java_runtime=None,
+            get_modversions_api=Mock(return_value=packages),
+        )
+        get_modpack.return_value = SimpleNamespace(
+            id=2, slug="pack", name="Pack", get_build_api=Mock(return_value=build),
+        )
+        configuration = Mock(delivery_mode=api_module.TechnicSolderPyLoader.TECHNIC_DELIVERY)
+        configuration.manifest_entries.return_value = []
+        self.get_technic_loader.return_value = configuration
+        url = "/api/modpack/pack/2.10.3"
+        native = self.client.get(url)
+        self.assertEqual(native.status_code, 200)
+        self.assertEqual([p["name"] for p in native.get_json()["mods"]], ["ordinary", "settings"])
+
+        response = self.client.get(url + "/bootstrap?target=client&source=hybrid&platform=technic")
+        self.assertEqual(response.status_code, 200)
+        manifest = response.get_json()
+        self.assertIn("signature", manifest)
+        self.assertEqual(manifest["selection_policy"]["required_memberships"], [2, 3])
+        self.assertEqual(manifest["selection_policy"]["default_memberships"], [2, 3])
+        self.assertEqual(
+            [p["install_owner"] for p in manifest["packages"]],
+            ["launcher", "loader", "loader", "launcher"],
+        )
+        for item in manifest["packages"][1:3]:
+            self.assertEqual(item["download"]["format"], "solder_zip")
+            self.assertEqual(item["download"]["md5"], str(item["id"]) * 32)
+
     @patch.object(api_module.BootstrapManifest, "render")
     @patch.object(api_module.TechnicSolderPyLoader, "get_active")
     @patch.object(
@@ -594,7 +640,7 @@ class ApiTests(unittest.TestCase):
         self, _get_key, get_modpack, _get_groups, get_loader, render
     ):
         packages = [
-            SimpleNamespace(optional=0, membership_id=1, modtype="MOD"),
+            SimpleNamespace(optional=0, membership_id=1, modtype="MOD", jarmd5="a" * 32),
             SimpleNamespace(optional=1, membership_id=2, modtype="MOD"),
             SimpleNamespace(optional=2, membership_id=3, modtype="MOD"),
         ]

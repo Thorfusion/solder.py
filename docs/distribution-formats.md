@@ -173,9 +173,12 @@ entries (`optional = 1`), regardless of the saved advanced work list.
 On the optionals page, configure Technic delivery before or after publishing.
 Technic uses the settings once the build is published. Hidden modpacks work
 by slug. For a private modpack or build, assign each player's Client UUID to
-the modpack. With **Web hosted (API)**, each player must also set `clientId`
-in `config/solderpy-loader.json` to fetch the manifest. The shared ZIP contains
-no client credentials.
+the modpack. In Technic's modpack options, enable **Send launcher client ID
+to this pack's Solder server**. With **Web hosted (API)**, Loader 0.3.5 and
+later read the ID automatically when the installed pack, path and cached
+Solder URL match. Older loaders or clients missing Technic metadata can set
+`clientId` locally in `config/solderpy-loader.json`. Keep the shared ZIP free
+of client credentials.
 
 Select a compatible Modrinth version (the default)
 or choose **Thorfusion Maven** and click **Show versions**. Pick a specific
@@ -192,15 +195,17 @@ Choose **Technic Solder API** when configuring the build to let Technic install
 the ungrouped state `0` required packages, its `LAUNCHER` package such as the
 legacy `bin/modpack.jar`, and the `BOOTSTRAP` entry. SolderPy Modpack Loader uses
 the selected manifest to handle optional content and advanced groups.
-This is the smaller Loader workload and keeps most file delivery on Technic's
-native Solder path.
+A required mod without a valid raw JAR MD5 also goes to the Loader. It checks
+the Solder ZIP and tracks each extracted file, including multi-JAR bundles.
+Technic omits that ZIP from its native file list.
 
 Choose **SolderPy Modpack Loader** to retain the alternative behavior: Technic installs
 only the `LAUNCHER` and `BOOTSTRAP` entries, while Loader obtains all other
 packages from the selected manifest. Both choices avoid duplicate installs and use
 the same advanced optional rules. Existing configured builds keep this Loader
-mode until changed. Disabling SolderPy Modpack Loader exports, or making the build or
-modpack private, automatically restores normal Technic Solder delivery.
+mode until changed. Disabling SolderPy Modpack Loader exports restores
+normal Technic Solder delivery. Private builds retain their configured
+delivery mode for authorized clients.
 
 Activating this delivery always disables the modpack's legacy Technic optional
 shadow build (`enable_optionals = 0`). Both mechanisms otherwise advertise the
@@ -218,8 +223,9 @@ Before exporting:
    `FORGE` automatically.
 3. Check each mod's side and optional status. These values are carried into
    formats that support them.
-4. Publish the build and make it non-private for Technic delivery, web-hosted
-   SolderPy Modpack Loader manifests, or hosted Packwiz and FileDirector files.
+4. Publish the build for Technic delivery or web-hosted SolderPy Modpack Loader
+   manifests. Assign client UUIDs for private access. Hosted Packwiz and
+   FileDirector files require a non-private build.
    A user with modpack access can also export a local Loader snapshot of an
    unpublished build for testing.
 

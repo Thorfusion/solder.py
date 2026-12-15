@@ -109,6 +109,22 @@ class BootstrapBuildTests(unittest.TestCase):
         with self.assertRaisesRegex(BootstrapManifestError, "raw JAR MD5"):
             self.render([native], platform="modrinth", launcher_memberships=[11])
 
+    def test_technic_zip_fallback_needs_valid_archive_metadata(self):
+        bundle = package(1, 11, "bundle")
+        bundle.jarmd5 = None
+        bundle.md5 = "0"
+        with self.assertRaisesRegex(BootstrapManifestError, "Solder ZIP MD5"):
+            self.render([bundle], platform="technic", technic_native=True)
+
+    def test_technic_zip_fallback_keeps_known_archive_collision_checks(self):
+        native = package(1, 11, "native")
+        native.archive_jar_path = "shared.jar"
+        bundle = package(2, 12, "bundle")
+        bundle.jarmd5 = None
+        bundle.archive_jar_path = "SHARED.jar"
+        with self.assertRaisesRegex(BootstrapManifestError, "installed JAR filename"):
+            self.render([native, bundle], platform="technic", technic_native=True)
+
     def test_api_keeps_existing_modrinth_ownership_inference(self):
         manifest = self.render(
             [self.native(1, 11, "required"), self.native(2, 12, "optional", 1),

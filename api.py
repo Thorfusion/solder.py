@@ -286,6 +286,7 @@ def _technic_solderpy_loader_manifest(
         retained = [
             package for package in modversions
             if getattr(package, "membership_id", None) not in grouped
+            and BootstrapManifest.technic_can_install(package)
         ]
     else:
         # Technic must still install its modloader and the initial bootstrap.
@@ -643,7 +644,8 @@ def modpack_bootstrap(slugstring: str, buildstring: str):
             manifest["changes"] = BootstrapManifest.changes(
                 previous_manifest, manifest
             )
-    except BootstrapManifestError:
+    except BootstrapManifestError as error:
+        logger.warning("Invalid bootstrap manifest for build %s: %s", build.id, error)
         # Stored integrity failures are not safe to expose to anonymous API
         # users, but should still produce a stable machine-readable response.
         return jsonify({"error": "Invalid bootstrap manifest data"}), 422

@@ -1,4 +1,22 @@
-{%extends "layout.html"%} {%from "_export_fields.html" import downloader_select, export_settings%} {%from "_badges.html" import mod_badges, version_badge, local_version%} {% set active_page = packbuild.id %} {% set active_page_build = 'build' %} {%block head%}
+{%extends "layout.html"%} {%from "_export_fields.html" import downloader_select, export_settings%} {%from "_badges.html" import mod_badges, version_badge, local_version%} {% set active_page = packbuild.id %} {% set active_page_build = 'build' %}
+
+{%macro version_dropdown(versions, row=none)%}
+{%set toggle_id = 'selmodver_' ~ row.modid if row else 'modversion_dropdown'%}
+<div class="dropdown version-dropdown">
+    <button type="button" id="{{toggle_id}}" class="form-select form-select-sm text-start text-truncate" data-bs-toggle="dropdown" aria-expanded="false"
+        {%if row%}data-current-version="{{row.modverid}}" data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=row.modid)}}"{%else%}disabled{%endif%}>
+        {%if row%}{{local_version(versions|selectattr('id', 'equalto', row.modverid)|first)}}{%else%}Select mod first{%endif%}
+    </button>
+    <div class="dropdown-menu overflow-auto" aria-labelledby="{{toggle_id}}" onclick="selectbuildversion(event)">
+        {%for version in versions%}
+        <button type="button" class="dropdown-item{%if row and version.id == row.modverid%} active{%endif%}" value="{{version.id}}" title="{{version.version}}"
+            {%if not row%}data-mod-id="{{version.mod_id}}" hidden{%endif%}>{{local_version(version)}}</button>
+        {%endfor%}
+    </div>
+</div>
+{%endmacro%}
+
+{%block head%}
 <title>solder.py</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='css/table.css') }}" /> {%endblock%}{%block main%}
 <template id="remote-version-badge">{{version_badge(remote=true)}}</template>
@@ -27,12 +45,16 @@
                     </div>
                 </td>
                 <td class="tablewidth20">
-                    <select class="form-select form-select-sm version-select" name="selmodver_{{combo.modid}}" id="selmodver_{{combo.modid}}" {%if combo.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=combo.modid)}}" onfocus="loadintegrationversions(this.id, this.dataset.integrationUrl);"{%endif%} onchange="submitoptionpress('selmodver_oldver', '{{combo.modverid}}', 'selmodver_ver', 'selmodver_{{combo.modid}}', 'selmodver_submit');">
+                    {%if combo.integration_provider%}
+                    {{version_dropdown(combo.versions, combo)}}
+                    {%else%}
+                    <select class="form-select form-select-sm version-select" name="selmodver_{{combo.modid}}" id="selmodver_{{combo.modid}}" onchange="changebuildversion('{{combo.modverid}}', this.value)">
                         <button type="button"><selectedcontent></selectedcontent></button>
                         {%for modlist in combo.versions%}
                         <option {%if combo.modverid==modlist.id %} selected="selected" {%endif%} value="{{modlist.id}}" title="{{modlist.version}}">{{local_version(modlist)}}</option>
                         {%endfor%}
                     </select>
+                    {%endif%}
                 </td>
                 <td>
                     <div class="d-flex align-items-center">
@@ -84,7 +106,7 @@
                     <input type="search" class="form-control mb-2" id="build_mod_search" placeholder="Search mods" autocomplete="off" oninput="dropdownsearches('build_mod_search', 'build_mod_dropdown_options', 'build_mod_no_results');">
                     <div class="overflow-auto" id="build_mod_dropdown_options" style="max-height: 18rem;">
                         {%for lmod in listmod%}
-                        <button type="button" class="dropdown-item text-wrap" data-searchable-option data-value="{{lmod.id}}" {%if lmod.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=lmod.id)}}"{%endif%} onclick="selectbuildmod(this, 'modnames', 'build_mod_selection', 'build_mod_dropdown', 'add_mod_submit');">{{lmod.pretty_name}} {{mod_badges(lmod)}}</button>
+                        <button type="button" class="dropdown-item text-wrap" data-searchable-option data-value="{{lmod.id}}" {%if lmod.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=lmod.id)}}"{%endif%} onclick="selectbuildmod(this)">{{lmod.pretty_name}} {{mod_badges(lmod)}}</button>
                         {%endfor%}
                         <p class="dropdown-item-text text-muted mb-0" id="build_mod_no_results" hidden>No matching mods</p>
                     </div>
@@ -93,14 +115,9 @@
             <input type="hidden" name="modnames" id="modnames" value="">
         </div>
         <div class="mb-3">
-            <label for="modversion" class="form-label">Modversion</label>
-            <select class="form-select form-select-sm version-select" name="modversion" id="modversion" required>
-                <button type="button"><selectedcontent></selectedcontent></button>
-                <option class="is-invalid" name="modfirst" value="">Select mod first</option>
-                {%for modlist in listmodversions%}
-                <option value="{{modlist.id}}" id="modversion_{{modlist.mod_id}}" name="modlist" hidden title="{{modlist.version}}">{{local_version(modlist)}}</option>
-                {%endfor%}
-            </select>
+            <label for="modversion_dropdown" class="form-label">Modversion</label>
+            {{version_dropdown(listmodversions)}}
+            <input type="hidden" name="modversion" id="modversion" value="">
         </div>
         <div class="form-check">
             {%if optional_mode == 1%}
@@ -306,6 +323,7 @@
 
 {% endblock %}
 {%block scripts%}
+<script src="{{ url_for('static',filename='js/build-versions.js') }}"></script>
 <script>
     function updateexportdestination(select) {
         if (!select || !select.selectedOptions.length) {
