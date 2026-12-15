@@ -75,14 +75,6 @@ function selectsearchabledropdown(option, valueId, labelId, toggleId, submitId) 
     return true;
 }
 
-function selectbuildmod(option, valueId, labelId, toggleId, submitId) {
-    if (selectsearchabledropdown(
-        option, valueId, labelId, toggleId, submitId
-    )) {
-        hideoptions(valueId, option.dataset.integrationUrl || "");
-    }
-}
-
 // Keeps a compact Bootstrap dropdown in sync with its checked loader values.
 function updatemultiselectdropdown(containerId, labelId, changedOption) {
     const container = document.getElementById(containerId);
@@ -147,13 +139,6 @@ function submitform(submitid) {
     document.querySelector(submit2).click();
 }
 
-
-function submitoptionpress(id, val, id2, val2, submitid) {
-    document.getElementById(id).value = val;
-    document.getElementById(id2).value = document.getElementById(val2).value;
-    submit2 = '[name="' + submitid + '"]';
-    document.querySelector(submit2).click();
-}
 
 // Used for checkboxes in table rows to check and uncheck them and sending formdata for the update
 function submitecheckedpress(id, val, textform, check, submitid) {
@@ -281,90 +266,6 @@ function updatemavenmappingfields(modeId, patternId) {
             pattern.value = pattern.dataset.embeddedPattern || "{minecraft}-{version}";
         }
         pattern.dataset.embeddedPattern = pattern.value;
-    }
-}
-
-function hideoptions(optiontoshow, integrationUrl) {
-    const modSelect = document.getElementById(optiontoshow);
-    const versionSelect = document.getElementById("modversion");
-    if (!modSelect || !versionSelect) {
-        return;
-    }
-
-    const selected = modSelect.value;
-
-    versionSelect.querySelectorAll('[data-integration-version]').forEach(option => {
-        option.remove();
-    });
-    versionSelect.removeAttribute("data-integration-loaded");
-
-    document.querySelectorAll('[name="modlist"]').forEach(option => {
-        option.setAttribute("hidden", "true");
-    });
-    document.querySelectorAll('[id="modversion_' + selected + '"]').forEach(option => {
-        option.removeAttribute("hidden");
-    });
-
-    const placeholder = versionSelect.querySelector('[name="modfirst"]');
-    placeholder.setAttribute("hidden", "true");
-    placeholder.selected = true;
-
-    if (integrationUrl) {
-        loadintegrationversions("modversion", integrationUrl);
-    }
-}
-
-async function loadintegrationversions(selectId, endpoint) {
-    const select = document.getElementById(selectId);
-    if (!select || !endpoint || select.dataset.integrationLoaded === endpoint) {
-        return;
-    }
-    select.querySelectorAll('[data-integration-version="status"]').forEach(option => {
-        option.remove();
-    });
-    select.dataset.integrationLoaded = endpoint;
-
-    const status = document.createElement("option");
-    status.disabled = true;
-    status.textContent = "Loading provider versions...";
-    status.setAttribute("data-integration-version", "status");
-    select.appendChild(status);
-
-    try {
-        const response = await fetch(endpoint, {
-            headers: {"Accept": "application/json"}
-        });
-        const payload = await response.json();
-        // Switching mods removes this request's placeholder, even when switching back.
-        if (!status.isConnected) {
-            return;
-        }
-        if (!response.ok) {
-            status.textContent = payload.error || "Unable to load provider versions.";
-            select.removeAttribute("data-integration-loaded");
-            return;
-        }
-
-        if (!payload.versions.length) {
-            status.textContent = "No additional compatible versions";
-            return;
-        }
-
-        const badge = document.getElementById("remote-version-badge").content;
-        payload.versions.forEach(version => {
-            const option = document.createElement("option");
-            option.value = "integration:" + version.id;
-            option.title = version.name;
-            option.append(version.version, " ", badge.cloneNode(true), version.details);
-            option.setAttribute("data-integration-version", version.id);
-            select.appendChild(option);
-        });
-        status.remove();
-    } catch {
-        if (status.isConnected) {
-            status.textContent = "Unable to load provider versions.";
-            select.removeAttribute("data-integration-loaded");
-        }
     }
 }
 
