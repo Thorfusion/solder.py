@@ -1,4 +1,4 @@
-"""Latest stable SolderPy Modpack Loader artifacts from Thorfusion Maven."""
+"""Published SolderPy Modpack Loader artifacts from Thorfusion Maven."""
 
 from dataclasses import dataclass
 import re
@@ -35,20 +35,33 @@ class MavenLoaderFile:
         return f"{_DIRECTORY}{self.version}/{self.filename}"
 
 
+def loader_versions(*, http=None):
+    client = MavenMetadataClient(_REPOSITORY, http=http)
+    versions = client.versions(_GROUP, _ARTIFACT)
+    return tuple(
+        version for version in reversed(versions)
+        if _VERSION.fullmatch(version) and version != "latest" and not version.upper().endswith("-SNAPSHOT")
+    )
+
+
 def resolve_loader_file(selector, *, file_only=False, local_manifest=False, http=None):
-    if selector != "maven:latest":
+    source, _, version = str(selector).partition(":")
+    if source != "maven" or not _VERSION.fullmatch(version):
         raise MavenError("Invalid Thorfusion Maven Loader selection.")
     client = MavenMetadataClient(_REPOSITORY, http=http)
-    version = client.latest_release(_GROUP, _ARTIFACT)
-    if not _VERSION.fullmatch(version):
-        raise MavenError("The Maven repository returned an invalid Loader release.")
+    if version == "latest":
+        version = client.latest_release(_GROUP, _ARTIFACT)
+        if not _VERSION.fullmatch(version):
+            raise MavenError("The Maven repository returned an invalid Loader release.")
+    elif version not in loader_versions(http=client.http):
+        raise MavenError("The selected Loader version is not published on Thorfusion Maven.")
     jar = f"{_DIRECTORY}{version}/{_ARTIFACT}-{version}"
     if file_only or local_manifest:
         # Releases predating the file-only distribution cannot read bundled manifests.
         local_checksum = client.sha512(jar + "-file-only.jar")
         if local_checksum is None:
             raise MavenError(
-                f"The latest Maven Loader release ({version}) has no file-only distribution "
+                f"The selected Maven Loader release ({version}) has no file-only distribution "
                 "with a published SHA-512 checksum. Included manifests require that distribution."
             )
     checksum = local_checksum if file_only else client.sha512(jar + ".jar")

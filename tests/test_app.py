@@ -2380,6 +2380,44 @@ class ApplicationSmokeTests(unittest.TestCase):
         add_modversion.assert_called_once_with("12", "9", "7", "0", "0")
         set_listing.assert_called_once_with("7", "12")
 
+    def test_technic_maven_versions_remember_selection_and_only_warn_about_visibility(self):
+        with self.client.session_transaction() as state:
+            state["token"] = "valid-test-token"
+        build = SimpleNamespace(id=7, version="1.0", minecraft="1.7.10", modloader="FORGE",
+                                is_published=False, private=False)
+        pack = SimpleNamespace(id=3, optional_mode=0, private=True)
+        editor = SimpleNamespace(packbuild=build, packbuildname="Example", buildlist=[])
+        saved = SimpleNamespace(version_id="maven:0.3.2", version="0.3.2", manifest_delivery="hosted")
+        settings = dict(DistributionSettings.DEFAULTS, solderpy_loader_enabled=True)
+        with (
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.Session.get_user_id", return_value=1),
+            patch("asite.Build.get_marked_build", return_value=0),
+            patch("asite.Modpack.get_by_pinned", return_value=[]),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Build.get_modpackid_by_id", return_value=3),
+            patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
+            patch("asite.Modpack.get_by_id", return_value=pack),
+            patch("asite.Build_modversion.get_build_editor_data", return_value=editor),
+            patch("asite.AdvancedOptional.get_groups", return_value=[]),
+            patch("asite.DistributionSettings.get_all", return_value=settings),
+            patch("asite.TechnicSolderPyLoader.get", return_value=saved),
+            patch("asite.TechnicSolderPyLoader.get_active", return_value=None),
+            patch("models.maven_loader.MavenMetadataClient.versions", return_value=["0.3.2", "0.3.4"]) as versions,
+        ):
+            path = "/modpackbuild/7/optionals"
+            self.assertEqual(self.client.get(path).status_code, 200)
+            versions.assert_not_called()
+            page = self.client.get(path + "?solderpy_loader=configure")
+            versions.assert_called_once_with("com.thorfusion", "solderpy-loader")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"Client UUID", page.data)
+        self.assertIn(b"once you publish", page.data)
+        self.assertIn(b'value="maven:0.3.2" selected', page.data)
+        self.assertIn(b'value="maven:0.3.4"', page.data)
+        self.assertIn(b'value="maven:latest"', page.data)
+        self.assertIn(b'name="enable_technic_solderpy_loader"', page.data)
+
     def test_advanced_optional_page_lists_only_selected_build_mods(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"

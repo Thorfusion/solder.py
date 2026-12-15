@@ -2824,6 +2824,25 @@ def exercise_export_archives(opener, base_url, database_container):
         if "manifestFile" in config:
             raise AssertionError("Hosted Loader export incorrectly selected a local manifest")
 
+    # Configuring Technic delivery must not grant access to the underlying build.
+    mysql(database_container, """
+        INSERT INTO technic_solderpy_loader_builds
+            (build_id, version_id, version, bootstrap_path, bootstrap_md5, bootstrap_filesize)
+        SELECT id, 'maven:0.3.4', '0.3.4', 'bootstrap.zip', REPEAT('a', 32), 1234
+        FROM builds WHERE id IN (20, 21, 23, 24);
+    """)
+    for path, private in (("ci-hidden-pack/1.0", False), ("ci-private-pack/1.0", True),
+                          ("ci-api-variants/private", True)):
+        url = f"{base_url}/api/modpack/{path}?include=mods"
+        manifest = request_json(url + ("&cid=ci-client-id-not-a-secret" if private else ""))
+        if not any(mod["name"] == "solderpy-loader-bootstrap" for mod in manifest["mods"]):
+            raise AssertionError(f"Technic delivery missing for {path}")
+        if private and request_json_with_status(url)[0] != 404:
+            raise AssertionError(f"Technic delivery exposed {path} without a client UUID")
+    draft = f"{base_url}/api/modpack/ci-api-variants/unpublished?cid=ci-client-id-not-a-secret"
+    if request_json_with_status(draft)[0] != 404:
+        raise AssertionError("Technic delivery exposed an unpublished build")
+
 
 def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:
     suffix = uuid.uuid4().hex

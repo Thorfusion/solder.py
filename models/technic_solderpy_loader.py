@@ -117,16 +117,6 @@ class TechnicSolderPyLoader:
             raise TechnicSolderPyLoaderError(
                 "Select a SolderPy Modpack Loader release for Technic delivery."
             )
-        if (
-            not bool(getattr(build, "is_published", False))
-            or bool(getattr(build, "private", False))
-            or bool(getattr(modpack, "hidden", False))
-            or bool(getattr(modpack, "private", False))
-        ):
-            raise TechnicSolderPyLoaderError(
-                "SolderPy Modpack Loader requires a published, public build and modpack."
-            )
-
         version_id = str(getattr(selected.release, "selector", "") or "")
         version_name = str(getattr(selected.release, "version", "") or "")
         if not version_id or len(version_id) > 64 or not version_name:
@@ -296,7 +286,7 @@ class TechnicSolderPyLoader:
 
     @classmethod
     def get_active(cls, build_id):
-        """Return configuration only while public loader delivery is enabled."""
+        """The API checks client access before applying a published build's configuration."""
         conn = Database.get_connection()
         if conn is None:
             return None
@@ -307,12 +297,8 @@ class TechnicSolderPyLoader:
                    FROM technic_solderpy_loader_builds
                    INNER JOIN builds
                        ON builds.id = technic_solderpy_loader_builds.build_id
-                   INNER JOIN modpacks ON modpacks.id = builds.modpack_id
                    WHERE technic_solderpy_loader_builds.build_id = %s
                      AND builds.is_published = 1
-                     AND builds.private = 0
-                     AND modpacks.hidden = 0
-                     AND modpacks.private = 0
                      AND EXISTS (
                          SELECT 1 FROM solder_settings
                          WHERE name = 'solderpy_loader_enabled'

@@ -170,9 +170,17 @@ entries (`optional = 1`), regardless of the saved advanced work list.
 
 ### SolderPy Modpack Loader in Technic Launcher
 
-For a public, published build, the optionals page can enable SolderPy Modpack Loader
-inside Technic Launcher. Select a compatible Modrinth version (the default)
-or **Maven (latest release)**. solder.py verifies both its JAR and required Relauncher JAR, then
+On the optionals page, configure Technic delivery before or after publishing.
+Technic uses the settings once the build is published. Hidden modpacks work
+by slug. For a private modpack or build, assign each player's Client UUID to
+the modpack. With **Web hosted (API)**, each player must also set `clientId`
+in `config/solderpy-loader.json` to fetch the manifest. The shared ZIP contains
+no client credentials.
+
+Select a compatible Modrinth version (the default)
+or choose **Thorfusion Maven** and click **Show versions**. Pick a specific
+release to keep it pinned, or **Latest release** to resolve it each time you
+save delivery. solder.py verifies both its JAR and required Relauncher JAR, then
 writes one internal Solder ZIP containing both JARs and
 `config/solderpy-loader.json`. This is a virtual API entry, not a mod in the
 management library. **Web hosted (API)** is the default and follows edits to
@@ -313,9 +321,8 @@ JAR instead. CurseForge packs can also use a native CurseForge file. With a
 Modrinth or Maven Loader in a CurseForge pack, Relauncher still needs a
 compatible CurseForge file from its API or a manual file ID.
 
-The Maven coordinate is `com.thorfusion:solderpy-loader`. When you export or
-save the Technic configuration, solder.py resolves the latest stable release
-and verifies the downloaded JAR against its SHA-512 checksum. Browse artifacts
+The Maven coordinate is `com.thorfusion:solderpy-loader`. solder.py verifies
+the selected JAR against its published SHA-512 checksum. Browse artifacts
 at [Thorfusion Maven](https://maven.thorfusion.com/). Downloads use
 [the Maven file host](https://mavenfiles.thorfusion.com/). Modrinth and
 CurseForge archives require the `file-only` classifier for that release.

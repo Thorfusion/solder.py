@@ -2295,7 +2295,8 @@ def advanced_optionals(build_id):
     )
     solderpy_loader_releases = ()
     solderpy_loader_error = None
-    loader_source = request.args.get("loader_source", "modrinth")
+    saved_maven = technic_solderpy_loader and technic_solderpy_loader.version_id.startswith("maven:")
+    loader_source = request.args.get("loader_source", "maven" if saved_maven else "modrinth")
     if loader_source not in {"maven", "modrinth"}:
         loader_source = "modrinth"
     if request.args.get("solderpy_loader") == "configure":
@@ -2310,6 +2311,7 @@ def advanced_optionals(build_id):
                     editor.packbuild,
                     loader_source,
                     specs=(spec,),
+                    include_maven_versions=True,
                 )
                 if available:
                     solderpy_loader_releases = available[0].releases

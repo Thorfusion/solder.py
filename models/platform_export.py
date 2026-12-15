@@ -36,7 +36,7 @@ from .integration import (
 )
 from .mcinstance import MCInstanceExport, MCInstanceExportError
 from .maven import MavenError
-from .maven_loader import MavenLoaderFile, resolve_loader_file
+from .maven_loader import MavenLoaderFile, loader_versions, resolve_loader_file
 from .modversion_provider_id import ModversionProviderId
 from .modpack import Modpack
 
@@ -697,6 +697,7 @@ class PlatformPackExport:
         specs=None,
         http=None,
         curseforge_api_key=None,
+        include_maven_versions=False,
     ):
         """Resolve compatible releases from the selected launcher's API."""
         platform = str(platform or "").strip().lower()
@@ -716,6 +717,11 @@ class PlatformPackExport:
                     if spec.key != "solderpyloader":
                         continue
                     releases = (DownloaderRelease("maven:latest", "Latest release", True),)
+                    if include_maven_versions:
+                        releases += tuple(
+                            DownloaderRelease(f"maven:{version}", version, False)
+                            for version in loader_versions(http=http)
+                        )
                 elif platform == "modrinth":
                     if not spec.modrinth_project_id:
                         continue
@@ -1172,10 +1178,6 @@ class PlatformPackExport:
         manifest_file=None,
     ):
         """Configure either the signed API or an archive's local snapshot."""
-        if manifest_file is None and (not build.is_published or build.private):
-            raise PlatformExportError(
-                "SolderPy Modpack Loader requires a published, non-private build."
-            )
         slug = modpack_slug or getattr(build, "modpack_slug", None)
         DistributionExport._validate_slug(slug, "modpack slug")
         selector = (
@@ -1241,6 +1243,12 @@ class PlatformPackExport:
     ):
         """Share configuration and snapshot generation across every export."""
         delivery = cls.delivery_mode(delivery, default="hosted")
+        # Standalone exports require public access. Technic checks access when
+        # the launcher requests the build and can be configured before publication.
+        if delivery == "hosted" and (not build.is_published or build.private):
+            raise PlatformExportError(
+                "SolderPy Modpack Loader requires a published, non-private build."
+            )
         # Platform exports already check their exact native/downloader split.
         # A channel URL can point to another build, checked when it is served.
         if delivery == "hosted" and not platform and selector == "build" and snapshot_packages:
