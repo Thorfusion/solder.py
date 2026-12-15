@@ -9,7 +9,7 @@ from models.common import (
     solderpy_version,
     write_api,
 )
-from models.advanced_optional import AdvancedOptional
+from models.advanced_optional import ADVANCED_MODE, AdvancedOptional
 from models.compatibility import compatibility_values
 from models.api_token import ApiToken
 from models.bootstrap_manifest import (
@@ -276,16 +276,13 @@ def _technic_solderpy_loader_manifest(
         getattr(configuration, "delivery_mode", TechnicSolderPyLoader.LOADER_DELIVERY)
         == TechnicSolderPyLoader.TECHNIC_DELIVERY
     ):
-        # A required basic entry may also be an advanced choice. Only the
-        # Loader knows which choices to install, even for state 0 entries.
-        grouped = {
-            item.build_modversion_id
-            for group in AdvancedOptional.get_active_groups_for_packages(build.id, modversions)
-            for item in group.items
-        }
+        # The work list includes choices that have not been assigned a group yet.
+        listed = (AdvancedOptional.listed_ids(build.id)
+                  if getattr(modpack, "optional_mode", 0) == ADVANCED_MODE else ())
         retained = [
             package for package in modversions
-            if getattr(package, "membership_id", None) not in grouped
+            if getattr(package, "membership_id", None) not in listed
+            and not getattr(package, "optional", 0)
             and BootstrapManifest.technic_can_install(package)
         ]
     else:

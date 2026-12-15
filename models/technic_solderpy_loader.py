@@ -8,6 +8,7 @@ import shutil
 import tempfile
 from urllib.parse import quote
 
+from .advanced_optional import ADVANCED_MODE, AdvancedOptional
 from .database import Database
 from .bootstrap_manifest import BootstrapManifest
 from .distribution import DistributionExport
@@ -133,9 +134,13 @@ class TechnicSolderPyLoader:
         DistributionExport.repository_base(repository_url)
         local_manifest = None
         if manifest_delivery == "bundled":
+            # Preview the same choices we commit only after the archive succeeds.
+            choices = (AdvancedOptional.listed_ids(build.id)
+                       if getattr(modpack, "optional_mode", 0) == ADVANCED_MODE else ())
             manifest = BootstrapManifest.for_build(
                 modpack, build, repository_url, target="client", platform="technic",
                 technic_native=delivery_mode == cls.TECHNIC_DELIVERY,
+                technic_choices=choices,
             )
             local_manifest = BootstrapManifest.local_bytes(manifest)
         config = PlatformPackExport.solderpy_loader_config(
@@ -229,6 +234,7 @@ class TechnicSolderPyLoader:
                        WHERE builds.id = %s""",
                     (build.id,),
                 )
+                AdvancedOptional.normalize_loader_choices(cursor, build_id=build.id)
                 conn.commit()
             except Exception:
                 conn.rollback()

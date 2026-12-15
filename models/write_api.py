@@ -3,7 +3,7 @@
 from mysql.connector import IntegrityError, errorcode
 
 from .compatibility import minecraft_version_storage, version_is_compatible
-from .advanced_optional import AdvancedOptional
+from .advanced_optional import ADVANCED_MODE, REQUIRED, AdvancedOptional
 from .build import Build
 from .database import Database, transaction as _transaction
 from .mod import Mod
@@ -262,6 +262,8 @@ class WriteApiStore:
         try:
             with _transaction() as cur:
                 cls._update(cur, "modpacks", modpack["id"], values)
+                if values.get("optional_mode") == ADVANCED_MODE:
+                    AdvancedOptional.normalize_loader_choices(cur, modpack_id=modpack["id"])
                 if (remove_unlisted_mod_files is not None or
                         always_hash_files is not None):
                     ModpackBootstrapSettings.apply(
@@ -529,6 +531,8 @@ class WriteApiStore:
                     membership["id"],
                 ),
             )
+            if optional is not None and int(optional) == REQUIRED:
+                AdvancedOptional.normalize_loader_choices(cur, build_id=build["id"])
             if not resolve_dependencies:
                 return []
             return Modversion._add_required_dependencies(

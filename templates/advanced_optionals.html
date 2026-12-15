@@ -15,6 +15,8 @@
 
     {%if not modpack.optional_mode%}
     <div class="alert alert-info">This modpack currently uses the basic Required/Optional workflow. Enable advanced mode to create named downloader choices.</div>
+    {%elif technic_solderpy_loader%}
+    <p class="text-muted">SolderPy Modpack Loader handles every mod listed here. Remove a mod from this list on the build page to make it required. Assign a group to allow Excluded.</p>
     {%endif%}
 
     <div class="table-responsive">
@@ -27,41 +29,38 @@
                     <th>Technic/basic</th>
                     <th>Default</th>
                     <th>Order</th>
-                    <th>Action</th>
                 </tr>
             </thead>
             <tbody>
                 {%for combo in buildlist%}
                 {%set configured = optional_items.get(combo.id)%}
-                <tr>
+                <tr id="choice_{{combo.id}}">
                         <td>
-                            <form id="optional_choice_{{combo.id}}" method="post" action="{{url_for('asite.advanced_optionals', build_id=packbuild.id)}}">
+                            <form id="optional_choice_{{combo.id}}" method="post" action="{{url_for('asite.advanced_optionals', build_id=packbuild.id)}}#choice_{{combo.id}}">
+                                <input type="hidden" name="save_optional_choice" value="1">
                                 <input type="hidden" name="build_modversion_id" value="{{combo.id}}">
                             </form>
                             {{combo.pretty_name}} <span class="text-muted">({{combo.name}})</span>
                         </td>
                         <td>{{combo.version}}</td>
                         <td>
-                            <select class="form-select form-select-sm" name="group_id" form="optional_choice_{{combo.id}}" {%if not modpack.optional_mode%}disabled{%endif%}>
+                            <select class="form-select form-select-sm" name="group_id" form="optional_choice_{{combo.id}}" aria-label="Group for {{combo.pretty_name}}" onchange="this.form.requestSubmit()" {%if not modpack.optional_mode%}disabled{%endif%}>
                                 <option value="">No advanced group</option>
                                 {%for group in groups%}<option value="{{group.id}}" {%if configured and configured.group_id == group.id%}selected{%endif%}>{{group.name}}</option>{%endfor%}
                             </select>
                         </td>
                         <td>
-                            <select class="form-select form-select-sm" name="optional_state" form="optional_choice_{{combo.id}}" {%if not modpack.optional_mode%}disabled{%endif%}>
-                                <option value="0" {%if combo.optional == 0%}selected{%endif%}>Required</option>
-                                <option value="1" {%if combo.optional == 1%}selected{%endif%}>Optional</option>
-                                <option value="2" {%if combo.optional == 2%}selected{%endif%}>Excluded</option>
+                            <select class="form-select form-select-sm" name="optional_state" form="optional_choice_{{combo.id}}" aria-label="Technic state for {{combo.pretty_name}}" onchange="this.form.requestSubmit()" {%if not modpack.optional_mode%}disabled{%endif%}>
+                                {%if not technic_solderpy_loader%}<option value="0" {%if combo.optional == 0%}selected{%endif%}>Required</option>{%endif%}
+                                <option value="1" {%if combo.optional == 1 or (technic_solderpy_loader and combo.optional == 0)%}selected{%endif%}>Optional</option>
+                                <option value="2" {%if combo.optional == 2%}selected{%endif%} {%if not configured%}disabled{%endif%}>Excluded</option>
                             </select>
                         </td>
-                        <td class="text-center"><input class="form-check-input" type="checkbox" name="selected_by_default" value="1" form="optional_choice_{{combo.id}}" {%if configured and configured.selected_by_default%}checked{%endif%} {%if not modpack.optional_mode%}disabled{%endif%}></td>
-                        <td><input class="form-control form-control-sm" type="number" name="sort_order" value="{{configured.sort_order if configured else 0}}" form="optional_choice_{{combo.id}}" {%if not modpack.optional_mode%}disabled{%endif%}></td>
-                        <td>
-                            <button class="btn btn-sm btn-primary" type="submit" name="save_optional_choice" value="1" form="optional_choice_{{combo.id}}" {%if not modpack.optional_mode%}disabled{%endif%}>Save</button>
-                        </td>
+                        <td class="text-center"><input class="form-check-input" type="checkbox" name="selected_by_default" value="1" form="optional_choice_{{combo.id}}" aria-label="Select {{combo.pretty_name}} by default" onchange="this.form.requestSubmit()" {%if configured and configured.selected_by_default%}checked{%endif%} {%if not modpack.optional_mode or not configured%}disabled{%endif%}></td>
+                        <td><input class="form-control form-control-sm" type="number" name="sort_order" value="{{configured.sort_order if configured else 0}}" form="optional_choice_{{combo.id}}" aria-label="Order for {{combo.pretty_name}}" onchange="this.form.requestSubmit()" {%if not modpack.optional_mode or not configured%}disabled{%endif%}></td>
                 </tr>
                 {%else%}
-                <tr><td colspan="7">{%if modpack.optional_mode%}No mods are listed for advanced optionals. Select them on the build page first.{%else%}This build has no legacy optional mods.{%endif%}</td></tr>
+                <tr><td colspan="6">{%if modpack.optional_mode%}No mods are listed for advanced optionals. Select them on the build page first.{%else%}This build has no legacy optional mods.{%endif%}</td></tr>
                 {%endfor%}
             </tbody>
         </table>
@@ -80,7 +79,7 @@
     </div>
     {%endfor%}
 
-    <div class="border rounded p-3 mt-4">
+    <div class="border rounded p-3 mt-4" id="technic-delivery">
         <h3 class="h5">Technic launcher delivery</h3>
         <p class="text-muted">Choose whether Technic's Solder API or SolderPy Modpack Loader installs the required files. SolderPy Modpack Loader always handles advanced optional content before mod discovery.</p>
         {%if distribution_settings.solderpy_loader_enabled%}
@@ -108,10 +107,14 @@
         {%if solderpy_loader_error%}<div class="alert alert-warning">{{solderpy_loader_error}}</div>{%endif%}
         {%endif%}
         {%if (technic_solderpy_loader and not configure_solderpy_loader) or solderpy_loader_releases%}
-        <form method="post" action="{{url_for('asite.advanced_optionals', build_id=packbuild.id)}}" class="mb-2">
+        <form method="post" action="{{url_for('asite.advanced_optionals', build_id=packbuild.id)}}#technic-delivery" class="mb-2"
+              {%if technic_solderpy_loader%}onchange="this.requestSubmit(this.elements.enable_technic_solderpy_loader)"{%endif%}>
             {%if solderpy_loader_releases%}
             <label class="form-label" for="solderpy_loader_version">Loader version ({{'Thorfusion Maven' if loader_source == 'maven' else 'Modrinth'}})</label>
             <select class="form-select mb-2" id="solderpy_loader_version" name="solderpy_loader_version" required>
+                {%if technic_solderpy_loader and technic_solderpy_loader.version_id not in solderpy_loader_releases|map(attribute='selector')%}
+                <option value="" selected disabled>Select a Loader version</option>
+                {%endif%}
                 {%for release in solderpy_loader_releases%}
                 <option value="{{release.selector}}"{%if technic_solderpy_loader and technic_solderpy_loader.version_id == release.selector%} selected{%endif%}{%if release.requires_local_manifest%} data-file-only{%endif%}>{{release.version}}{%if release.requires_local_manifest%} (file-only){%endif%}</option>
                 {%endfor%}
@@ -139,7 +142,7 @@
                 syncManifestDelivery();
             </script>
             {%endif%}
-            <div class="form-text mb-2">Save delivery again after editing a build to refresh an included manifest.</div>
+            <div class="form-text mb-2">After editing a build, rebuild the bootstrap ZIP to refresh an included manifest.</div>
             <label class="form-label" for="technic_delivery_mode">Required file delivery</label>
             <select class="form-select mb-2" id="technic_delivery_mode" name="technic_delivery_mode">
                 <option value="TECHNIC" {%if technic_solderpy_loader.delivery_mode == 'TECHNIC'%}selected{%endif%}>Technic Solder API — required files through Technic</option>
@@ -147,8 +150,8 @@
             </select>
             <div class="form-text mb-2">Technic mode keeps required packages in the normal Technic manifest. The Loader handles mods without a raw JAR checksum using their Solder ZIP. Loader mode leaves only the modloader and bootstrap there. Optional and excluded packages use SolderPy Modpack Loader in both modes.</div>
             {%if not technic_solderpy_loader%}<div class="alert alert-info py-2">Enabling this delivery disables the modpack's legacy Technic optional shadow build.</div>{%endif%}
-            <button class="btn btn-primary" type="submit" name="enable_technic_solderpy_loader" value="1">{{'Save delivery' if technic_solderpy_loader else 'Enable for Technic'}}</button>
-            {%if technic_solderpy_loader%}<button class="btn btn-danger" type="submit" name="disable_technic_solderpy_loader" value="1">Disable for Technic</button>{%endif%}
+            <button class="btn btn-primary" type="submit" name="enable_technic_solderpy_loader" value="1">{{'Rebuild bootstrap ZIP' if technic_solderpy_loader else 'Enable for Technic'}}</button>
+            {%if technic_solderpy_loader%}<button class="btn btn-danger" type="submit" name="disable_technic_solderpy_loader" value="1" formnovalidate>Disable for Technic</button>{%endif%}
         </form>
         {%endif%}
         {%if not distribution_settings.solderpy_loader_enabled and not technic_solderpy_loader%}
@@ -162,11 +165,11 @@
 {%block aside%}
 <h3 class="h5">Optional mode</h3>
 <form method="post" action="{{url_for('asite.advanced_optionals', build_id=packbuild.id)}}" class="mb-4">
-    <select class="form-select mb-2" name="optional_mode">
+    <input type="hidden" name="set_optional_mode" value="1">
+    <select class="form-select mb-2" name="optional_mode" aria-label="Optional mode" onchange="this.form.requestSubmit()">
         <option value="0" {%if not modpack.optional_mode%}selected{%endif%}>Basic</option>
         <option value="1" {%if modpack.optional_mode%}selected{%endif%}>Advanced</option>
     </select>
-    <button class="btn btn-primary" type="submit" name="set_optional_mode" value="1">Save mode</button>
 </form>
 
 <h3 class="h5">Add group</h3>

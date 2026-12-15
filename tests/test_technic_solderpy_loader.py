@@ -245,6 +245,10 @@ class TechnicSolderPyLoaderTests(unittest.TestCase):
         self.assertEqual(insert[1][3], "TECHNIC")
         self.assertEqual(loader_config["target"], "client")
         self.assertEqual(loader_config["platform"], "technic")
+        self.assertTrue(any(
+            "SET membership.optional" in sql and params[3] == 7
+            for sql, params in statements
+        ))
         self.assertTrue(
             any(
                 "SET modpacks.enable_optionals = 0" in args[0]
@@ -281,11 +285,13 @@ class TechnicSolderPyLoaderTests(unittest.TestCase):
     def test_configure_bundles_client_manifest_with_requested_technic_ownership(self):
         selected, loader, relauncher = selected_downloader()
         build = SimpleNamespace(id=7, version="1.0", private=0, is_published=1)
-        pack = SimpleNamespace(id=3, slug="example-pack", hidden=0, private=0)
+        pack = SimpleNamespace(id=3, slug="example-pack", hidden=0, private=0, optional_mode=1)
         for mode in ("TECHNIC", "LOADER"):
             with (
                 self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory,
                 patch("models.technic_solderpy_loader.Database.get_connection"),
+                patch("models.technic_solderpy_loader.AdvancedOptional.listed_ids",
+                      return_value={41, 42}) as listed,
                 patch.object(TechnicSolderPyLoader, "get"),
                 patch("models.technic_solderpy_loader.BootstrapManifest.for_build",
                       return_value={"target": "client"}) as assemble,
@@ -298,6 +304,8 @@ class TechnicSolderPyLoaderTests(unittest.TestCase):
                     http=FakeHTTP((loader, relauncher)),
                 )
                 self.assertEqual(assemble.call_args.kwargs["technic_native"], mode == "TECHNIC")
+                listed.assert_called_once_with(build.id)
+                self.assertEqual(assemble.call_args.kwargs["technic_choices"], {41, 42})
                 with zipfile.ZipFile(next(Path(directory).rglob("*.zip"))) as archive:
                     config = json.loads(archive.read("config/solderpy-loader.json"))
                     self.assertNotIn("api", config)

@@ -55,6 +55,65 @@ class AdvancedOptional:
     """Manage named downloader choices for a build."""
 
     @staticmethod
+    def normalize_loader_choices(cursor, *, build_id=None, modpack_id=None):
+        """Keep every listed choice out of Technic's required downloads."""
+        cursor.execute(
+            """UPDATE build_modversion AS membership
+               INNER JOIN build_optional_group_items AS choice
+                   ON choice.build_modversion_id = membership.id
+               INNER JOIN technic_solderpy_loader_builds AS loader
+                   ON loader.build_id = membership.build_id
+               INNER JOIN builds ON builds.id = membership.build_id
+               INNER JOIN modpacks ON modpacks.id = builds.modpack_id
+               SET membership.optional = %s
+               WHERE membership.optional = %s AND modpacks.optional_mode = %s
+                 AND (%s IS NULL OR membership.build_id = %s)
+                 AND (%s IS NULL OR builds.modpack_id = %s)""",
+            (OPTIONAL, REQUIRED, ADVANCED_MODE, build_id, build_id, modpack_id, modpack_id),
+        )
+
+    @staticmethod
+    def listed_ids(build_id):
+        """Include work-list entries that have no named group yet."""
+        conn = Database.get_connection()
+        if conn is None:
+            raise AdvancedOptionalError("Could not connect to the database.")
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """SELECT membership.id FROM build_modversion AS membership
+                   INNER JOIN build_optional_group_items AS choice
+                       ON choice.build_modversion_id = membership.id
+                   WHERE membership.build_id = %s""",
+                (build_id,),
+            )
+            return {row[0] for row in cursor.fetchall()}
+        finally:
+            cursor.close()
+            conn.close()
+
+    @staticmethod
+    def _membership(cursor, build_id, membership_id):
+        cursor.execute(
+            """SELECT membership.optional, mods.modtype, choice.group_id,
+                      loader.build_id IS NOT NULL AS loader_configured
+               FROM build_modversion AS membership
+               INNER JOIN modversions ON modversions.id = membership.modversion_id
+               INNER JOIN mods ON mods.id = modversions.mod_id
+               LEFT JOIN build_optional_group_items AS choice
+                   ON choice.build_modversion_id = membership.id
+               LEFT JOIN technic_solderpy_loader_builds AS loader
+                   ON loader.build_id = membership.build_id
+               WHERE membership.id = %s AND membership.build_id = %s
+               FOR UPDATE""",
+            (membership_id, build_id),
+        )
+        membership = cursor.fetchone()
+        if membership is None:
+            raise AdvancedOptionalError("The build mod no longer exists.")
+        return membership
+
+    @staticmethod
     def _integer(value, label):
         try:
             return int(value)
@@ -123,6 +182,8 @@ class AdvancedOptional:
             )
             if cursor.rowcount != 1:
                 raise AdvancedOptionalError("The modpack no longer exists.")
+            if mode == ADVANCED_MODE:
+                cls.normalize_loader_choices(cursor, modpack_id=modpack_id)
             conn.commit()
         except AdvancedOptionalError:
             conn.rollback()
@@ -253,42 +314,17 @@ class AdvancedOptional:
         if optional_state not in VALID_STATES:
             raise AdvancedOptionalError("Select a valid Technic/basic state.")
         group_id = str(group_id or "").strip()
-        if not group_id:
-            if optional_state == EXCLUDED:
-                raise AdvancedOptionalError(
-                    "Excluded entries must belong to an advanced optional group."
-                )
-            return cls.remove_membership(
-                build_id, membership_id, optional_state=optional_state
-            )
-        group_id = cls._integer(group_id, "optional group")
+        group_id = cls._integer(group_id, "optional group") if group_id else None
 
         conn = Database.get_connection()
         if conn is None:
             raise AdvancedOptionalError("Could not connect to the database.")
         cursor = conn.cursor(dictionary=True)
         try:
-            cursor.execute(
-                "SELECT id, selection_type FROM build_optional_groups "
-                "WHERE id = %s AND build_id = %s",
-                (group_id, build_id),
-            )
-            group = cursor.fetchone()
-            cursor.execute(
-                """SELECT build_modversion.id, mods.modtype
-                   FROM build_modversion
-                   INNER JOIN modversions
-                     ON modversions.id = build_modversion.modversion_id
-                   INNER JOIN mods ON mods.id = modversions.mod_id
-                   WHERE build_modversion.id = %s
-                     AND build_modversion.build_id = %s""",
-                (membership_id, build_id),
-            )
-            membership = cursor.fetchone()
-            if group is None or membership is None:
-                raise AdvancedOptionalError(
-                    "The selected group or build mod no longer exists."
-                )
+            membership = cls._membership(cursor, build_id, membership_id)
+            previous_group_id = membership["group_id"]
+            if membership["loader_configured"] and optional_state == REQUIRED:
+                optional_state = OPTIONAL
             if str(membership.get("modtype") or "").upper() in {
                 "LAUNCHER",
                 "BOOTSTRAP",
@@ -299,22 +335,31 @@ class AdvancedOptional:
                     "to an advanced optional group."
                 )
 
-            cursor.execute(
-                "SELECT group_id FROM build_optional_group_items "
-                "WHERE build_modversion_id = %s",
-                (membership_id,),
-            )
-            existing_item = cursor.fetchone()
-            previous_group_id = (
-                existing_item["group_id"] if existing_item else None
-            )
-            selected = bool(selected_by_default)
-            if int(group["selection_type"]) == SINGLE and selected:
+            if group_id is None:
+                # Removing a group leaves the mod listed. Excluded needs a group.
+                if optional_state == EXCLUDED:
+                    if previous_group_id is None:
+                        raise AdvancedOptionalError(
+                            "Excluded entries must belong to an advanced optional group."
+                        )
+                    optional_state = OPTIONAL
+                selected_by_default = False
+                sort_order = 0
+            else:
                 cursor.execute(
-                    "UPDATE build_optional_group_items "
-                    "SET selected_by_default = 0 WHERE group_id = %s",
-                    (group_id,),
+                    "SELECT selection_type FROM build_optional_groups "
+                    "WHERE id = %s AND build_id = %s",
+                    (group_id, build_id),
                 )
+                group = cursor.fetchone()
+                if group is None:
+                    raise AdvancedOptionalError("The optional group no longer exists.")
+                if int(group["selection_type"]) == SINGLE and selected_by_default:
+                    cursor.execute(
+                        "UPDATE build_optional_group_items "
+                        "SET selected_by_default = 0 WHERE group_id = %s",
+                        (group_id,),
+                    )
 
             cursor.execute(
                 """INSERT INTO build_optional_group_items
@@ -324,7 +369,7 @@ class AdvancedOptional:
                        group_id = VALUES(group_id),
                        selected_by_default = VALUES(selected_by_default),
                        sort_order = VALUES(sort_order)""",
-                (group_id, membership_id, 1 if selected else 0, sort_order),
+                (group_id, membership_id, 1 if selected_by_default else 0, sort_order),
             )
             cursor.execute(
                 "UPDATE build_modversion SET optional = %s "
@@ -343,59 +388,8 @@ class AdvancedOptional:
             conn.close()
 
     @classmethod
-    def remove_membership(cls, build_id, build_modversion_id, optional_state=REQUIRED):
-        build_id = cls._integer(build_id, "build")
-        membership_id = cls._integer(build_modversion_id, "build mod")
-        optional_state = cls._integer(optional_state, "Technic/basic state")
-        if optional_state not in {REQUIRED, OPTIONAL}:
-            raise AdvancedOptionalError(
-                "An ungrouped build mod must be required or optional."
-            )
-        conn = Database.get_connection()
-        if conn is None:
-            raise AdvancedOptionalError("Could not connect to the database.")
-        cursor = conn.cursor(dictionary=True)
-        try:
-            cursor.execute(
-                "SELECT group_id FROM build_optional_group_items "
-                "WHERE build_modversion_id = %s",
-                (membership_id,),
-            )
-            item = cursor.fetchone()
-            cursor.execute(
-                """INSERT INTO build_optional_group_items
-                   (group_id, build_modversion_id,
-                    selected_by_default, sort_order)
-                   VALUES (NULL, %s, 0, 0)
-                   ON DUPLICATE KEY UPDATE
-                       group_id = NULL,
-                       selected_by_default = 0,
-                       sort_order = 0""",
-                (membership_id,),
-            )
-            cursor.execute(
-                "UPDATE build_modversion SET optional = %s "
-                "WHERE id = %s AND build_id = %s",
-                (optional_state, membership_id, build_id),
-            )
-            if cursor.rowcount != 1:
-                raise AdvancedOptionalError("The build mod no longer exists.")
-            cls.normalize_group(cursor, item["group_id"] if item else None)
-            conn.commit()
-        except AdvancedOptionalError:
-            conn.rollback()
-            raise
-        finally:
-            cursor.close()
-            conn.close()
-
-    @classmethod
     def set_listing(cls, build_id, build_modversion_id, listed):
-        """Add or remove a build mod from the advanced-optionals work list.
-
-        An ungrouped row in build_optional_group_items is the work-list marker,
-        keeping this concern independent from the Technic/basic optional state.
-        """
+        """A row without a group marks a mod as listed in Advanced optionals."""
         build_id = cls._integer(build_id, "build")
         membership_id = cls._integer(build_modversion_id, "build mod")
         listed = str(listed or "").strip().lower() in {
@@ -409,25 +403,7 @@ class AdvancedOptional:
             raise AdvancedOptionalError("Could not connect to the database.")
         cursor = conn.cursor(dictionary=True)
         try:
-            cursor.execute(
-                """SELECT build_modversion.id,
-                          build_modversion.optional,
-                          build_optional_group_items.group_id,
-                          mods.modtype
-                   FROM build_modversion
-                   INNER JOIN modversions
-                     ON modversions.id = build_modversion.modversion_id
-                   INNER JOIN mods ON mods.id = modversions.mod_id
-                   LEFT JOIN build_optional_group_items
-                     ON build_optional_group_items.build_modversion_id =
-                        build_modversion.id
-                   WHERE build_modversion.id = %s
-                     AND build_modversion.build_id = %s""",
-                (membership_id, build_id),
-            )
-            membership = cursor.fetchone()
-            if membership is None:
-                raise AdvancedOptionalError("The build mod no longer exists.")
+            membership = cls._membership(cursor, build_id, membership_id)
             if listed and str(membership.get("modtype") or "").upper() in {
                 "LAUNCHER",
                 "BOOTSTRAP",
@@ -446,13 +422,18 @@ class AdvancedOptional:
                        VALUES (NULL, %s, 0, 0)""",
                     (membership_id,),
                 )
+                if membership["loader_configured"] and membership["optional"] == REQUIRED:
+                    cursor.execute(
+                        "UPDATE build_modversion SET optional = %s WHERE id = %s",
+                        (OPTIONAL, membership_id),
+                    )
             else:
                 cursor.execute(
                     "DELETE FROM build_optional_group_items "
                     "WHERE build_modversion_id = %s",
                     (membership_id,),
                 )
-                if membership.get("group_id") is not None:
+                if membership["group_id"] is not None or membership["loader_configured"]:
                     cursor.execute(
                         "UPDATE build_modversion SET optional = %s WHERE id = %s",
                         (REQUIRED, membership_id),

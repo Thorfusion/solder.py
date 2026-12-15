@@ -277,6 +277,12 @@ exact-one FileDirector group labels. An exact-one group always retains one
 default choice. An excluded entry must belong to a group so it cannot silently
 become unreachable.
 
+Each change saves automatically. With SolderPy Modpack Loader configured for
+Technic, listing a required mod makes it optional. Technic skips the download
+so the Loader can offer the player a choice. Uncheck the mod in the build
+editor to make it required again.
+If the manifest is bundled, click **Rebuild bootstrap ZIP** after your edits.
+
 FileDirector and MCIL consume these advanced groups. Packwiz and the native
 Modrinth index retain their basic optional model; an MRPack using FileDirector
 or MCIL can still carry grouped fallback packages through that downloader.

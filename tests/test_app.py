@@ -2443,6 +2443,28 @@ class ApplicationSmokeTests(unittest.TestCase):
         self.assertIn(b'value="maven:latest"', page.data)
         self.assertIn(b'name="enable_technic_solderpy_loader"', page.data)
 
+    def test_advanced_choice_controls_save_on_change_and_follow_loader_configuration(self):
+        from flask import render_template
+
+        with self.client.application.test_request_context("/modpackbuild/7/optionals"):
+            for loader in (None, SimpleNamespace(version_id="test", version="1.0")):
+                page = render_template(
+                    "advanced_optionals.html", packbuild=SimpleNamespace(id=7),
+                    modpack=SimpleNamespace(optional_mode=1), distribution_settings={},
+                    technic_solderpy_loader=loader, groups=[],
+                    buildlist=[dict(id=41, optional=0), dict(id=42, optional=2)],
+                    optional_items={42: SimpleNamespace(group_id=1, selected_by_default=True, sort_order=5)},
+                )
+                self.assertEqual(page.count('onchange="this.form.requestSubmit()"'), 9)
+                self.assertEqual(page.count('type="hidden" name="save_optional_choice"'), 2)
+                self.assertIn('type="hidden" name="set_optional_mode"', page)
+                self.assertNotIn(">Save", page)
+                self.assertEqual(">Required</option>" in page, loader is None)
+                self.assertIn('value="2" selected', page)
+                if loader:
+                    self.assertIn('value="1" selected>Optional</option>', page)
+                    self.assertIn('this.requestSubmit(this.elements.enable_technic_solderpy_loader)', page)
+
     def test_advanced_optional_page_lists_only_selected_build_mods(self):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"

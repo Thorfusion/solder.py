@@ -503,12 +503,12 @@ class ApiTests(unittest.TestCase):
             extended=False,
         )
 
-    @patch.object(AdvancedOptional, "get_active_groups")
+    @patch.object(AdvancedOptional, "listed_ids", return_value={41, 43})
     @patch.object(api_module.TechnicSolderPyLoader, "get_active")
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
-    def test_technic_delivery_keeps_only_ungrouped_required_packages(
-        self, _get_key, get_modpack, get_loader, get_groups
+    def test_technic_delivery_keeps_only_unlisted_required_packages(
+        self, _get_key, get_modpack, get_loader, listed_ids
     ):
         grouped = SimpleNamespace(
             id=9,
@@ -522,9 +522,7 @@ class ApiTests(unittest.TestCase):
             jarmd5="c" * 32,
             optional=0,
         )
-        get_groups.return_value = [
-            SimpleNamespace(items=[SimpleNamespace(build_modversion_id=41)])
-        ]
+        ungrouped = SimpleNamespace(**{**vars(grouped), "membership_id": 43, "modname": "listed"})
         required = SimpleNamespace(
             membership_id=42,
             optional=0,
@@ -555,7 +553,7 @@ class ApiTests(unittest.TestCase):
             forge="10.13.4.1614",
             modloader="FORGE",
         )
-        build.get_modversions_api.return_value = [grouped, required, modloader]
+        build.get_modversions_api.return_value = [grouped, ungrouped, required, modloader]
         modpack = Mock(optional_mode=1)
         modpack.get_build_api.return_value = build
         get_modpack.return_value = modpack
@@ -583,7 +581,7 @@ class ApiTests(unittest.TestCase):
             [entry["name"] for entry in response.get_json()["mods"]],
             ["ordinary", "modpack", "solderpy-loader-bootstrap"],
         )
-        get_groups.assert_called_once_with(build.id)
+        listed_ids.assert_called_once_with(build.id)
 
     @patch.object(AdvancedOptional, "get_active_groups", return_value=[])
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")

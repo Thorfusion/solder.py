@@ -150,13 +150,17 @@ API key or other credential.
 In Basic mode, the **Optional** checkbox in the build editor directly controls
 the legacy Technic optional state. In Advanced mode, select **List the mod in
 advanced optional page** while adding a mod, or use the same checkbox in the
-build table. This work-list flag is separate from the normal build optional
-state. The **Advanced optionals** page stores named groups
-while retaining one Technic/basic state per configured entry:
+build table. Changes to the mode, group, Technic state, default and order
+save automatically. Each entry has one Technic/basic state.
 `0` is required, `1` is optional, and `2` is excluded. State `2` is never
 returned to Technic, Packwiz, or the native MRPack file list. It remains
 available to SolderPy Modpack Loader, FileDirector, or MCIL only when
 assigned to an active group.
+
+With SolderPy Modpack Loader configured for Technic, every listed mod is
+**Optional** or **Excluded**, including mods listed before setup. Removing
+an excluded mod from a group makes it optional. Uncheck it on the build
+page to make it required again.
 
 SolderPy Modpack Loader obtains all optional definitions and defaults from its
 local manifest or the bootstrap API and presents them before mod discovery.
@@ -183,13 +187,13 @@ of client credentials.
 Select a compatible Modrinth version (the default)
 or choose **Thorfusion Maven** and click **Show versions**. Pick a specific
 release to keep it pinned, or **Latest release** to resolve it each time you
-save delivery. solder.py verifies both its JAR and required Relauncher JAR, then
+rebuild the bootstrap ZIP. solder.py verifies both its JAR and required Relauncher JAR, then
 writes one internal Solder ZIP containing both JARs and
 `config/solderpy-loader.json`. This is a virtual API entry, not a mod in the
 management library. **Web hosted (API)** is the default and follows edits to
 the configured build. **Include in Technic bootstrap ZIP** freezes the client
-manifest in that ZIP. After editing the build, save the Technic configuration
-again to regenerate the snapshot.
+manifest in that ZIP. After editing the build, click **Rebuild bootstrap ZIP**
+to refresh the snapshot.
 
 Choose **Technic Solder API** when configuring the build to let Technic install
 the ungrouped state `0` required packages, its `LAUNCHER` package such as the

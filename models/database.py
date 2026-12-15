@@ -1375,6 +1375,8 @@ class Database:
     @staticmethod
     def repair_schema() -> bool:
         """Repair an existing database against the current schema, without version steps."""
+        from .advanced_optional import AdvancedOptional
+
         if DISABLE_is_setup:
             return True
 
@@ -1391,6 +1393,7 @@ class Database:
             Database.allow_ungrouped_advanced_optionals(cur)
 
             Database.repair_columns(cur, Database.CURRENT_COLUMN_REPAIRS)
+            AdvancedOptional.normalize_loader_choices(cur)
 
             # Existing installations can already have this table with an
             # older shape. Seed built-in rows only after its additive column

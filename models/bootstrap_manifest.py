@@ -1,5 +1,6 @@
 """Stable read model for a dedicated Solder API bootstrap client."""
 
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -49,6 +50,7 @@ class BootstrapManifest:
         expected_packages=None,
         expected_groups=None,
         technic_native=None,
+        technic_choices=(),
     ):
         """Load the complete stored manifest for API responses and local exports.
 
@@ -56,7 +58,7 @@ class BootstrapManifest:
         that list retain the existing platform ownership inference. Neither
         path contacts upstream providers or writes to the database.
         """
-        from .advanced_optional import AdvancedOptional
+        from .advanced_optional import OPTIONAL, REQUIRED, AdvancedOptional
         from .mod_dependency import ModDependency
         from .platform_export_override import PlatformExportOverride
         from .technic_solderpy_loader import TechnicSolderPyLoader
@@ -69,6 +71,16 @@ class BootstrapManifest:
             include_download_sources=True,
         )
         groups = AdvancedOptional.get_active_groups(build.id)
+        if technic_choices:
+            for package in packages:
+                if package.membership_id in technic_choices and package.optional == REQUIRED:
+                    package.optional = OPTIONAL
+            for group in groups:
+                group.items = [
+                    replace(item, optional_state=OPTIONAL)
+                    if item.optional_state == REQUIRED else item
+                    for item in group.items
+                ]
         if expected_packages is not None:
             cls._verify_export_snapshot(packages, groups, expected_packages, expected_groups, target)
         grouped_memberships = {

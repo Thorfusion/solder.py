@@ -2734,6 +2734,7 @@ def exercise_synthetic_user_login(
             raise AssertionError("The MCInstance metadata did not identify the pack")
 
     exercise_export_archives(opener, base_url, database_container)
+    exercise_advanced_choices(opener, base_url, database_container, form_data)
 
     duplicate_request = urllib.request.Request(
         f"{base_url}/newmod",
@@ -2761,6 +2762,62 @@ def exercise_synthetic_user_login(
             ) from error
     else:
         raise AssertionError("Duplicate mod submission unexpectedly succeeded")
+
+
+def exercise_advanced_choices(opener, base_url, database_container, form_data):
+    """Exercise the same individual form changes as the advanced optionals page."""
+    build = "/modpackbuild/20"
+    choices = build + "/optionals"
+
+    def change(path, **fields):
+        try:
+            opener.open(base_url + path, data=form_data(fields), timeout=5)
+        except urllib.error.HTTPError as error:
+            if error.code != 302 or error.headers.get("Location") != path:
+                raise
+        else:
+            raise AssertionError("An optional change did not redirect back to the editor")
+
+    mysql(database_container, """
+        UPDATE technic_solderpy_loader_builds SET delivery_mode = 'TECHNIC' WHERE build_id = 20;
+        INSERT INTO build_optional_group_items (build_modversion_id) VALUES (20);
+        INSERT INTO build_optional_groups (id, build_id, name) VALUES (101, 20, 'Graphics');
+    """)
+    change(choices, set_optional_mode=1, optional_mode=1)
+    state = "SELECT optional FROM build_modversion WHERE id = 20"
+    if mysql(database_container, state) != "1":
+        raise AssertionError("Enabling advanced mode left a listed mod required")
+    with opener.open(base_url + choices, timeout=5) as page:
+        html = page.read()
+        if b">Required</option>" in html or b">Save</button>" in html:
+            raise AssertionError("Loader choices still allow Required or require manual saving")
+    row = dict(save_optional_choice=1, build_modversion_id=20)
+    change(choices, **row, group_id=101, optional_state=0, selected_by_default=1, sort_order=3)
+    saved = mysql(database_container, """
+        SELECT optional, selected_by_default, sort_order FROM build_modversion
+        INNER JOIN build_optional_group_items ON build_modversion_id = build_modversion.id
+        WHERE build_modversion.id = 20
+    """)
+    if saved != "1\t1\t3":
+        raise AssertionError(f"Unexpected saved Loader choice: {saved}")
+    change(choices, **row, group_id=101, optional_state=2)
+    if mysql(database_container, state) != "2":
+        raise AssertionError("Excluded was not preserved for a grouped mod")
+    change(choices, **row, group_id="", optional_state=2)
+    change(build, optional_submit=1, optional_modid=20, optional_check=0)
+    if mysql(database_container, state) != "0":
+        raise AssertionError("Unlisting did not restore the required mod")
+    change(build, optional_submit=1, optional_modid=20, optional_check=1)
+    if mysql(database_container, state) != "1":
+        raise AssertionError("Newly listed mods must be optional before joining a group")
+    url = f"{base_url}/api/modpack/ci-hidden-pack/1.0"
+    native = request_json(url + "?target=client")
+    if any(mod["name"] == "ci-example-mod" for mod in native["mods"]):
+        raise AssertionError("Technic would download a Loader choice")
+    manifest = request_json(url + "/bootstrap?platform=technic")
+    item = next(p for p in manifest["packages"] if p["membership_id"] == 20)
+    if item["install_owner"] != "loader" or item["selection"]["state"] != 1:
+        raise AssertionError("An ungrouped choice was not delegated to the Loader")
 
 
 def exercise_export_archives(opener, base_url, database_container):

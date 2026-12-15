@@ -9,6 +9,7 @@ from tests.environment import configure_test_environment
 configure_test_environment()
 
 from models.bootstrap_manifest import BootstrapManifest, BootstrapManifestError
+from models.advanced_optional import AdvancedOptionalItem
 from tests.test_bootstrap_manifest import build, group, modpack, package
 
 
@@ -102,6 +103,24 @@ class BootstrapBuildTests(unittest.TestCase):
 
         self.assertEqual(manifest["packages"][0]["install_owner"], "loader")
         self.assertEqual(manifest["selection_policy"]["required_memberships"], [11])
+
+    def test_first_technic_zip_uses_optional_state_before_configuration_is_committed(self):
+        choices = group(1, 11)
+        choices.items = [
+            AdvancedOptionalItem(1, 1, 11, True, 0, 0),
+            AdvancedOptionalItem(2, 1, 12, False, 1, 2),
+        ]
+        self.groups.return_value = [choices]
+        manifest = self.render(
+            [package(1, 11, "grouped"), package(2, 12, "excluded", 2),
+             package(3, 13, "listed"), package(4, 14, "required")],
+            platform="technic", technic_native=True, technic_choices={11, 12, 13},
+        )
+        self.assertEqual([p["selection"]["state"] for p in manifest["packages"]], [1, 2, 1, 0])
+        self.assertEqual([item["state"] for item in manifest["groups"][0]["choices"]], [1, 2])
+        self.assertEqual([p["install_owner"] for p in manifest["packages"]],
+                         ["loader", "loader", "loader", "launcher"])
+        self.assertEqual(manifest["selection_policy"]["required_memberships"], [])
 
     def test_launcher_owned_mod_needs_raw_jar_hash_for_loader_verification(self):
         native = self.native(1, 11, "unverified")
