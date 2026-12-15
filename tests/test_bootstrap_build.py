@@ -103,6 +103,12 @@ class BootstrapBuildTests(unittest.TestCase):
         self.assertEqual(manifest["packages"][0]["install_owner"], "loader")
         self.assertEqual(manifest["selection_policy"]["required_memberships"], [11])
 
+    def test_launcher_owned_mod_needs_raw_jar_hash_for_loader_verification(self):
+        native = self.native(1, 11, "unverified")
+        native.jarmd5 = None
+        with self.assertRaisesRegex(BootstrapManifestError, "raw JAR MD5"):
+            self.render([native], platform="modrinth", launcher_memberships=[11])
+
     def test_api_keeps_existing_modrinth_ownership_inference(self):
         manifest = self.render(
             [self.native(1, 11, "required"), self.native(2, 12, "optional", 1),
@@ -139,6 +145,19 @@ class BootstrapBuildTests(unittest.TestCase):
         self.groups.return_value = [options]
         manifest = self.render([selected, package(2, 12, "mod", 2)])
         self.assertEqual(len(manifest["packages"]), 2)
+
+    def test_technic_client_configuration_does_not_own_server_packages(self):
+        self.technic.return_value = SimpleNamespace(delivery_mode="TECHNIC")
+        manifest = self.render([package(1, 11, "server-mod")], platform="technic", target="server")
+        self.technic.assert_not_called()
+        self.assertEqual(manifest["packages"][0]["install_owner"], "loader")
+        self.assertEqual(manifest["selection_policy"]["required_memberships"], [11])
+
+    def test_explicit_ownership_bypasses_technic_inference(self):
+        self.technic.return_value = SimpleNamespace(delivery_mode="TECHNIC")
+        manifest = self.render([package(1, 11, "mod")], platform="technic", ownership_mode="explicit")
+        self.technic.assert_not_called()
+        self.assertEqual(manifest["selection_policy"]["default_memberships"], [11])
 
     def test_technic_native_and_loader_installs_share_the_same_directory(self):
         optional = package(1, 11, "helper", 1)

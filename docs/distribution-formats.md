@@ -181,7 +181,7 @@ manifest in that ZIP. After editing the build, save the Technic configuration
 again to regenerate the snapshot.
 
 Choose **Technic Solder API** when configuring the build to let Technic install
-the normal state `0` required packages, its `LAUNCHER` package such as the
+the ungrouped state `0` required packages, its `LAUNCHER` package such as the
 legacy `bin/modpack.jar`, and the `BOOTSTRAP` entry. SolderPy Modpack Loader uses
 the selected manifest to handle optional content and advanced groups.
 This is the smaller Loader workload and keeps most file delivery on Technic's
@@ -400,9 +400,22 @@ config/relauncher/config.cfg  (when Minimum Java Version is set)
 
 The loader configuration pins `target` to `server`, so it installs only the
 build's `SERVER` and `BOTH` packages from the chosen local manifest or bootstrap
-API and never opens the client optional-selection screen. The root JAR is the server software that is
-started normally, such as Crucible; it is not downloaded again by SolderPy
-Loader.
+API and never opens the client optional-selection screen.
+
+For automatic updates, select **Web hosted** and **Follow latest**. The
+universal loader resolves the signed `latest` manifest at each server start
+and updates managed mods, plugins, configs and other packages before discovery.
+The server executable and bootstrap JARs stay at the exported versions.
+**Include in archive** pins the pack to the exported snapshot.
+
+Keep the exported Relauncher JAR beside the loader and start the server JAR
+normally. For [Crucible dev-283](https://github.com/CrucibleMC/Crucible/releases/tag/staging-cd1de3d)
+on Java 8, run `java -jar Crucible.jar nogui` using the exported filename.
+On Java 21, use the release's `java9args.txt` with
+`java "@java9args.txt" -jar Crucible.jar nogui` and include
+[LWJGL3ify and UniMixins All](https://github.com/CrucibleMC/Crucible/commit/faf461294e67da33bd179fcc7298c2a03f5f40b1)
+as required server mods. Java 8 works without those two mods. Check the
+resolved build in the loader log and wait for the server's `Done` message.
 
 The build must contain exactly one required mod version whose type is
 `LAUNCHER (MODLOADER)` and whose side is `SERVER`. Its Solder package must have

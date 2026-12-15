@@ -72,7 +72,9 @@ class BootstrapManifest:
         )
         technic_configuration = (
             TechnicSolderPyLoader.get_active(build.id)
-            if platform == "technic" and explicit_memberships is None and technic_native is None
+            if target == "client" and platform == "technic"
+            and ownership_mode != "explicit" and explicit_memberships is None
+            and technic_native is None
             else None
         )
         if technic_native is None:
@@ -225,10 +227,11 @@ class BootstrapManifest:
                 solder_url = cls._download_url(
                     repository_url, slug, version, "jar"
                 )
+                size = getattr(package, "jarfilesize", None)
                 download = {
                     "url": solder_url,
                     "md5": jar_md5.lower(),
-                    "filesize": getattr(package, "jarfilesize", None),
+                    "filesize": size if size is not None and size >= 0 else None,
                     "format": "jar",
                     "path": f"mods/{filename}",
                 }
@@ -264,7 +267,8 @@ class BootstrapManifest:
                     "override",
                     getattr(package, "jar_url_override", None),
                 )
-                add_source(source_provider.casefold(), native_url)
+                if source_provider.strip():
+                    add_source(source_provider.strip().casefold(), native_url)
                 add_source("solder", solder_url)
                 if len(sources) > 1:
                     download["sources"] = sources
@@ -286,8 +290,10 @@ class BootstrapManifest:
         serialized_groups = []
         for group in groups or ():
             choices = []
+            filtered_default = False
             for item in group.items:
                 if item.build_modversion_id not in available_memberships:
+                    filtered_default |= bool(item.selected_by_default)
                     continue
                 state = int(item.optional_state)
                 state_name = STATE_NAMES.get(state)
@@ -295,7 +301,6 @@ class BootstrapManifest:
                     raise BootstrapManifestError(
                         "An advanced optional choice has an invalid state."
                     )
-                item_map[item.build_modversion_id] = (group, item)
                 choices.append(
                     {
                         "membership_id": item.build_modversion_id,
@@ -311,8 +316,15 @@ class BootstrapManifest:
                         "sort_order": int(item.sort_order),
                     }
                 )
+                item_map[item.build_modversion_id] = (group, choices[-1])
             if not choices:
                 continue
+            # Side filtering can remove the only default. Keep the selected
+            # choice consistent in the group, package and selection policy.
+            if group.is_single and filtered_default and not any(
+                choice["selected_by_default"] for choice in choices
+            ):
+                min(choices, key=lambda choice: choice["sort_order"])["selected_by_default"] = True
             selection_type = int(group.selection_type)
             selection_name = SELECTION_TYPES.get(selection_type)
             if selection_name is None:
@@ -394,7 +406,7 @@ class BootstrapManifest:
             group = grouped[0] if grouped else None
             group_item = grouped[1] if grouped else None
             selected_by_default = (
-                bool(group_item.selected_by_default)
+                group_item["selected_by_default"]
                 if group_item is not None
                 else state == 0
             )
@@ -432,6 +444,10 @@ class BootstrapManifest:
                 modtype,
                 native_downloads,
             )
+            if owner == "launcher" and modtype == "MOD" and download["format"] != "jar":
+                raise BootstrapManifestError(
+                    f"Launcher-owned mod {slug} requires a verified raw JAR MD5."
+                )
             if state != 2 or grouped:
                 side = getattr(package, "side", "BOTH")
                 if modtype == "PLUGIN" or (owner == "launcher" and technic_native):
@@ -507,7 +523,7 @@ class BootstrapManifest:
                         "group_key": group.name if group else None,
                         "selected_by_default": selected_by_default,
                         "sort_order": (
-                            int(group_item.sort_order) if group_item else 0
+                            group_item["sort_order"] if group_item else 0
                         ),
                     },
                     "dependencies": package_dependencies,
@@ -608,6 +624,10 @@ class BootstrapManifest:
             {
                 "name": package["name"],
                 "bootstrap_managed": package["bootstrap_managed"],
+                "dependencies": sorted(
+                    (dependency["name"], dependency["required"], dependency["present"])
+                    for dependency in package.get("dependencies", ())
+                ),
                 "state": package["selection"]["state"],
                 "group_key": package["selection"]["group_key"],
                 "selected_by_default": package["selection"][
@@ -622,6 +642,16 @@ class BootstrapManifest:
             "groups": groups,
             "packages": packages,
         }
+
+    @staticmethod
+    def _install_signature(package):
+        """Match the loader's receipt identity, ownership and repair policy."""
+        download = package["download"]
+        return (
+            package["version"], (download["md5"] or "").lower(), download["format"],
+            download.get("path"), download.get("extract_to"),
+            package["install_owner"], package.get("enforce", True),
+        )
 
     @classmethod
     def changes(cls, previous, current):
@@ -644,11 +674,7 @@ class BootstrapManifest:
         updated = []
         for package in current["packages"]:
             old = previous_packages.get(package["name"])
-            if old and (
-                old["version"] != package["version"]
-                or old["md5"] != package["md5"]
-                or old.get("enforce", True) != package.get("enforce", True)
-            ):
+            if old and cls._install_signature(old) != cls._install_signature(package):
                 updated.append({"from": old, "to": package})
         return {
             "from": previous["build"]["version"],

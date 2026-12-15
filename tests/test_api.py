@@ -503,13 +503,30 @@ class ApiTests(unittest.TestCase):
             extended=False,
         )
 
+    @patch.object(AdvancedOptional, "get_active_groups")
     @patch.object(api_module.TechnicSolderPyLoader, "get_active")
     @patch.object(api_module.Modpack, "get_by_cid_slug_api")
     @patch.object(api_module.Key, "get_key", return_value=None)
-    def test_technic_delivery_keeps_required_packages_in_normal_manifest(
-        self, _get_key, get_modpack, get_loader
+    def test_technic_delivery_keeps_only_ungrouped_required_packages(
+        self, _get_key, get_modpack, get_loader, get_groups
     ):
+        grouped = SimpleNamespace(
+            id=9,
+            mod_id=3,
+            modname="choice",
+            version="1.0",
+            md5="a" * 32,
+            filesize=100,
+            membership_id=41,
+            modtype="MOD",
+            optional=0,
+        )
+        get_groups.return_value = [
+            SimpleNamespace(items=[SimpleNamespace(build_modversion_id=41)])
+        ]
         required = SimpleNamespace(
+            membership_id=42,
+            optional=0,
             id=10,
             mod_id=4,
             modname="ordinary",
@@ -536,7 +553,7 @@ class ApiTests(unittest.TestCase):
             forge="10.13.4.1614",
             modloader="FORGE",
         )
-        build.get_modversions_api.return_value = [required, modloader]
+        build.get_modversions_api.return_value = [grouped, required, modloader]
         modpack = Mock(optional_mode=1)
         modpack.get_build_api.return_value = build
         get_modpack.return_value = modpack
@@ -564,6 +581,7 @@ class ApiTests(unittest.TestCase):
             [entry["name"] for entry in response.get_json()["mods"]],
             ["ordinary", "modpack", "solderpy-loader-bootstrap"],
         )
+        get_groups.assert_called_once_with(build.id)
 
     @patch.object(api_module.BootstrapManifest, "render")
     @patch.object(api_module.TechnicSolderPyLoader, "get_active")
