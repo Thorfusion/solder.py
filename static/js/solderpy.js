@@ -206,6 +206,12 @@ function toslug(slug, string) {
     document.getElementById(slug).value = string_to_slug(document.getElementById(string).value);
 }
 
+function updateModSlug(form) {
+    const slug = string_to_slug(form.elements.pretty_name.value);
+    const plugin = form.elements.type.value === "PLUGIN";
+    form.elements.name.value = plugin && slug && !slug.endsWith("-plugin") ? slug.slice(0, 248) + "-plugin" : slug;
+}
+
 
 // Function block used in toslug to convert string to slug
 // Thanks https://gist.github.com/codeguy/6684588?permalink_comment_id=3777802
@@ -378,8 +384,10 @@ function undisable(id) {
 function zipfile_mods(modslug, mcversion, modversion, input, verchange) {
     // selects the file
     dataSelect = document.getElementById(input)
+    const plugin = dataSelect.form.dataset.modtype === "PLUGIN";
     let datas = dataSelect.files
     let data = datas[0]
+    if (!data) return;
     let lowerName = data.name.toLowerCase();
     let isZip = lowerName.endsWith(".zip");
     let isJson = lowerName.endsWith(".json") || data.type == "application/json";
@@ -406,10 +414,8 @@ function zipfile_mods(modslug, mcversion, modversion, input, verchange) {
         if (!isJson && data.name != "modpack.jar") { // if the file is not modpack.jar or filetype json
 
             hashjarmd5("file")
-            // adds a folder "mods" inside zipfile
-            var mods = zip.folder("mods");
-            // adds the file uploaded inside mods folder with correct naming scheme
-            mods.file(modslugname + "-" + mcversionname + "-" + modversionname + ".jar", data);
+            const folder = zip.folder(plugin ? "plugins" : "mods");
+            folder.file(modslugname + "-" + mcversionname + "-" + modversionname + ".jar", data);
 
             document.getElementById("filetypejar").checked = true;
         }

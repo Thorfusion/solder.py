@@ -3,13 +3,14 @@
 from dataclasses import dataclass, field
 import json
 
+from .modversion_provider_id import project_row
 
 # Reuse the most recent provider release's name for catalogs created before
 # per-mod settings existed. Manual and unlinked versions are never templates.
 SETTINGS_COLUMNS = """
     settings.dependency_overrides,
     CASE WHEN settings.mod_id IS NOT NULL THEN settings.installed_jar_filename
-         WHEN mods.integration_provider = 'MODRINTH' OR mod_sources.artifact_id IS NOT NULL THEN (
+         WHEN mods.integration_provider IN ('MODRINTH', 'MODRINTH_PLUGIN') OR mod_sources.artifact_id IS NOT NULL THEN (
              SELECT overrides.installed_jar_filename
                FROM modversions AS v
                LEFT JOIN modversion_download_overrides AS overrides ON overrides.modversion_id = v.id
@@ -43,7 +44,7 @@ class ModIntegrationSettings:
             "SELECT name, integration_provider, integration_project_id FROM mods WHERE id = %s FOR UPDATE",
             (mod.id,),
         )
-        row = cur.fetchone()
+        row = project_row(cur.fetchone())
         if row and mod.integration_provider == "MAVEN":
             if row["name"] == mod.name and row["integration_provider"] in (None, "MODRINTH"):
                 cur.execute(

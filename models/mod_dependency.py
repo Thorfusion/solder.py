@@ -3,7 +3,7 @@ import json
 from mysql.connector import IntegrityError, errorcode
 
 from .database import Database, transaction
-from .modversion_provider_id import MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN
+from .modversion_provider_id import MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, project_row
 
 
 class DependencyError(ValueError):
@@ -41,7 +41,7 @@ class ModDependency:
         )
         graph = {}
         for row in cur.fetchall() or ():
-            graph.setdefault(row["mod_id"], []).append(row)
+            graph.setdefault(row["mod_id"], []).append(project_row(row))
         return graph
 
     @staticmethod

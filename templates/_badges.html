@@ -3,5 +3,14 @@
 {%- endmacro %}
 
 {% macro modtype_badge(modtype) -%}
-<span class="badge bg-secondary">{% if modtype|upper == 'LAUNCHER' %}LAUNCHER (MODLOADER){% elif modtype|upper in ['BOOTSTRAP', 'MCIL'] %}BOOTSTRAP{% else %}{{modtype or 'NONE'}}{% endif %}</span>
+{% set kind = (modtype or 'NONE')|upper -%}
+{% if kind == 'MCIL' %}{% set kind = 'BOOTSTRAP' %}{% endif -%}
+<span class="badge" data-modtype="{{kind}}">{{kind}}{% if kind == 'LAUNCHER' %} (MODLOADER){% endif %}</span>
+{%- endmacro %}
+
+{% macro library_tabs(endpoint, modtype, query=none) -%}
+<nav class="nav nav-tabs mb-3" aria-label="Package type">
+    <a class="nav-link {{'active' if modtype != 'PLUGIN'}}" href="{{url_for(endpoint, q=query or none)}}">Mods</a>
+    <a class="nav-link {{'active' if modtype == 'PLUGIN'}}" href="{{url_for(endpoint, modtype='PLUGIN', q=query or none)}}">Plugins</a>
+</nav>
 {%- endmacro %}

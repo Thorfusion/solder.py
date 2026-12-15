@@ -39,7 +39,7 @@ ENV APP_HOST=0.0.0.0
 ENV APP_PORT=5000
 ENV APP_DEBUG=false
 EXPOSE 5000
-HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=6 \
-    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + (os.environ.get('APP_PORT') or '5000') + '/health', timeout=4).close()"
+HEALTHCHECK --interval=60s --timeout=5s --start-period=180s --retries=2 \
+    CMD wget -q -Y off -T 4 -O /dev/null "http://127.0.0.1:${APP_PORT:-5000}/health"
 
 CMD ["gunicorn", "--config", "/app/gunicorn.conf.py", "app:app"]

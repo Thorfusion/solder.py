@@ -6,15 +6,15 @@ import boto3
 import requests
 from urllib.parse import quote, urlencode, urlsplit
 
-from flask import Blueprint, app, current_app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, abort, app, current_app, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from models.build import (
     Build,
     InvalidJavaRuntimeError,
     MOJANG_JAVA_RUNTIME_OPTIONS,
 )
 from models.build_export import BuildCsvExport, BuildExportError
-from models.build_modversion import Build_modversion
-from models.build_updates import latest_provider_version, update_candidate
+from models.build_modversion import Build_modversion, BuildUpdateConflict
+from models.build_updates import prepare_build_updates
 from models.api_token import ApiToken
 from models.client import Client
 from models.client_modpack import Client_modpack
@@ -85,7 +85,7 @@ from models.maven import (
     MavenRepository,
     MavenVersion,
 )
-from models.mod import DuplicateModError, Mod, UploadVerificationError
+from models.mod import DuplicateModError, Mod, UploadVerificationError, plugin_slug
 from models.mod_bootstrap_settings import ModBootstrapSettings
 from models.mod_dependency import DependencyError, ModDependency
 from models.mod_files import ModFiles
@@ -177,14 +177,13 @@ R2 = boto3.client('s3',
                   aws_secret_access_key=R2_SECRET_KEY)
 
 
-def _materialize_integration_version(mod_id, build_id, version_id, *, build=None, build_rules=None):
+def _materialize_integration_version(mod_id, build_id, version_id):
     if User.get_permission_token(session["token"], "mods_manage") == 0:
         raise IntegrationError(
             "Mod management permission is required to import a provider version."
         )
     mod = Mod.get_by_id(mod_id)
-    if build is None:
-        build = Build.get_by_id(build_id)
+    build = Build.get_by_id(build_id)
     if mod is None or build is None:
         raise IntegrationError("The selected mod or build no longer exists.")
     try:
@@ -196,7 +195,6 @@ def _materialize_integration_version(mod_id, build_id, version_id, *, build=None
             UPLOAD_FOLDER,
             r2_client=R2 if R2_BUCKET else None,
             r2_bucket=R2_BUCKET,
-            _build_rules=build_rules,
         )
     except IntegrationError:
         raise
@@ -215,24 +213,24 @@ def _selected_integration_version(value):
     return external_id(value[len(prefix):])
 
 
-def _latest_provider_versions(integrated_mods, build, user_id, *, read_only=False):
-    """Return newest compatible provider metadata without importing files."""
-    latest = {}
-    errors = {}
-    for integrated_mod in integrated_mods or ():
-        mod_id = int(integrated_mod["id"])
-        try:
-            _, release = latest_provider_version(
-                mod_id, build, user_id, read_only=read_only
-            )
-            if release:
-                latest[mod_id] = release
-        except IntegrationError as error:
-            errors[mod_id] = f'{integrated_mod["pretty_name"]}: {error}'
-        except Exception as error:
-            ErrorPrinter.message("failed to check provider-managed mod", error)
-            errors[mod_id] = f'{integrated_mod["pretty_name"]}: provider update check failed'
-    return latest, errors
+def _management_updates(build, *, dry_run):
+    entries = Build_modversion.get_update_candidates(build.id)
+    errors = []
+    if not User.get_permission_token(session["token"], "mods_manage"):
+        local = [entry for entry in entries if not entry["integration_provider"]]
+        if len(local) != len(entries):
+            errors.append("Provider-managed mods need mod management permission.")
+        entries = local
+    if len({entry["modid"] for entry in entries}) != len(entries):
+        return [], ["A selected mod has multiple entries in this build."], {}, {}
+    changes, failures, replacements, expected = prepare_build_updates(
+        entries, build, Session.get_user_id(session["token"]), dry_run=dry_run,
+        preview_dependencies=False, resolve_dependencies=True, overrides={},
+        upload_folder=UPLOAD_FOLDER, r2_client=R2 if R2_BUCKET else None, r2_bucket=R2_BUCKET,
+    )
+    errors.extend(f'{item["mod_slug"]}: {item["error"]}' for item in failures)
+    return changes, errors, replacements, expected
+
 
 def createFolder(dirName):
     os.makedirs(dirName, exist_ok=True)
@@ -412,7 +410,7 @@ def manage_modversion(mod_id, version_id):
                 flash(f"{action} the raw JAR ({jar_md5}).", "success")
         elif "curseforge_file_id_submit" in request.form:
             mapping = None
-            if str(getattr(mod, "integration_provider", "") or "").upper() == MODRINTH:
+            if getattr(mod, "modtype", None) != "PLUGIN" and str(getattr(mod, "integration_provider", "") or "").upper() == MODRINTH:
                 mapping = PlatformPackExport.native_project_mapping(
                     getattr(mod, "integration_project_id", None)
                 )
@@ -469,7 +467,7 @@ def manage_modversion(mod_id, version_id):
 
     curseforge_mapping = None
     curseforge_file_id = None
-    if str(getattr(mod, "integration_provider", "") or "").upper() == MODRINTH:
+    if getattr(mod, "modtype", None) != "PLUGIN" and str(getattr(mod, "integration_provider", "") or "").upper() == MODRINTH:
         curseforge_mapping = PlatformPackExport.native_project_mapping(
             getattr(mod, "integration_project_id", None)
         )
@@ -648,8 +646,14 @@ def newmodversion(id):
         return redirect(url_for("asite.modversion", id=id))
 
     if "form-submit" in request.form:
-        mod_side = request.form['flexRadioDefault']
-        mod_type = request.form['type']
+        mod_type = request.form['type'].strip().upper()
+        mod_side = "SERVER" if mod_type == "PLUGIN" else request.form['flexRadioDefault']
+        current = Mod.get_by_id(id)
+        if current is None:
+            abort(404)
+        if current.integration_provider and (mod_type == "PLUGIN") != (current.modtype == "PLUGIN"):
+            flash("Disconnect the integration before switching between mods and plugins.", "error")
+            return redirect(url_for("asite.modversion", id=id))
         Mod.update(
             id,
             request.form["name"],
@@ -772,11 +776,12 @@ def newmod():
         return _redirect_back()
     
     if request.method == "POST":
-        mod_side = request.form['flexRadioDefault']
-        mod_type = request.form['type']
+        mod_type = request.form['type'].strip().upper()
+        mod_side = "SERVER" if mod_type == "PLUGIN" else request.form['flexRadioDefault']
+        slug = plugin_slug(request.form["name"]) if mod_type == "PLUGIN" else request.form["name"]
         try:
             Mod.new(
-                request.form["name"],
+                slug,
                 request.form["description"],
                 request.form["author"],
                 request.form["link"],
@@ -788,12 +793,12 @@ def newmod():
             )
         except DuplicateModError:
             flash(
-                f'A mod with the slug "{request.form["name"]}" already exists.',
+                f'A mod with the slug "{slug}" already exists.',
                 "error",
             )
             return render_template("newmod.html"), 409
-        flash("added mod", "success")
-        return redirect(url_for('asite.modlibrary'))
+        flash("added plugin" if mod_type == "PLUGIN" else "added mod", "success")
+        return redirect(url_for("asite.modlibrary", modtype="PLUGIN" if mod_type == "PLUGIN" else None))
 
     return render_template("newmod.html")
 
@@ -808,6 +813,8 @@ def integrations():
         return redirect(url_for("asite.index"))
 
     user_id = Session.get_user_id(session["token"])
+    fields = request.form if request.method == "POST" else request.args
+    modtype = "PLUGIN" if fields.get("modtype", "").upper() == "PLUGIN" else "MOD"
     if request.method == "POST":
         try:
             if "import_project" in request.form:
@@ -815,6 +822,7 @@ def integrations():
                     MODRINTH,
                     request.form.get("project_id"),
                     user_id,
+                    metadata={"modtype": modtype},
                     can_link_existing=bool(User.get_permission_token(session["token"], "mods_manage", quiet=True)),
                 )
                 if created:
@@ -828,6 +836,7 @@ def integrations():
             url_for(
                 "asite.integrations",
                 provider=request.form.get("provider", MODRINTH).lower(),
+                modtype=modtype,
             )
         )
 
@@ -837,17 +846,15 @@ def integrations():
         )
     except IntegrationError:
         selected_provider = MODRINTH
-    # The integration browser creates ordinary mod entries and is therefore
-    # intentionally Modrinth-only. GitHub repositories are attached from an
-    # existing CONFIG entry so they can never become downloadable mod jars.
+    # Maven and GitHub have their own configuration pages.
     if selected_provider != MODRINTH:
         selected_provider = MODRINTH
     query = request.args.get("q", "").strip()[:100]
     projects = []
     if query:
         try:
-            projects = provider_for_user(selected_provider, user_id).search(query)
-            imported_ids = Mod.get_integration_project_ids(selected_provider)
+            projects = provider_for_user(selected_provider, user_id).search(query, modtype=modtype)
+            imported_ids = Mod.get_integration_project_ids(selected_provider, plugin=modtype == "PLUGIN")
             projects = [
                 (project, project.project_id in imported_ids)
                 for project in projects
@@ -859,6 +866,7 @@ def integrations():
     return render_template(
         "integrations.html",
         provider=selected_provider,
+        modtype=modtype,
         query=query,
         projects=projects,
         modrinth=MODRINTH,
@@ -1815,60 +1823,21 @@ def modpackbuild(id):
             flash("updated " + id, "success")
             return redirect(url_for("asite.modpackbuild", id=id))
         if "update_all_mods_submit" in request.form:
-            integration_errors = []
-            preferred_versions = {}
-            integrated_mods = Build_modversion.get_integrated_mods(id)
-            if integrated_mods and User.get_permission_token(
-                session["token"], "mods_manage"
-            ) == 0:
-                skipped = {int(item["id"]) for item in integrated_mods}
-                integration_errors.append(
-                    "Provider-managed mods need mod management permission."
-                )
-            else:
-                build = Build.get_by_id(id)
-                user_id = Session.get_user_id(session["token"])
-                integration_names = {
-                    int(item["id"]): item["pretty_name"]
-                    for item in integrated_mods
-                }
-                latest_versions, lookup_errors = _latest_provider_versions(
-                    integrated_mods, build, user_id
-                )
-                skipped = set(lookup_errors)
-                integration_errors.extend(lookup_errors.values())
-                build_rules = ModDependency.inherited_for_build(id) if latest_versions else {}
-                for mod_id, latest in latest_versions.items():
-                    try:
-                        materialized = _materialize_integration_version(
-                            mod_id, id, latest.version_id, build=build, build_rules=build_rules
-                        )
-                        preferred_versions[mod_id] = materialized.version.id
-                    except IntegrationError as error:
-                        skipped.add(mod_id)
-                        integration_errors.append(
-                            f'{integration_names.get(mod_id, f"Mod {mod_id}")}: '
-                            f"{error}"
-                        )
-                    except Exception as error:
-                        skipped.add(mod_id)
-                        ErrorPrinter.message(
-                            "failed to update provider-managed mod", error
-                        )
-                        integration_errors.append(
-                            f'{integration_names.get(mod_id, f"Mod {mod_id}")}: '
-                            "provider update failed"
-                        )
-
+            build = Build.get_by_id(id)
+            if build is None:
+                abort(404)
+            _, integration_errors, replacements, expected = _management_updates(build, dry_run=False)
             try:
-                updated = Build_modversion.update_all_compatible(id, preferred_versions, skip_mods=skipped)
-            except (DependencyError, MissingDependencyVersionError) as error:
+                updated = Build_modversion.update_all_compatible(
+                    id, replacements, expected_versions=expected
+                ) if replacements else 0
+            except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
                 integration_errors.append(str(error))
                 updated = 0
             if updated:
                 flash(f"updated {updated} mod(s)", "success")
             elif not integration_errors:
-                flash("all mods are already up to date", "success")
+                flash("No automatic updates available.", "success")
             if integration_errors:
                 flash("; ".join(integration_errors), "error")
             return redirect(url_for("asite.modpackbuild", id=id))
@@ -2025,42 +1994,17 @@ def modpackbuild(id):
         return redirect(url_for("asite.modpacklibrary"))
 
     if request.args.get("check_updates") == "1":
-        integrated_mods = Build_modversion.get_integrated_mods(id)
-        integration_errors = []
-        latest_versions = {}
-        if integrated_mods and User.get_permission_token(
-            session["token"], "mods_manage"
-        ) == 0:
-            skipped = {int(item["id"]) for item in integrated_mods}
-            integration_errors.append(
-                "Provider-managed mods need mod management permission."
-            )
-        else:
-            latest_versions, lookup_errors = _latest_provider_versions(
-                integrated_mods,
-                editor.packbuild,
-                Session.get_user_id(session["token"]),
-                read_only=True,
-            )
-            skipped = set(lookup_errors)
-            integration_errors.extend(lookup_errors.values())
-
-        update_count = 0
+        changes, integration_errors, _, _ = _management_updates(editor.packbuild, dry_run=True)
+        available = {change["mod_slug"]: change["available_version"] for change in changes}
         for combo in editor.buildlist:
-            mod_id = int(combo["modid"])
-            candidate = None if mod_id in skipped else update_candidate(combo, latest_versions.get(mod_id))
-            combo["update_available"] = candidate is not None
-            if candidate:
-                combo["available_version"] = candidate[0]
-                update_count += 1
+            combo["update_available"] = combo["name"] in available
+            if combo["update_available"]:
+                combo["available_version"] = available[combo["name"]]
 
-        if update_count:
-            flash(
-                f"{update_count} mod update(s) available.",
-                "success",
-            )
+        if changes:
+            flash(f"{len(changes)} mod update(s) available.", "success")
         elif not integration_errors:
-            flash("All checked mods are up to date.", "success")
+            flash("No automatic updates available.", "success")
         if integration_errors:
             flash("; ".join(integration_errors), "error")
 
@@ -3004,7 +2948,9 @@ def modlibrary():
         mods = []
         flash("error when building mod list", "error")
 
-    return render_template("modlibrary.html", mods=mods)
+    plugin = request.args.get("modtype", "").upper() == "PLUGIN"
+    mods = [mod for mod in mods if (mod.modtype == "PLUGIN") == plugin]
+    return render_template("modlibrary.html", mods=mods, modtype="PLUGIN" if plugin else "MOD")
 
 
 @asite.route("/modlibrary", methods=["POST", "PUT"])
@@ -3016,6 +2962,7 @@ def modlibrary_post():
     if User.get_permission_token(session["token"], "mods_manage") == 0:
                 return _redirect_back()
 
+    library_url = url_for("asite.modlibrary", modtype="PLUGIN" if request.args.get("modtype") == "PLUGIN" else None)
     if "form-submit" in request.form:
         markedbuild = "0"
         if "markedbuild" in request.form:
@@ -3030,23 +2977,25 @@ def modlibrary_post():
                 return _redirect_back()
         if 'file' not in request.files:
             print('No file part')
-            return redirect(url_for('asite.modlibrary'))
+            return redirect(library_url)
         filew = request.files['file']
         if filew.filename == '':
             print('No selected file')
-            return redirect(url_for('asite.modlibrary'))
+            return redirect(library_url)
         if filew and allowed_file(filew.filename):
             mod = Mod.get_by_id(request.form.get("modid"))
             mod_name = request.form.get("mod", "")
             if mod is None or mod.name != mod_name:
                 flash("The selected mod is invalid.", "error")
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
+            modtype = str(getattr(mod, "modtype", "MOD")).upper()
+            library_url = url_for("asite.modlibrary", modtype="PLUGIN" if modtype == "PLUGIN" else None)
             if mod.integration_provider:
                 flash(
                     "Provider-managed mods import versions from the build editor.",
                     "error",
                 )
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
             try:
                 version_minecraft, _minecraft_versions = (
                     minecraft_version_storage(request.form["mcversion"])
@@ -3055,7 +3004,7 @@ def modlibrary_post():
                     raise ValueError("Enter at least one Minecraft version.")
             except ValueError as error:
                 flash(str(error), "error")
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
             version = version_minecraft + "-" + request.form["version"]
             safe_mod_name = secure_filename(mod.name)
             safe_version = secure_filename(version)
@@ -3066,7 +3015,7 @@ def modlibrary_post():
                 or safe_version != version
             ):
                 flash("The mod slug or version contains unsafe filename characters.", "error")
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
 
             # Build every filesystem path from secure_filename output and
             # verify the resolved mod folder remains below the repository root.
@@ -3080,9 +3029,10 @@ def modlibrary_post():
                 destination_folder.relative_to(repository_root)
             except ValueError:
                 flash("The selected mod has an unsafe repository path.", "error")
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
             destination_folder.mkdir(parents=True, exist_ok=True)
             jarmd5 = request.form.get("jarmd5", "0").strip() or "0"
+            raw_plugin = modtype == "PLUGIN" and filew.filename.lower().endswith(".jar")
 
             try:
                 with tempfile.TemporaryDirectory(
@@ -3091,27 +3041,33 @@ def modlibrary_post():
                     staged_zip = Path(staging_directory, filename)
                     filew.save(staged_zip)
                     verified_md5 = Mod.verify_file_md5(
-                        staged_zip, request.form.get("md5"), "the Solder ZIP"
+                        staged_zip, request.form.get("md5"), "the raw JAR" if raw_plugin else "the Solder ZIP"
                     )
                     staged_jar = None
-                    actual_jarfilesize = None
                     archive_jar_path = None
-                    if jarmd5 != "0":
+                    repackaged = None
+                    if modtype == "PLUGIN":
+                        repackaged = Mod.repackage_plugin_jar(
+                            staged_zip, Path(staging_directory, jarfilename), jarmd5, raw=raw_plugin
+                        )
+                    if repackaged:
+                        archive_jar_path, jarmd5 = repackaged
+                        verified_md5 = Mod.file_md5(staged_zip)
+                        staged_jar = Path(staging_directory, jarfilename)
+                    elif jarmd5 != "0":
                         archive_jar_path = Mod.extract_jar_from_zip(
                             staged_zip,
                             output_name=jarfilename,
                             expected_md5=jarmd5,
                             return_archive_path=True,
-                            allow_any_jar=(
-                                str(getattr(mod, "modtype", "MOD")).upper()
-                                == "LAUNCHER"
-                            ),
+                            allow_any_jar=modtype == "LAUNCHER",
+                            modtype=modtype,
                         )
                         staged_jar = Path(staging_directory, jarfilename)
-                        actual_jarfilesize = staged_jar.stat().st_size
-                    elif str(getattr(mod, "modtype", "MOD")).upper() in {"MOD", "NONE"}:
-                        archive_jar_path = Mod.single_archive_jar_path(staged_zip)
+                    elif modtype in {"MOD", "NONE", "PLUGIN"}:
+                        archive_jar_path = Mod.single_archive_jar_path(staged_zip, modtype)
 
+                    actual_jarfilesize = staged_jar.stat().st_size if staged_jar else None
                     actual_filesize = staged_zip.stat().st_size
                     final_zip = destination_folder / filename
                     final_jar = (
@@ -3145,7 +3101,7 @@ def modlibrary_post():
                             markedbuild,
                             "0",
                             jarmd5.lower(),
-                            modloader=request.form.getlist("modloader"),
+                            modloader=[] if modtype == "PLUGIN" else request.form.getlist("modloader"),
                             jarfilesize=actual_jarfilesize,
                             archive_jar_path=archive_jar_path,
                         )
@@ -3161,7 +3117,7 @@ def modlibrary_post():
                 ValueError,
             ) as error:
                 flash(str(error), "error")
-                return redirect(url_for("asite.modlibrary"))
+                return redirect(library_url)
 
             if R2_BUCKET:
                 keyname = "mods/" + safe_mod_name + "/" + filename
@@ -3179,9 +3135,7 @@ def modlibrary_post():
                         ErrorPrinter.message("failed to upload jarfile to buckets", e)
                         flash("failed to upload jarfile to bucket", "error")
             flash("added modversion", "success")
-            return redirect(url_for('asite.modlibrary'))
-
-    return redirect(url_for('asite.modlibrary'))
+    return redirect(library_url)
 
 
 @asite.route("/modpacklibrary", methods=["GET"])

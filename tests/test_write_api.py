@@ -642,7 +642,7 @@ class WriteApiRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7, can_link_existing=True)
+        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7, metadata={"modtype": "MOD"}, can_link_existing=True)
 
     def test_modrinth_import_does_not_reassign_an_unmanageable_slug(self):
         local = SimpleNamespace(
