@@ -1,6 +1,5 @@
-{%extends "layout.html"%} {%from "_badges.html" import integration_badge, modtype_badge%} {%from "_modloader_dropdown.html" import modloader_dropdown%}
+{%extends "layout.html"%} {%from "_badges.html" import library_tabs, mod_badges%} {%from "_modloader_dropdown.html" import modloader_dropdown%}
 {% set active_page = "modlibrary" %}
-{%from "_badges.html" import library_tabs%}
 {%set plugin = modtype == 'PLUGIN'%}
 {%block head%}
 <title>solder.py</title>
@@ -28,8 +27,7 @@
         <td class="tablewidthid">{{mod.id}}</td>
         <td class="tablemaxwidth tablewidth70">
           {{mod.pretty_name}} ({{mod.name}})
-          {{modtype_badge(mod.modtype)}}
-          {{integration_badge(mod.integration_provider, mod.integration_label)}}
+          {{mod_badges(mod)}}
         </td>
         <td class="tablemaxwidth tablewidth30">{{mod.author}}</td>
         <td>

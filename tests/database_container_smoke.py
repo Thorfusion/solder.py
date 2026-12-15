@@ -2614,6 +2614,12 @@ def exercise_synthetic_user_login(
             or b'name="java_runtime"' not in build_editor
         ):
             raise AssertionError("The authenticated build editor did not render")
+        build_rows, _, available_mods = build_editor.partition(b'id="build_mod_dropdown_options"')
+        if b'data-side="BOTH">BOTH</span>' not in build_rows:
+            raise AssertionError("Missing side badge in the build list")
+        for side in ("CLIENT", "SERVER"):
+            if f'data-side="{side}">{side}</span>'.encode() not in available_mods:
+                raise AssertionError(f"Missing {side} badge in the Add Mod dropdown")
 
     with opener.open(f"{base_url}/modpackbuild/1?export=1", timeout=5) as response:
         export_editor = response.read()

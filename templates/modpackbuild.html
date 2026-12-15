@@ -1,4 +1,4 @@
-{%extends "layout.html"%} {%from "_export_fields.html" import downloader_select, export_settings%} {%from "_badges.html" import integration_badge, modtype_badge%} {% set active_page = packbuild.id %} {% set active_page_build = 'build' %} {%block head%}
+{%extends "layout.html"%} {%from "_export_fields.html" import downloader_select, export_settings%} {%from "_badges.html" import mod_badges%} {% set active_page = packbuild.id %} {% set active_page_build = 'build' %} {%block head%}
 <title>solder.py</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='css/table.css') }}" /> {%endblock%}{%block main%}
 
@@ -21,7 +21,7 @@
             <tr>
                 <td class="tablewidth70 tablemaxwidth">
                     <div class="build-name-cell">
-                        <span class="build-name-details">{{combo.pretty_name}} ({{combo.name}}) {{modtype_badge(combo.modtype)}} {{integration_badge(combo.integration_provider, combo.integration_label)}}</span>
+                        <span class="build-name-details">{{combo.pretty_name}} ({{combo.name}}) {{mod_badges(combo)}}</span>
                         <span class="build-update-indicator{%if not combo.update_available%} invisible{%endif%}" {%if combo.update_available%}title="Update available{%if combo.available_version%}: {{combo.available_version}}{%endif%}" aria-label="Update available"{%else%}aria-hidden="true"{%endif%}>&#x2B07;&#xFE0E;</span>
                     </div>
                 </td>
@@ -82,7 +82,7 @@
                     <input type="search" class="form-control mb-2" id="build_mod_search" placeholder="Search mods" autocomplete="off" oninput="dropdownsearches('build_mod_search', 'build_mod_dropdown_options', 'build_mod_no_results');">
                     <div class="overflow-auto" id="build_mod_dropdown_options" style="max-height: 18rem;">
                         {%for lmod in listmod%}
-                        <button type="button" class="dropdown-item" data-searchable-option data-value="{{lmod.id}}" {%if lmod.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=lmod.id)}}"{%endif%} onclick="selectbuildmod(this, 'modnames', 'build_mod_selection', 'build_mod_dropdown', 'add_mod_submit');">{{lmod.pretty_name}} {{modtype_badge(lmod.modtype)}} {{integration_badge(lmod.integration_provider, lmod.integration_label)}}</button>
+                        <button type="button" class="dropdown-item text-wrap" data-searchable-option data-value="{{lmod.id}}" {%if lmod.integration_provider%}data-integration-url="{{url_for('asite.integration_versions', build_id=packbuild.id, mod_id=lmod.id)}}"{%endif%} onclick="selectbuildmod(this, 'modnames', 'build_mod_selection', 'build_mod_dropdown', 'add_mod_submit');">{{lmod.pretty_name}} {{mod_badges(lmod)}}</button>
                         {%endfor%}
                         <p class="dropdown-item-text text-muted mb-0" id="build_mod_no_results" hidden>No matching mods</p>
                     </div>

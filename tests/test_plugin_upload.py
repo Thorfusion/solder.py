@@ -41,7 +41,7 @@ class PluginUploadTests(unittest.TestCase):
         self.raw = self.folder / "example-1.7.10-2.jar"
         self.zip = self.raw.with_suffix(".zip")
         self.jar = archive(**{"plugin.yml": "name: Example"})
-        self.mod = SimpleNamespace(id=9, name="example", integration_provider=None, modtype="PLUGIN")
+        self.mod = SimpleNamespace(id=9, name="example", integration_provider=None, modtype="PLUGIN", side="SERVER")
         self.enterContext(patch("asite.Session.verify_session", return_value=True))
         self.enterContext(patch("asite.User.get_permission_token", return_value=1))
         self.enterContext(patch("asite.Mod.get_by_id", return_value=self.mod))
@@ -90,15 +90,17 @@ class PluginUploadTests(unittest.TestCase):
     def test_library_and_modrinth_have_separate_plugin_listings(self):
         for target in ("asite.Session.get_user_id", "asite.Build.get_marked_build", "asite.Modpack.get_by_pinned"):
             self.enterContext(patch(target, return_value=None))
-        normal = SimpleNamespace(id=1, name="ordinary-mod", modtype="MOD", integration_provider=None)
+        normal = SimpleNamespace(id=1, name="ordinary-mod", modtype="MOD", integration_provider=None, side=None)
         self.enterContext(patch("asite.Mod.get_all", return_value=[self.mod, normal]))
         normal_page = self.client.get("/modlibrary")
         self.assertIn(b"(ordinary-mod)", normal_page.data)
+        self.assertIn(b'data-side="BOTH">BOTH</span>', normal_page.data)
         self.assertNotIn(b"(example)", normal_page.data)
         plugin_page = self.client.get("/modlibrary?modtype=PLUGIN")
         self.assertIn(b"(example)", plugin_page.data)
         self.assertNotIn(b"(ordinary-mod)", plugin_page.data)
         self.assertIn(b'data-modtype="PLUGIN"', plugin_page.data)
+        self.assertIn(b'data-side="SERVER">SERVER</span>', plugin_page.data)
         self.assertIn(b"plugin.jar", plugin_page.data)
         self.assertNotIn(b'id="modloader_dropdown"', plugin_page.data)
         self.assertIn(b"/newmod?modtype=PLUGIN", plugin_page.data)

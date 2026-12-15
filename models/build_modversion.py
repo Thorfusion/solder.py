@@ -184,7 +184,7 @@ class Build_modversion:
                           modversions.version, modversions.id AS modverid,
                           modversions.integration_version_id,
                           mods.name, mods.pretty_name, mods.id AS modid,
-                          mods.modtype, {VERSION_SOURCE_COLUMNS},
+                          mods.modtype, mods.side, {VERSION_SOURCE_COLUMNS},
                           EXISTS (
                               SELECT 1 FROM build_optional_group_items
                               WHERE build_optional_group_items.build_modversion_id =
@@ -208,7 +208,7 @@ class Build_modversion:
             build_rows = cur.fetchall() or []
 
             cur.execute(
-                f"""SELECT mods.id, mods.name, mods.pretty_name, mods.modtype,
+                f"""SELECT mods.id, mods.name, mods.pretty_name, mods.modtype, mods.side,
                           {MOD_SOURCE_COLUMNS}
                    FROM mods
                    {MOD_SOURCE_JOIN}
