@@ -23,6 +23,17 @@ class BootstrapManifestError(ValueError):
 class BootstrapManifest:
     """Serialize build packages and advanced choices without Technic flattening."""
 
+    @staticmethod
+    def _raw_jar_md5(package):
+        digest = str(getattr(package, "jarmd5", "") or "").strip()
+        return digest.lower() if _MD5_RE.fullmatch(digest) else None
+
+    @classmethod
+    def technic_can_install(cls, package):
+        """Keep ZIP-only mods with the Loader so it can verify every extracted file."""
+        modtype = str(getattr(package, "modtype", "MOD") or "MOD").upper()
+        return modtype != "MOD" or cls._raw_jar_md5(package) is not None
+
     @classmethod
     def for_build(
         cls,
@@ -117,7 +128,7 @@ class BootstrapManifest:
                     )
                     version_id = getattr(package, "integration_version_id", None)
                     optional_state = int(getattr(package, "optional", 0) or 0)
-                    if technic_native and optional_state == 0:
+                    if technic_native and optional_state == 0 and cls.technic_can_install(package):
                         owner = "launcher"
                     elif (
                         ownership_mode != "explicit"
@@ -221,8 +232,8 @@ class BootstrapManifest:
         slug = package.modname
         version = package.version
         if modtype == "MOD":
-            jar_md5 = str(getattr(package, "jarmd5", "") or "").strip()
-            if _MD5_RE.fullmatch(jar_md5) is not None:
+            jar_md5 = cls._raw_jar_md5(package)
+            if jar_md5 is not None:
                 filename = getattr(package, "installed_jar_filename", None) or f"{slug}-{version}.jar"
                 solder_url = cls._download_url(
                     repository_url, slug, version, "jar"
@@ -230,7 +241,7 @@ class BootstrapManifest:
                 size = getattr(package, "jarfilesize", None)
                 download = {
                     "url": solder_url,
-                    "md5": jar_md5.lower(),
+                    "md5": jar_md5,
                     "filesize": size if size is not None and size >= 0 else None,
                     "format": "jar",
                     "path": f"mods/{filename}",
@@ -273,6 +284,11 @@ class BootstrapManifest:
                 if len(sources) > 1:
                     download["sources"] = sources
                 return download
+
+            if not _MD5_RE.fullmatch(str(package.md5 or "")):
+                raise BootstrapManifestError(
+                    f"Mod {slug} has neither a raw JAR MD5 nor a valid Solder ZIP MD5."
+                )
 
         return {
             "url": cls._download_url(
@@ -450,7 +466,8 @@ class BootstrapManifest:
                 )
             if state != 2 or grouped:
                 side = getattr(package, "side", "BOTH")
-                if modtype == "PLUGIN" or (owner == "launcher" and technic_native):
+                zip_mod = modtype == "MOD" and download["format"] == "solder_zip"
+                if modtype == "PLUGIN" or (technic_native and (owner == "launcher" or zip_mod)):
                     destinations.add_archive(package, side, membership_id)
                 elif download["format"] == "jar" and (
                     managed or (owner == "launcher" and getattr(package, "installed_jar_filename", None))

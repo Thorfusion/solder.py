@@ -335,7 +335,10 @@ If native resolution falls back to Solder, the package remains Loader-owned.
 Advanced-group choices always
 remain Loader-owned because native manifests cannot enforce their selection
 rules. With Technic delivery, Technic installs ungrouped required client
-packages. SolderPy Modpack Loader handles advanced choices, including grouped
+packages except for `MOD` entries without a valid raw JAR MD5. These retain
+`install_owner: "loader"`, use `solder_zip` with the archive MD5 and appear in
+the required and default memberships. The native Technic list omits those
+mods. SolderPy Modpack Loader also handles advanced choices, including grouped
 state `0` entries. Server requests and explicit ownership bypass Technic
 inference. Launcher-owned mods need a verified raw JAR MD5, even when the
 launcher installs a ZIP. The loader uses this hash to find and protect the
@@ -485,6 +488,10 @@ only the documented same-origin endpoint from it. Do not place a Solder `k`
 value in a public pack: it grants broader repository read access and can be
 recovered from the client. Private packs should use a per-client `cid` assigned
 by Solder, or an administrator-designed short-lived credential exchange.
+For published private packs and builds, assign each Technic Client UUID to
+the modpack. Loader 0.3.5 and later can use Technic's per-pack sharing opt-in
+when the installation and cached Solder API match. The local `clientId` field
+overrides discovery. Never embed a player's UUID in a shared export.
 
 ### Local manifests
 

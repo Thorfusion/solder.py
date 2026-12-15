@@ -85,7 +85,7 @@
         <p class="text-muted">Choose whether Technic's Solder API or SolderPy Modpack Loader installs the required files. SolderPy Modpack Loader always handles advanced optional content before mod discovery.</p>
         {%if distribution_settings.solderpy_loader_enabled%}
         {%if modpack.private or packbuild.private%}
-        <div class="alert alert-warning">Private delivery requires a Client UUID assigned to this modpack. For web hosted manifests, each player must also set <code>clientId</code> in <code>config/solderpy-loader.json</code> or the loader cannot fetch the manifest.</div>
+        <div class="alert alert-warning">Private delivery requires a Client UUID assigned to this modpack. For web hosted manifests, enable client ID sharing in Technic's modpack options. Loader 0.3.5 and later can use that ID automatically. For older loaders or missing Technic metadata, set <code>clientId</code> locally in <code>config/solderpy-loader.json</code>.</div>
         {%endif%}
         {%if not packbuild.is_published%}
         <div class="alert alert-warning">You can save delivery now. Technic will use it once you publish this build.</div>
@@ -145,7 +145,7 @@
                 <option value="TECHNIC" {%if technic_solderpy_loader.delivery_mode == 'TECHNIC'%}selected{%endif%}>Technic Solder API — required files through Technic</option>
                 <option value="LOADER" {%if technic_solderpy_loader.delivery_mode == 'LOADER'%}selected{%endif%}>SolderPy Modpack Loader — all managed files through Loader</option>
             </select>
-            <div class="form-text mb-2">Technic mode keeps required packages in the normal Technic manifest. Loader mode leaves only the modloader and bootstrap there. Optional and excluded packages use SolderPy Modpack Loader in both modes.</div>
+            <div class="form-text mb-2">Technic mode keeps required packages in the normal Technic manifest. The Loader handles mods without a raw JAR checksum using their Solder ZIP. Loader mode leaves only the modloader and bootstrap there. Optional and excluded packages use SolderPy Modpack Loader in both modes.</div>
             {%if not technic_solderpy_loader%}<div class="alert alert-info py-2">Enabling this delivery disables the modpack's legacy Technic optional shadow build.</div>{%endif%}
             <button class="btn btn-primary" type="submit" name="enable_technic_solderpy_loader" value="1">{{'Save delivery' if technic_solderpy_loader else 'Enable for Technic'}}</button>
             {%if technic_solderpy_loader%}<button class="btn btn-danger" type="submit" name="disable_technic_solderpy_loader" value="1">Disable for Technic</button>{%endif%}
