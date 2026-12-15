@@ -15,7 +15,7 @@ from tests.environment import configure_test_environment
 
 configure_test_environment()
 
-from models.integration import IntegrationError  # noqa: E402
+from models.integration import IntegrationError, ModrinthProvider  # noqa: E402
 from models.dashboard import Dashboard  # noqa: E402
 from models.distribution_settings import DistributionSettings  # noqa: E402
 from models.mod import DuplicateModError  # noqa: E402
@@ -1675,8 +1675,15 @@ class ApplicationSmokeTests(unittest.TestCase):
         mod = SimpleNamespace(
             id=9, name="legacy_name", pretty_name="Legacy Mod", modtype="MOD",
             integration_provider="MODRINTH", integration_project_id="PROJECT",
-            maven_artifact_ids=(7, 8), get_versions=Mock(return_value=[]),
+            maven_artifact_ids=(7, 8), get_versions=Mock(return_value=[dict(
+                id=3, version="1.20.1-2.0", mcversion="1.20.1", integration_version_id="old",
+                integration_provider="MODRINTH", integration_label="MODRINTH",
+            )]),
         )
+        release = ModrinthProvider._version({
+            "id": "new", "name": "New release", "version_number": "2.1",
+            "game_versions": ["1.20.1"], "loaders": ["forge"], "files": [{"filename": "mod.jar"}],
+        })
         artifacts = [
             SimpleNamespace(id=number, coordinates=f"example:Mod{number}", repository_name="Repo",
                             version_mode="FIXED", fixed_minecraft=game)
@@ -1689,7 +1696,7 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Mod.get_by_id", return_value=mod),
             patch("asite.MavenArtifact.get_all_by_mod_id", return_value=artifacts),
             patch("asite.ModDependency.get_management_data", return_value=([], [])),
-            patch("asite.ModIntegration.list_unimported_versions", return_value=[]),
+            patch("asite.ModIntegration.list_unimported_versions", return_value=[release]),
             patch("asite.ModBootstrapSettings.get", return_value=True),
             patch("asite.Build.get_marked_build", return_value=0),
             patch("asite.Modpack.get_by_pinned", return_value=[]),
@@ -1698,6 +1705,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             page = self.client.get("/modversion/9")
             self.assertEqual(page.status_code, 200)
             self.assertIn(b"Disconnect Modrinth", page.data)
+            self.assertRegex(page.text, r'2\.0 <span class="badge [^"]+">Local</span>')
+            self.assertRegex(page.text, r'2\.1 <span class="badge [^"]+">Remote</span>')
+            self.assertIn(b"New release", page.data)
+            self.assertIn(b"legacy_name-1.20.1-2.0.zip", page.data)
             for artifact in artifacts:
                 self.assertIn(artifact.coordinates.encode(), page.data)
                 self.assertIn(artifact.fixed_minecraft.encode(), page.data)
@@ -1918,6 +1929,43 @@ class ApplicationSmokeTests(unittest.TestCase):
             response.headers["Content-Disposition"],
         )
         manifest.render.assert_called_once_with()
+
+    def test_build_version_labels_match_before_and_after_import(self):
+        with self.client.session_transaction() as state:
+            state["token"] = "valid-test-token"
+        release = ModrinthProvider._version({
+            "id": "release", "project_id": "example", "version_number": "2.8.24",
+            "name": "Example for Minecraft 1.7.10, release 2.8.24", "loaders": ["forge", "fabric"],
+            "files": [{"filename": "example.jar"}],
+        })
+        with (
+            patch("asite.Session.verify_session", return_value=True),
+            patch("asite.Session.get_user_id", return_value=4),
+            patch("asite.User.get_permission_token", return_value=1),
+            patch("asite.Build.get_modpackid_by_id", return_value=3),
+            patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
+            patch("asite.Mod.get_by_id", return_value=SimpleNamespace(id=9, modtype="MOD")),
+            patch("asite.Build.get_by_id", return_value=SimpleNamespace(id=7, modloader="FORGE")),
+            patch("asite.ModIntegration.list_versions", return_value=[release]),
+            patch("asite.Modversion.get_integration_version_ids", return_value=set()) as imported,
+        ):
+            url = "/modpackbuild/7/integration-versions/9"
+            remote, = self.client.get(url).json["versions"]
+            self.assertEqual(remote["id"], "release")
+            self.assertEqual(remote["version"], "2.8.24")
+            self.assertEqual(remote["details"], " (FORGE) [Modrinth]")
+            self.assertEqual(remote["name"], release.name)
+            imported.return_value = {"release"}
+            self.assertEqual(self.client.get(url).json["versions"], [])
+        label = self.client.application.jinja_env.get_template("_badges.html").module.local_version
+        for prefix in ("1.7.10", "MULTI"):
+            stored = dict(version=f"{prefix}-2.8.24", mcversion=prefix, modloader="FORGE",
+                          integration_provider="MODRINTH", integration_version_id="release",
+                          integration_label="MODRINTH")
+            self.assertEqual(re.sub("<[^>]+>", "", label(stored)), f'{remote["version"]} Local{remote["details"]}')
+        self.assertTrue(label({"version": "1.7.10-custom", "mcversion": "1.7.10"}).startswith("1.7.10-custom "))
+        self.assertIn("[GTNH]", label({"version": "2.0", "integration_provider": "MAVEN",
+                                       "integration_label": "GTNH"}))
 
     def test_integration_version_error_does_not_expose_exception_details(self):
         with self.client.session_transaction() as flask_session:
