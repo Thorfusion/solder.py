@@ -6,6 +6,8 @@ import threading
 import time
 
 from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
+from werkzeug.http import HTTP_STATUS_CODES
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from models import common as settings
@@ -40,7 +42,7 @@ def _configure_management(app):
     @app.before_request
     def verify_management_csrf():
         if not app.testing:
-            CsrfProtection.verify_request()
+            return CsrfProtection.verify_request()
 
     @app.after_request
     def inject_management_csrf(response):
@@ -63,6 +65,8 @@ def create_app(runtime=None):
     runtime = runtime or RuntimeSettings.from_environment()
     app = Flask(__name__)
     app.json.sort_keys = False
+    # Keep failures in Flask's server log even when debug logging is enabled.
+    app.config["PROPAGATE_EXCEPTIONS"] = False
     app.config["RUNTIME"] = runtime
 
     if settings.reverse_proxy:
@@ -143,13 +147,25 @@ def create_app(runtime=None):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.errorhandler(HTTPException)
     def http_error(error):
-        if not runtime.management_enabled or request.path.startswith("/api/"):
-            return jsonify(error=error.name), error.code
-        return render_template("404.html", error=error), error.code
+        # HTTP exception descriptions can contain details from a failed request.
+        code = error.code or 500
+        title = HTTP_STATUS_CODES.get(code, "Error")
+        if not runtime.management_enabled or request.path.startswith("/api/") or request.path in {"/api", "/health"}:
+            response = jsonify(error=title)
+        elif code >= 500:
+            # Rendering management templates may repeat the failing database lookup.
+            response = app.response_class(f"{code} {title}", mimetype="text/plain")
+        else:
+            response = app.make_response(render_template("404.html", error=f"{code} {title}"))
+        response.status_code = code
+        for name, value in error.get_headers():
+            if name.lower() in {"allow", "www-authenticate", "retry-after"}:
+                response.headers.add(name, value)
+        response.cache_control.no_store = True
+        return response
 
-    for code in (400, 404, 405):
-        app.register_error_handler(code, http_error)
     return app
 
 
@@ -157,4 +173,4 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(debug=settings.debug, use_reloader=False, host=settings.host, port=settings.port)
+    app.run(debug=settings.debug, use_debugger=False, use_reloader=False, host=settings.host, port=settings.port)

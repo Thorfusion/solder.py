@@ -386,16 +386,8 @@ def private_response(response):
 
 
 @write_api_blueprint.errorhandler(ApiRequestProblem)
-def handle_request_problem(error):
-    return jsonify({"error": error.error}), error.status
-
-
 @write_api_blueprint.errorhandler(WriteApiProblem)
 @write_api_blueprint.errorhandler(ModDeletionError)
-def handle_write_problem(error):
-    return jsonify({"error": str(error)}), error.status
-
-
 @write_api_blueprint.errorhandler(IntegrationError)
 @write_api_blueprint.errorhandler(IntegrationChangedError)
 @write_api_blueprint.errorhandler(DependencyError)
@@ -403,7 +395,15 @@ def handle_write_problem(error):
 @write_api_blueprint.errorhandler(IntegrationManifestError)
 @write_api_blueprint.errorhandler(MCInstanceExportError)
 @write_api_blueprint.errorhandler(MavenError)
-def handle_integration_problem(error):
+def handle_write_problem(error):
+    # Blueprint handlers also run for exceptions raised during authentication.
+    if not g.get("write_principal"):
+        current_app.logger.exception("Write API authentication failed")
+        return jsonify(error="Unauthenticated."), 401
+    if isinstance(error, ApiRequestProblem):
+        return jsonify({"error": error.error}), error.status
+    if isinstance(error, (WriteApiProblem, ModDeletionError)):
+        return jsonify({"error": str(error)}), error.status
     return jsonify({"error": str(error)}), 422
 
 
@@ -1405,8 +1405,12 @@ def build_updates(slug, version):
             )
     except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
         # Provider imports may already be stored even if the build transaction rolled back.
-        result["error"] = str(error)
-        return _written(result, 409 if isinstance(error, BuildUpdateConflict) else 422)
+        current_app.logger.warning("Could not update build %s", build.id, exc_info=True)
+        if isinstance(error, BuildUpdateConflict):
+            result["error"] = "The build or its available versions changed. Check for updates again."
+            return _written(result, 409)
+        result["error"] = "Could not resolve dependencies for this build. Check the selected versions."
+        return _written(result, 422)
     return _written(result)
 
 
@@ -1442,10 +1446,13 @@ def batch_library_versions():
     for slug, options in releases:
         try:
             result, status = _library_release(slug, options, dry_run=dry_run)
-        except (ApiRequestProblem, WriteApiProblem, IntegrationError, IntegrationChangedError,
-                MavenError, MCInstanceExportError) as error:
-            result = {"error": getattr(error, "error", str(error))}
-            status = getattr(error, "status", 422)
+        except ApiRequestProblem as error:
+            result, status = {"error": error.error}, error.status
+        except (WriteApiProblem, IntegrationError, IntegrationChangedError, MavenError,
+                MCInstanceExportError, DependencyError, MissingDependencyVersionError) as error:
+            current_app.logger.warning("Batch import rejected for mod %r", slug, exc_info=True)
+            result = {"error": "Could not import this release. Check the provider, version and dependencies."}
+            status = error.status if isinstance(error, WriteApiProblem) else 422
         except (OSError, BotoCoreError, ClientError, IntegrityError):
             # Earlier items may already be committed. Report the failure for
             # this item and still invalidate caches for the completed work.

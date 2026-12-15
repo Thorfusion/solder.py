@@ -3,11 +3,12 @@
 from dataclasses import dataclass, field
 import io
 import json
+import logging
 from mysql.connector import IntegrityError
 
 from .compatibility import InvalidModloaderError, normalize_modloader
 from .database import Database
-from .integration import IntegrationError, MAVEN, MODRINTH, ModIntegration
+from .integration import MAVEN, MODRINTH, ModIntegration
 from .modversion_provider_id import project_row
 from .maven import (
     DEFAULT_VERSION_PATTERN,
@@ -21,6 +22,8 @@ from .maven import (
     validate_version_rule,
 )
 
+
+logger = logging.getLogger(__name__)
 
 MANIFEST_FORMAT = "solder.py-integration-manifest"
 MANIFEST_VERSION = 1
@@ -449,14 +452,15 @@ class IntegrationManifest:
         for entry in self.mods:
             try:
                 created = self._import_entry(entry, user_id, can_link_existing)
-            except (
-                IntegrationError,
-                MavenError,
-                InvalidModloaderError,
-                IntegrityError,
-                ValueError,
-            ) as error:
-                result.errors.append(f"{entry.display_name}: {error}")
+            except (IntegrityError, ValueError) as error:
+                logger.warning("Manifest import failed for %r", entry.display_name, exc_info=True)
+                if isinstance(error, IntegrationManifestError):
+                    message = "This mapping already uses a different repository URL or Solder slug."
+                elif isinstance(error, IntegrityError):
+                    message = "This entry conflicts with existing records. Check the project and slug."
+                else:
+                    message = "Could not import this project. Check its provider and existing links."
+                result.errors.append(f"{entry.display_name}: {message}")
             else:
                 if created:
                     result.created += 1

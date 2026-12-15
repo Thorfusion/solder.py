@@ -5,7 +5,7 @@ import html
 import re
 import secrets
 
-from flask import abort, request, session
+from flask import request, session
 
 
 _POST_FORM = re.compile(
@@ -36,17 +36,10 @@ class CsrfProtection:
         supplied = request.form.get("_csrf_token") or request.headers.get(
             "X-CSRF-Token"
         )
-        if not expected or not supplied or not hmac.compare_digest(
-            str(expected), str(supplied)
-        ):
-            abort(
-                400,
-                description=(
-                    "The form expired or its session cookie was not accepted. "
-                    "Reload the page and make sure cookies are enabled. If this "
-                    "server is intentionally accessed over plain HTTP, its "
-                    "SESSION_COOKIE_SECURE setting must be False."
-                ),
+        if not expected or not supplied or not supplied.isascii() or not hmac.compare_digest(expected, supplied):
+            return (
+                "The form expired or its session cookie was not accepted. Reload the page and try again.",
+                400, {"Cache-Control": "no-store"},
             )
 
     @classmethod

@@ -32,6 +32,87 @@ class SecurityConfigurationTests(unittest.TestCase):
         self.assertTrue(resolve_session_cookie_secure("true"))
 
 
+class PublicErrorTests(unittest.TestCase):
+    def setUp(self):
+        from models.runtime import RuntimeSettings
+
+        with patch("models.session.Session.start_session_loop"), patch("boto3.client"):
+            from app import create_app
+            self.app = create_app(RuntimeSettings.from_environment({"WRITE_API": "true"}))
+        self.app.debug = True
+        self.client = self.app.test_client()
+
+    def test_internal_errors_before_authentication_are_logged_only(self):
+        for path, target in (
+            ("/api/mod", "api.ApiToken.authenticate"),
+            ("/api/token", "api_write.ApiToken.authenticate"),
+            ("/login", "alogin._already_logged_in"),
+        ):
+            with (
+                self.subTest(path=path),
+                patch(target, side_effect=RuntimeError("private server path")),
+                self.assertLogs(self.app.logger, level="ERROR") as logs,
+            ):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 500)
+                self.assertTrue(response.cache_control.no_store)
+                self.assertIn("private server path", logs.output[0])
+                self.assertNotIn(b"private server path", response.data)
+                self.assertNotIn(b"Traceback", response.data)
+                if path.startswith("/api/"):
+                    self.assertEqual(response.json, {"error": "Internal Server Error"})
+
+    def test_write_error_handler_requires_verified_credentials(self):
+        with (
+            patch("api_write.ApiToken.authenticate", side_effect=IntegrationError("private token detail")),
+            self.assertLogs(self.app.logger, level="ERROR"),
+        ):
+            response = self.client.get("/api/token", headers={"Authorization": "Bearer invalid"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json, {"error": "Unauthenticated."})
+
+    def test_http_errors_hide_custom_descriptions_but_keep_protocol_headers(self):
+        from werkzeug.exceptions import BadRequest
+
+        with patch("alogin._already_logged_in", side_effect=BadRequest("private server path")):
+            response = self.client.get("/login")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Bad Request", response.data)
+        self.assertNotIn(b"private server path", response.data)
+        wrong_method = self.client.put("/api/token")
+        self.assertEqual(wrong_method.status_code, 405)
+        self.assertIn("GET", wrong_method.allow)
+
+    def test_public_forms_never_show_management_messages(self):
+        for path in ("/setup", "/login"):
+            with self.client.session_transaction() as state:
+                state["_flashes"] = [("error", "private error"), ("success", "private result")]
+            with patch("asetup.User.any_user_exists", return_value=False):
+                response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b"private", response.data)
+
+    def test_expired_form_message_has_no_server_configuration(self):
+        self.client.get("/login")
+        response = self.client.post("/login", data={"_csrf_token": "ø"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Reload the page", response.data)
+        self.assertNotIn(b"SESSION_COOKIE_SECURE", response.data)
+
+    def test_failed_session_lookup_does_not_flash_database_details(self):
+        with self.client.session_transaction() as state:
+            state["token"] = "unverified"
+        with (
+            patch("models.database.connector.connect", side_effect=ConnectionError("private database host")),
+            patch("models.database.ErrorPrinter.message"),
+            patch("models.database.flash") as flash,
+        ):
+            response = self.client.get("/login")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(b"private database host", response.data)
+        flash.assert_not_called()
+
+
 class ApplicationSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -44,7 +125,9 @@ class ApplicationSmokeTests(unittest.TestCase):
             cls.app_module = importlib.import_module("app")
 
         cls.app_module.app.config.update(TESTING=True)
-        cls.client = cls.app_module.app.test_client()
+
+    def setUp(self):
+        self.client = self.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
         self.assertEqual(self.app_module.__version__, "1.11.1")
@@ -2715,8 +2798,8 @@ class ApplicationSmokeTests(unittest.TestCase):
                 patch("asite.UPLOAD_FOLDER", directory),
                 patch("asite.R2_BUCKET", None),
             ):
-                with self.assertRaisesRegex(RuntimeError, "database failed"):
-                    self.client.post(
+                with self.assertLogs(self.client.application.logger, level="ERROR") as logs:
+                    response = self.client.post(
                         "/modlibrary",
                         data={
                             "form-submit": "1",
@@ -2731,6 +2814,9 @@ class ApplicationSmokeTests(unittest.TestCase):
                         content_type="multipart/form-data",
                     )
 
+            self.assertEqual(response.status_code, 500)
+            self.assertIn("database failed", logs.output[0])
+            self.assertNotIn(b"database failed", response.data)
             artifact = Path(
                 directory,
                 "example-config",

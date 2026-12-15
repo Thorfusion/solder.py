@@ -9,6 +9,8 @@ from tests.test_write_api import (
 )
 from models.build_modversion import BuildUpdateConflict
 from models.integration import IntegrationError
+from models.mod_dependency import DependencyError
+from models.modversion import MissingDependencyVersionError
 from models.version_selection import is_upgrade
 
 
@@ -189,9 +191,16 @@ class BuildUpdateTests(unittest.TestCase):
         self.apply.assert_called_once_with(3, {2: 22}, expected_versions={2: 20}, resolve_dependencies=True)
 
     def test_provider_error_never_falls_back_to_an_unrelated_stored_release(self):
-        self.versions.side_effect = IntegrationError("Provider unavailable")
-        result = self.client.post(PATH, json={"dry_run": False, "resolve_dependencies": False})
-        self.assertEqual(result.json["errors"], [{"mod_slug": "remote", "error": "Provider unavailable"}])
+        self.versions.side_effect = IntegrationError("Provider unavailable at /private/provider")
+        with self.assertLogs("models.build_updates", level="WARNING") as logs:
+            preview = self.client.get(PATH)
+            result = self.client.post(PATH, json={"dry_run": False, "resolve_dependencies": False})
+        self.assertIn("/private/provider", logs.output[0])
+        for response in (preview, result):
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b"/private/provider", response.data)
+            self.assertEqual([item["mod_slug"] for item in response.json["errors"]], ["remote"])
+            self.assertIn("provider", response.json["errors"][0]["error"])
         self.apply.assert_called_once_with(3, {1: 11}, expected_versions={1: 10}, resolve_dependencies=False)
         self.materialize.assert_not_called()
 
@@ -209,10 +218,18 @@ class BuildUpdateTests(unittest.TestCase):
         self.assertTrue(result.json["errors"])
         self.apply.assert_not_called()
 
-    def test_concurrent_edit_returns_conflict_without_applying_other_changes(self):
-        self.apply.side_effect = BuildUpdateConflict("Build changed.")
-        result = self.client.post(PATH, json={"dry_run": False, "mods": ["local"]})
-        self.assertEqual(result.status_code, 409)
-        self.assertEqual(result.json["updated"], 0)
-        self.assertEqual(result.json["error"], "Build changed.")
+    def test_apply_errors_keep_status_and_log_details_privately(self):
+        for error, status, hint in (
+            (BuildUpdateConflict("private detail"), 409, "Check for updates"),
+            (DependencyError("private detail"), 422, "dependencies"),
+            (MissingDependencyVersionError("private detail", "1.20.1"), 422, "dependencies"),
+        ):
+            with self.subTest(error=type(error)), self.assertLogs(self.client.application.logger) as logs:
+                self.apply.side_effect = error
+                result = self.client.post(PATH, json={"dry_run": False, "mods": ["local"]})
+                self.assertEqual(result.status_code, status)
+                self.assertEqual(result.json["updated"], 0)
+                self.assertIn(hint, result.json["error"])
+                self.assertNotIn(b"private detail", result.data)
+                self.assertIn("private detail", logs.output[0])
         self.lookup.assert_not_called()

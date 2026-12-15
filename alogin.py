@@ -1,4 +1,4 @@
-from flask import Blueprint, flash, redirect, render_template, request, session, url_for
+from flask import Blueprint, redirect, render_template, request, session, url_for
 
 from models.session import Session
 from models.user import User
@@ -38,7 +38,6 @@ def login():
         # Keep unknown-user failures comparable to an Argon2 password check.
         Passhasher.verify_dummy(password)
         retry_after = LoginThrottle.failure(username, request.remote_addr)
-        flash("Login Failed!", "error")
         status = 429 if retry_after else 200
         headers = {"Retry-After": str(retry_after)} if retry_after else {}
         return render_template("login.html", failed=True), status, headers
@@ -55,7 +54,6 @@ def login():
             return redirect(url_for('asite.index'))
         else:
             retry_after = LoginThrottle.failure(username, request.remote_addr)
-            flash("Login Failed!", "error")
             status = 429 if retry_after else 200
             headers = {"Retry-After": str(retry_after)} if retry_after else {}
             return render_template("login.html", failed=True), status, headers

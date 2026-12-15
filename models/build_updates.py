@@ -88,7 +88,8 @@ def prepare_build_updates(
             mod, stored_id, change = selected
             provider = change["provider"]
             if provider != MODRINTH and slug in overrides:
-                raise IntegrationError("Dependency overrides require a Modrinth release.")
+                errors.append({"mod_slug": slug, "error": "Dependency overrides require a Modrinth release."})
+                continue
             if provider and (not dry_run or (preview_dependencies and provider == MODRINTH)):
                 if provider == MODRINTH and resolve_dependencies and build_rules is None:
                     build_rules = ModDependency.inherited_for_build(build.id)
@@ -110,7 +111,14 @@ def prepare_build_updates(
                 expected[mod_id] = entry["modverid"]
             updates.append(change)
         except (IntegrationError, IntegrationChangedError, DependencyError) as error:
-            errors.append({"mod_slug": slug, "error": str(error)})
+            logger.warning("Could not prepare build update for %r", slug, exc_info=True)
+            if isinstance(error, IntegrationChangedError):
+                message = "The linked project changed. Check for updates again."
+            elif isinstance(error, DependencyError):
+                message = "Could not resolve dependencies for this release."
+            else:
+                message = "Could not prepare this update. Check the provider and release compatibility."
+            errors.append({"mod_slug": slug, "error": message})
         except Exception:
             logger.exception("Failed to prepare build update for %r", slug)
             errors.append({"mod_slug": slug, "error": "Update failed. Check the server log."})

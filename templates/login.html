@@ -19,24 +19,12 @@
             <input type="text" placeholder="Username" name="username" value="{{ request.form.get('username', '') }}" autocomplete="username" class="user form-control">
             <input type="password" placeholder="Password" name="password" autocomplete="current-password" class="pass form-control">
             <input type="submit" value="Login" class="login w-100 btn btn-lg btn-primary">
-            {% with errors = get_flashed_messages(category_filter=["error"]) %}
-                {% if errors %}
-                <div class="alert alert-danger mx-auto" role="alert">
-                    <p>{%- for msg in errors %}
-                    {{ msg }}
-                    {% endfor -%}</p>
-                </div>
-                {% endif %}
-            {% endwith %}
-            {% with errors = get_flashed_messages(category_filter=["success"]) %}
-                {% if errors %}
-                <div class="alert alert-success mx-auto" role="alert">
-                    <p>{%- for msg in errors %}
-                    {{ msg }}
-                    {% endfor -%}</p>
-                </div>
-                {% endif %}
-            {% endwith %}
+            {% if failed %}
+            <div class="alert alert-danger mx-auto" role="alert">Login failed. Please try again.</div>
+            {% endif %}
+            {% if get_flashed_messages(category_filter=["setup_success"]) %}
+            <div class="alert alert-success mx-auto" role="alert">Account created. You can now log in.</div>
+            {% endif %}
         </form>
     </div>
 </body>

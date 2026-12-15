@@ -1521,7 +1521,8 @@ class ModIntegration:
         except IntegrationError:
             raise
         except ValueError as error:
-            raise IntegrationError(str(error)) from error
+            logger.warning("Invalid metadata while verifying a provider release", exc_info=True)
+            raise IntegrationError("The provider returned invalid metadata for this release.") from error
         return release.version_id, source, False
 
     @staticmethod

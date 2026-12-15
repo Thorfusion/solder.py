@@ -4,7 +4,7 @@ import logging
 from flask import flash
 from models.common import new_user
 
-from .database import Database
+from .database import Database, DatabaseUnavailable
 from .modpack import Modpack
 from .passhasher import Passhasher
 
@@ -260,9 +260,9 @@ class User:
         try:
             cur.execute("SELECT 1 FROM users LIMIT 1")
             check = cur.fetchone()
-        except Exception:
-            flash("failed to check for existing users", "error")
-            return True
+        except Exception as error:
+            logger.exception("Could not check for existing users during setup")
+            raise DatabaseUnavailable() from error
         finally:
             cur.close()
             conn.close()

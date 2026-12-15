@@ -1028,7 +1028,7 @@ class Database:
             # Connections are also checked while the application is importing,
             # before Flask has established a request context.
             if notify and has_request_context():
-                if request.blueprint in {"api", "write_api", "distribution_api"}:
+                if request.blueprint in {"api", "write_api", "distribution_api", "alogin", "asetup"}:
                     raise DatabaseUnavailable() from error
                 flash("Error connecting to database", "error")
             return None
@@ -1047,7 +1047,7 @@ class Database:
             tables_found = cur.fetchall()
         except Exception as error:
             ErrorPrinter.message("Database setup check failed.", error)
-            if has_request_context():
+            if has_request_context() and request.blueprint != "asetup":
                 flash("An error occurred whilst trying to check database setup", "error")
             return 2
         finally:
