@@ -35,6 +35,35 @@ class MavenLoaderTests(unittest.TestCase):
         self.assertEqual([(s.key, r.selector) for s in specs for r in s.releases], [("solderpyloader", "maven:latest")])
         http.get.assert_not_called()
 
+    def test_technic_catalog_lists_releases_and_resolves_the_selected_version(self):
+        http = Mock()
+        build = SimpleNamespace(minecraft="1.7.10", modloader="FORGE")
+        versions = ("0.3.2", "0.3.4", "0.3.4", "0.3.5-SNAPSHOT", "../bad")
+        http.get.side_effect = [self.metadata(*versions), self.metadata(*versions),
+                                bytes_response(self.checksum.encode())]
+        spec, = PlatformPackExport.available_downloaders(
+            build, "maven", include_maven_versions=True, http=http,
+        )
+        self.assertEqual([r.selector for r in spec.releases], ["maven:latest", "maven:0.3.4", "maven:0.3.2"])
+        self.assertEqual(http.get.call_count, 1)
+        with patch.object(PlatformPackExport, "_modrinth_downloader_dependencies", return_value=("Relauncher",)):
+            selected = PlatformPackExport.resolve_downloader(
+                "solderpyloader:maven:0.3.2", build, "modrinth", http=http,
+            )
+        self.assertEqual(selected.release.selector, "maven:0.3.2")
+        self.assertEqual(selected.release.version, "0.3.2")
+        self.assertEqual(selected.maven.sha512, self.checksum)
+        self.assertEqual(http.get.call_args.args[0], self.directory + "0.3.2/solderpy-loader-0.3.2.jar.sha512")
+
+    def test_rejects_unpublished_and_snapshot_pins_before_jar_lookup(self):
+        for version in ("0.3.1", "0.3.5-SNAPSHOT"):
+            with self.subTest(version=version):
+                http = Mock()
+                http.get.return_value = self.metadata("0.3.4", "0.3.5-SNAPSHOT")
+                with self.assertRaisesRegex(MavenError, "not published"):
+                    resolve_loader_file("maven:" + version, http=http)
+                self.assertEqual(http.get.call_count, 1)
+
     def test_resolve_selected_classifier_and_verify_jar(self):
         http = Mock()
         http.get.side_effect = [

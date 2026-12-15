@@ -213,6 +213,29 @@ def _selected_integration_version(value):
     return external_id(value[len(prefix):])
 
 
+@asite.app_template_filter()
+def stored_version_number(row):
+    """Hide only Solder's Minecraft prefix on linked releases, never change the stored name."""
+    number = row["version"]
+    if row.get("integration_version_id") and row.get("mcversion"):
+        return number.removeprefix(f"{row['mcversion']}-") or number
+    return number
+
+
+@asite.app_template_global()
+def integration_name(provider, label):
+    if label and label != provider:
+        return label
+    return "GitHub" if provider == GITHUB else (provider or "").title()
+
+
+@asite.app_template_global()
+def version_details(loader, provider, source):
+    loaders = f" ({', '.join(item.strip() for item in loader.split(','))})" if loader else ""
+    label = integration_name(provider, source)
+    return f"{loaders} [{label}]" if label else loaders
+
+
 def _management_updates(build, *, dry_run):
     entries = Build_modversion.get_update_candidates(build.id)
     errors = []
@@ -2272,7 +2295,8 @@ def advanced_optionals(build_id):
     )
     solderpy_loader_releases = ()
     solderpy_loader_error = None
-    loader_source = request.args.get("loader_source", "modrinth")
+    saved_maven = technic_solderpy_loader and technic_solderpy_loader.version_id.startswith("maven:")
+    loader_source = request.args.get("loader_source", "maven" if saved_maven else "modrinth")
     if loader_source not in {"maven", "modrinth"}:
         loader_source = "modrinth"
     if request.args.get("solderpy_loader") == "configure":
@@ -2287,6 +2311,7 @@ def advanced_optionals(build_id):
                     editor.packbuild,
                     loader_source,
                     specs=(spec,),
+                    include_maven_versions=True,
                 )
                 if available:
                     solderpy_loader_releases = available[0].releases
@@ -2352,7 +2377,10 @@ def integration_versions(build_id, mod_id):
         return jsonify(
             {
                 "versions": [
-                    version.management_json()
+                    dict(version.management_json(), details=version_details(
+                        None if mod.modtype == "PLUGIN" else version.loader_for_build(build.modloader),
+                        version.provider, version.integration_label if version.provider == MAVEN else None,
+                    ))
                     for version in versions
                     if version.version_id not in imported_ids
                 ]

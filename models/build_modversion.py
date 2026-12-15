@@ -182,9 +182,9 @@ class Build_modversion:
             cur.execute(
                 f"""SELECT build_modversion.id, build_modversion.optional,
                           modversions.version, modversions.id AS modverid,
-                          modversions.integration_version_id,
+                          modversions.integration_version_id, modversions.mcversion, modversions.modloader,
                           mods.name, mods.pretty_name, mods.id AS modid,
-                          mods.modtype, {VERSION_SOURCE_COLUMNS},
+                          mods.modtype, mods.side, {VERSION_SOURCE_COLUMNS},
                           EXISTS (
                               SELECT 1 FROM build_optional_group_items
                               WHERE build_optional_group_items.build_modversion_id =
@@ -208,7 +208,7 @@ class Build_modversion:
             build_rows = cur.fetchall() or []
 
             cur.execute(
-                f"""SELECT mods.id, mods.name, mods.pretty_name, mods.modtype,
+                f"""SELECT mods.id, mods.name, mods.pretty_name, mods.modtype, mods.side,
                           {MOD_SOURCE_COLUMNS}
                    FROM mods
                    {MOD_SOURCE_JOIN}
@@ -279,10 +279,7 @@ class Build_modversion:
             # A previously installed Modrinth release must stay selected even
             # when a new Maven mapping hides it from the available versions.
             if not any(row["id"] == build_entry["modverid"] for row in versions):
-                versions = [*versions, {
-                    "id": build_entry["modverid"], "version": build_entry["version"],
-                    "integration_label": build_entry.get("integration_label"),
-                }]
+                versions = [*versions, dict(build_row, id=build_row["modverid"])]
             build_entry["versions"] = versions
             buildlist.append(build_entry)
 

@@ -889,6 +889,11 @@ class PlatformPackExportTests(unittest.TestCase):
                 self.assertEqual({item["membership_id"] for item in manifest["packages"]}, expected_members)
 
     def test_server_export_bundles_loader_relauncher_and_server_launcher(self):
+        for selector in ("recommended", "latest"):
+            with self.subTest(selector=selector):
+                self._check_hosted_server_export(selector)
+
+    def _check_hosted_server_export(self, selector):
         loader_body = b"verified solderpy loader"
         relauncher_body = b"verified relauncher"
         launcher_body = b"verified crucible server"
@@ -952,7 +957,7 @@ class PlatformPackExportTests(unittest.TestCase):
                     REPOSITORY,
                     repository,
                     APPLICATION,
-                    selector="recommended",
+                    selector=selector,
                     http=FakeHTTP(
                         [
                             FakeResponse({}, body=loader_body),
@@ -986,7 +991,10 @@ class PlatformPackExportTests(unittest.TestCase):
                 )
 
         self.assertEqual(config["target"], "server")
-        self.assertEqual(config["build"], "recommended")
+        self.assertEqual(config["build"], selector)
+        self.assertEqual(config["api"], APPLICATION + "api/")
+        self.assertEqual(config["manifestVerification"], SIGNING_CONFIG)
+        self.assertNotIn("manifestFile", config)
 
     def test_server_export_requires_one_server_side_launcher(self):
         with self.assertRaisesRegex(

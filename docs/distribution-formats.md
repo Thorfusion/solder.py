@@ -170,9 +170,17 @@ entries (`optional = 1`), regardless of the saved advanced work list.
 
 ### SolderPy Modpack Loader in Technic Launcher
 
-For a public, published build, the optionals page can enable SolderPy Modpack Loader
-inside Technic Launcher. Select a compatible Modrinth version (the default)
-or **Maven (latest release)**. solder.py verifies both its JAR and required Relauncher JAR, then
+On the optionals page, configure Technic delivery before or after publishing.
+Technic uses the settings once the build is published. Hidden modpacks work
+by slug. For a private modpack or build, assign each player's Client UUID to
+the modpack. With **Web hosted (API)**, each player must also set `clientId`
+in `config/solderpy-loader.json` to fetch the manifest. The shared ZIP contains
+no client credentials.
+
+Select a compatible Modrinth version (the default)
+or choose **Thorfusion Maven** and click **Show versions**. Pick a specific
+release to keep it pinned, or **Latest release** to resolve it each time you
+save delivery. solder.py verifies both its JAR and required Relauncher JAR, then
 writes one internal Solder ZIP containing both JARs and
 `config/solderpy-loader.json`. This is a virtual API entry, not a mod in the
 management library. **Web hosted (API)** is the default and follows edits to
@@ -181,7 +189,7 @@ manifest in that ZIP. After editing the build, save the Technic configuration
 again to regenerate the snapshot.
 
 Choose **Technic Solder API** when configuring the build to let Technic install
-the normal state `0` required packages, its `LAUNCHER` package such as the
+the ungrouped state `0` required packages, its `LAUNCHER` package such as the
 legacy `bin/modpack.jar`, and the `BOOTSTRAP` entry. SolderPy Modpack Loader uses
 the selected manifest to handle optional content and advanced groups.
 This is the smaller Loader workload and keeps most file delivery on Technic's
@@ -313,9 +321,8 @@ JAR instead. CurseForge packs can also use a native CurseForge file. With a
 Modrinth or Maven Loader in a CurseForge pack, Relauncher still needs a
 compatible CurseForge file from its API or a manual file ID.
 
-The Maven coordinate is `com.thorfusion:solderpy-loader`. When you export or
-save the Technic configuration, solder.py resolves the latest stable release
-and verifies the downloaded JAR against its SHA-512 checksum. Browse artifacts
+The Maven coordinate is `com.thorfusion:solderpy-loader`. solder.py verifies
+the selected JAR against its published SHA-512 checksum. Browse artifacts
 at [Thorfusion Maven](https://maven.thorfusion.com/). Downloads use
 [the Maven file host](https://mavenfiles.thorfusion.com/). Modrinth and
 CurseForge archives require the `file-only` classifier for that release.
@@ -400,9 +407,22 @@ config/relauncher/config.cfg  (when Minimum Java Version is set)
 
 The loader configuration pins `target` to `server`, so it installs only the
 build's `SERVER` and `BOTH` packages from the chosen local manifest or bootstrap
-API and never opens the client optional-selection screen. The root JAR is the server software that is
-started normally, such as Crucible; it is not downloaded again by SolderPy
-Loader.
+API and never opens the client optional-selection screen.
+
+For automatic updates, select **Web hosted** and **Follow latest**. The
+universal loader resolves the signed `latest` manifest at each server start
+and updates managed mods, plugins, configs and other packages before discovery.
+The server executable and bootstrap JARs stay at the exported versions.
+**Include in archive** pins the pack to the exported snapshot.
+
+Keep the exported Relauncher JAR beside the loader and start the server JAR
+normally. For [Crucible dev-283](https://github.com/CrucibleMC/Crucible/releases/tag/staging-cd1de3d)
+on Java 8, run `java -jar Crucible.jar nogui` using the exported filename.
+On Java 21, use the release's `java9args.txt` with
+`java "@java9args.txt" -jar Crucible.jar nogui` and include
+[LWJGL3ify and UniMixins All](https://github.com/CrucibleMC/Crucible/commit/faf461294e67da33bd179fcc7298c2a03f5f40b1)
+as required server mods. Java 8 works without those two mods. Check the
+resolved build in the loader log and wait for the server's `Done` message.
 
 The build must contain exactly one required mod version whose type is
 `LAUNCHER (MODLOADER)` and whose side is `SERVER`. Its Solder package must have

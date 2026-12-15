@@ -1,4 +1,4 @@
-{%extends "layout.html"%} {%from "_badges.html" import integration_badge%} {%from "_modloader_dropdown.html" import modloader_dropdown%} {% set active_page = "modversion" %} {%block head%}
+{%extends "layout.html"%} {%from "_badges.html" import integration_badge, version_badge%} {%from "_modloader_dropdown.html" import modloader_dropdown%} {% set active_page = "modversion" %} {%block head%}
 <title>solder.py</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='css/table.css') }}" /> {%endblock%}{%block main%}
 
@@ -142,8 +142,8 @@
                         {%for upstream in upstream_versions%}
                         <tr>
                             <td>
-                                {{upstream.name}} {{integration_badge(upstream.provider, upstream.integration_label)}}
-                                {%if upstream.version_number != upstream.name%}<div class="small text-muted">{{upstream.version_number}}</div>{%endif%}
+                                {{upstream.version_number}} {{version_badge(remote=true)}} {{integration_badge(upstream.provider, upstream.integration_label)}}
+                                {%if upstream.version_number != upstream.name%}<div class="small text-muted">{{upstream.name}}</div>{%endif%}
                             </td>
                             <td>
                                     {%if upstream.game_versions|length == 1%}
@@ -258,7 +258,7 @@
         <tbody class="">
             {%for versions in modversions%}
             <tr>
-                <td>{{versions.version}} {{integration_badge(versions.integration_provider, versions.integration_label)}}</td>
+                <td title="{{versions.version}}">{{versions|stored_version_number}} {{version_badge()}} {{integration_badge(versions.integration_provider, versions.integration_label)}}</td>
                 <td>{{versions.mcversion_display or 'All'}}</td>
                 <td>{{versions.modloader or ''}}</td>
                 <td><code>{{versions.md5}}</code></td>

@@ -314,20 +314,6 @@ function hideoptions(optiontoshow, integrationUrl) {
     }
 }
 
-function integrationversionlabel(version) {
-    let label = version.version;
-    if (version.name && version.name !== version.version) {
-        label += " - " + version.name;
-    }
-    if (version.loaders && version.loaders.length) {
-        label += " (" + version.loaders.join(", ") + ")";
-    }
-    if (version.integration_label) {
-        label += " [" + version.integration_label + "]";
-    }
-    return label;
-}
-
 async function loadintegrationversions(selectId, endpoint) {
     const select = document.getElementById(selectId);
     if (!select || !endpoint || select.dataset.integrationLoaded === endpoint) {
@@ -349,30 +335,36 @@ async function loadintegrationversions(selectId, endpoint) {
             headers: {"Accept": "application/json"}
         });
         const payload = await response.json();
-        status.remove();
+        // Switching mods removes this request's placeholder, even when switching back.
+        if (!status.isConnected) {
+            return;
+        }
         if (!response.ok) {
-            throw new Error(payload.error || "Unable to load provider versions.");
+            status.textContent = payload.error || "Unable to load provider versions.";
+            select.removeAttribute("data-integration-loaded");
+            return;
         }
 
         if (!payload.versions.length) {
             status.textContent = "No additional compatible versions";
-            select.appendChild(status);
             return;
         }
 
+        const badge = document.getElementById("remote-version-badge").content;
         payload.versions.forEach(version => {
             const option = document.createElement("option");
             option.value = "integration:" + version.id;
-            option.textContent = integrationversionlabel(version);
+            option.title = version.name;
+            option.append(version.version, " ", badge.cloneNode(true), version.details);
             option.setAttribute("data-integration-version", version.id);
             select.appendChild(option);
         });
-    } catch (error) {
-        status.textContent = error.message || "Unable to load provider versions.";
-        if (!status.parentNode) {
-            select.appendChild(status);
+        status.remove();
+    } catch {
+        if (status.isConnected) {
+            status.textContent = "Unable to load provider versions.";
+            select.removeAttribute("data-integration-loaded");
         }
-        select.removeAttribute("data-integration-loaded");
     }
 }
 

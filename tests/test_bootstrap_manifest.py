@@ -221,6 +221,17 @@ class BootstrapManifestTests(unittest.TestCase):
         self.assertEqual(result["download"]["format"], "solder_zip")
         self.assertEqual(result["download"]["extract_to"], ".")
 
+    def test_legacy_jar_metadata_does_not_emit_negative_sizes_or_anonymous_sources(self):
+        item = package(4, 10, "example")
+        item.jarfilesize = -1
+        item.download_source_url = "https://example.test/unknown.jar"
+        entry = BootstrapManifest.render(
+            modpack(), build(1, "1.0"), [item], [], "https://cdn.example.test/mods/", {},
+        )["packages"][0]
+        self.assertIsNone(entry["filesize"])
+        self.assertIsNone(entry["download"]["filesize"])
+        self.assertNotIn("sources", entry["download"])
+
     def test_modrinth_mod_prefers_native_jar_and_keeps_solder_fallback(self):
         selected = package(4, 10, "example-mod")
         selected.integration_provider = "MODRINTH"
@@ -375,6 +386,65 @@ class BootstrapManifestTests(unittest.TestCase):
         self.assertFalse(
             manifest["packages"][0]["enforce"]
         )
+
+    def test_single_group_uses_first_available_default_for_the_target(self):
+        options = group(1, 10)
+        for membership, slug, order in ((11, "second", 20), (12, "first", 10)):
+            choice = group(1, membership).items[0]
+            choice.mod_slug = slug
+            choice.selected_by_default = False
+            choice.sort_order = order
+            options.items.append(choice)
+        # The selected client-only membership (10) was filtered out by the server query.
+        packages = [package(1, 11, "second", 2), package(2, 12, "first", 2)]
+        for single in (True, False):
+            with self.subTest(single=single):
+                options.is_single = single
+                options.selection_type = int(single)
+                result = BootstrapManifest.render(
+                    modpack(), build(1, "1.0"), packages, [options],
+                    "https://cdn.example.test/mods/", {}, target="server",
+                )
+                self.assertEqual(result["selection_policy"]["default_memberships"], [12] if single else [])
+                self.assertEqual(result["selection_policy"]["required_memberships"], [])
+                self.assertEqual(
+                    [c["selected_by_default"] for c in result["groups"][0]["choices"]],
+                    [False, single],
+                )
+                self.assertEqual(
+                    [p["selection"]["selected_by_default"] for p in result["packages"]],
+                    [False, single],
+                )
+        self.assertFalse(options.items[-1].selected_by_default)
+
+    def test_install_path_and_ownership_changes_are_reported_without_a_new_jar(self):
+        item = package(4, 10, "example")
+        args = modpack(), build(1, "1.0"), [item], [], "https://cdn.example.test/mods/", {}
+        old = BootstrapManifest.render(*args)
+        item.installed_jar_filename = "custom.jar"
+        renamed = BootstrapManifest.render(*args)
+        native = BootstrapManifest.render(*args, install_owners={10: "launcher"})
+        for previous, current in ((old, renamed), (renamed, native)):
+            changes = BootstrapManifest.changes(previous, current)
+            self.assertEqual(changes["updated"], [
+                {"from": previous["packages"][0], "to": current["packages"][0]}
+            ])
+
+    def test_dependency_changes_use_slugs_and_ignore_cloned_membership_ids(self):
+        def render(offset, dependencies):
+            return BootstrapManifest.render(
+                modpack(), build(1, "1.0"),
+                [package(1, 10 + offset, "app"), package(2, 11 + offset, "lib", 1)],
+                [], "https://cdn.example.test/mods/", dependencies,
+            )
+
+        dependencies = {1: [{"id": 2, "name": "lib"}]}
+        previous = render(0, {})
+        current = render(10, dependencies)
+        changes = BootstrapManifest.changes(previous, current)
+        self.assertTrue(changes["selection_changed"])
+        self.assertEqual(changes["updated"], [])
+        self.assertFalse(BootstrapManifest.changes(current, render(20, dependencies))["selection_changed"])
 
     def test_build_local_ids_do_not_report_selection_change(self):
         previous = BootstrapManifest.render(

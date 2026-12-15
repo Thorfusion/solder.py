@@ -2614,6 +2614,12 @@ def exercise_synthetic_user_login(
             or b'name="java_runtime"' not in build_editor
         ):
             raise AssertionError("The authenticated build editor did not render")
+        build_rows, _, available_mods = build_editor.partition(b'id="build_mod_dropdown_options"')
+        if b'data-side="BOTH">BOTH</span>' not in build_rows:
+            raise AssertionError("Missing side badge in the build list")
+        for side in ("CLIENT", "SERVER"):
+            if f'data-side="{side}">{side}</span>'.encode() not in available_mods:
+                raise AssertionError(f"Missing {side} badge in the Add Mod dropdown")
 
     with opener.open(f"{base_url}/modpackbuild/1?export=1", timeout=5) as response:
         export_editor = response.read()
@@ -2817,6 +2823,25 @@ def exercise_export_archives(opener, base_url, database_container):
             raise AssertionError("Hosted Loader export lost its channel or verification key")
         if "manifestFile" in config:
             raise AssertionError("Hosted Loader export incorrectly selected a local manifest")
+
+    # Configuring Technic delivery must not grant access to the underlying build.
+    mysql(database_container, """
+        INSERT INTO technic_solderpy_loader_builds
+            (build_id, version_id, version, bootstrap_path, bootstrap_md5, bootstrap_filesize)
+        SELECT id, 'maven:0.3.4', '0.3.4', 'bootstrap.zip', REPEAT('a', 32), 1234
+        FROM builds WHERE id IN (20, 21, 23, 24);
+    """)
+    for path, private in (("ci-hidden-pack/1.0", False), ("ci-private-pack/1.0", True),
+                          ("ci-api-variants/private", True)):
+        url = f"{base_url}/api/modpack/{path}?include=mods"
+        manifest = request_json(url + ("&cid=ci-client-id-not-a-secret" if private else ""))
+        if not any(mod["name"] == "solderpy-loader-bootstrap" for mod in manifest["mods"]):
+            raise AssertionError(f"Technic delivery missing for {path}")
+        if private and request_json_with_status(url)[0] != 404:
+            raise AssertionError(f"Technic delivery exposed {path} without a client UUID")
+    draft = f"{base_url}/api/modpack/ci-api-variants/unpublished?cid=ci-client-id-not-a-secret"
+    if request_json_with_status(draft)[0] != 404:
+        raise AssertionError("Technic delivery exposed an unpublished build")
 
 
 def test_fixture(image: str, fixture: Path | None, migrate: bool) -> None:

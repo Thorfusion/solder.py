@@ -257,6 +257,27 @@ class TechnicSolderPyLoaderTests(unittest.TestCase):
         uploaded_key = r2.upload_file.call_args.args[2]
         self.assertTrue(uploaded_key.startswith("mods/_solderpy/"))
 
+    def test_hosted_technic_delivery_can_be_prepared_without_embedding_credentials(self):
+        selected, loader, relauncher = selected_downloader()
+        for published, private_build, private_pack in ((0, 0, 0), (1, 1, 0), (1, 0, 1)):
+            build = SimpleNamespace(id=7, version="1.0", is_published=published, private=private_build)
+            pack = SimpleNamespace(id=3, slug="example-pack", hidden=1, private=private_pack)
+            with (
+                self.subTest(build=build, pack=pack), tempfile.TemporaryDirectory() as directory,
+                patch("models.technic_solderpy_loader.Database.get_connection") as connect,
+                patch.object(TechnicSolderPyLoader, "get"),
+            ):
+                TechnicSolderPyLoader.configure(
+                    build, pack, selected, directory, "https://cdn.example.test/mods/",
+                    "https://solder.example.test/", http=FakeHTTP((loader, relauncher)),
+                )
+                connect.return_value.commit.assert_called_once()
+                with zipfile.ZipFile(next(Path(directory).rglob("*.zip"))) as archive:
+                    config = json.loads(archive.read("config/solderpy-loader.json"))
+                self.assertEqual(config["api"], "https://solder.example.test/api/")
+                self.assertNotIn("clientId", config)
+                self.assertNotIn("manifestFile", config)
+
     def test_configure_bundles_client_manifest_with_requested_technic_ownership(self):
         selected, loader, relauncher = selected_downloader()
         build = SimpleNamespace(id=7, version="1.0", private=0, is_published=1)

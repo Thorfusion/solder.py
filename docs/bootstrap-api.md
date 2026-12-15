@@ -55,7 +55,7 @@ three optional states.
 
 ## Manifest shape
 
-This abbreviated example is a complete, valid schema-version 1 response:
+This example illustrates schema version 1. The hashes and signature are placeholders.
 
 ```json
 {
@@ -249,8 +249,13 @@ pinned in the exported `config/solderpy-loader.json`. Reject the manifest
 before using any package URL when the signature, algorithm, or `key_id` does
 not match the exported verification configuration.
 
-Unknown fields must be ignored. A client must reject an unknown
-`schema_version` unless it explicitly supports that version.
+Clients ignore unknown fields after verifying the entire signed document.
+Preserve explicit JSON nulls in cached signed manifests so a later HTTP 304
+can reuse the original signature. Reject unsupported schema versions.
+
+Both hosted and bundled manifests contain only packages for the requested
+target and shared `BOTH` packages. The loader accepts older snapshots without
+`side` and rejects a declared side that conflicts with the manifest target.
 
 ## Advanced optional rules
 
@@ -278,9 +283,15 @@ When it is `advanced`:
 5. Do not install an unselected grouped package even if its numeric state is
    `0`. That numeric state is its separate Technic/basic behavior.
 
+If target filtering removes the default from a single-choice group, solder.py
+selects the first remaining choice in sort order for that target. This applies
+to the choice, the package selection and `default_memberships`. Empty groups
+are omitted. Multiple-choice groups keep their surviving defaults.
+
 Package dependencies are always required. A selected package's dependencies
 must also be selected. `present: true` identifies the exact target-compatible
-build membership. If `present` is false, the build cannot satisfy that
+build membership. Its slug and version must agree with the resolved package.
+If `present` is false, the build cannot satisfy that
 dependency for the requested target; stop with a useful error rather than
 silently downloading some other version. If dependency closure conflicts with
 a single-choice group, ask the user to choose a valid combination or fail in
@@ -316,14 +327,19 @@ legacy `bootstrap_managed` boolean mirroring whether that value is `loader`.
 Launcher-owned dependencies therefore remain visible and can satisfy closure
 without being downloaded twice.
 
-Generated Modrinth and CurseForge exports use a local client manifest and put
-the exact memberships installed by the platform in the Loader configuration's
-`launcherOwnedMemberships`. If native resolution falls
-back to Solder, the package remains Loader-owned. Advanced-group choices always
+Generated Modrinth exports record exact ownership separately in the client
+and server snapshots. CurseForge exports provide a local client manifest
+and list the native memberships in `launcherOwnedMemberships`. A change to
+that list invalidates cached ownership while retaining stable client choices.
+If native resolution falls back to Solder, the package remains Loader-owned.
+Advanced-group choices always
 remain Loader-owned because native manifests cannot enforce their selection
-rules. `platform=technic` is server-owned: Technic owns ungrouped required
-packages only when that build uses Technic delivery, while SolderPy Modpack Loader owns
-optional and advanced content.
+rules. With Technic delivery, Technic installs ungrouped required client
+packages. SolderPy Modpack Loader handles advanced choices, including grouped
+state `0` entries. Server requests and explicit ownership bypass Technic
+inference. Launcher-owned mods need a verified raw JAR MD5, even when the
+launcher installs a ZIP. The loader uses this hash to find and protect the
+actual installed file across renames and ownership changes.
 
 `enforce` is a mod-wide SolderPy Modpack Loader package
 policy and defaults to `true`. Other downloaders and export formats ignore it.
@@ -375,9 +391,11 @@ This field is additive to schema version 1. Older Loader versions ignore it,
 so administrators must update the installed Loader before relying on forced
 content hashing.
 
-`download.format: solder_zip` is used by `CONFIG`, `RES`, `NONE`, and other
-non-mod content. Download the archive, verify its byte size when supplied,
-verify its MD5, and extract its contents relative to `download.extract_to`.
+`download.format: solder_zip` is used by `CONFIG`, `RES`, `NONE`, `PLUGIN` and other
+non-mod content. Plugin archives preserve the `plugins/` destination, even
+when a mod with the same filename installs under `mods/`. Download the archive,
+verify its byte size when supplied, verify its MD5, and extract its contents
+relative to `download.extract_to`.
 A robust bootstrap implementation should:
 
 1. Download into a temporary file on the same filesystem.
@@ -417,11 +435,16 @@ GET /api/modpack/example-pack/recommended/bootstrap?from=2.0
 ```
 
 The response adds `changes.added`, `changes.updated`, `changes.removed`,
-`changes.from`, `changes.to`, `changes.from_manifest_hash`, and
-`changes.selection_changed`, and `changes.update_policy_changed`. The full
-`packages`, `groups`, and `update_policy` values remain authoritative;
-`changes` is an optimization and UI summary, not a replacement for
-reconciliation.
+`changes.from`, `changes.to`, `changes.from_manifest_hash`,
+`changes.selection_changed` and `changes.update_policy_changed`. Use the full
+`packages`, `groups` and `update_policy` for reconciliation. The summary reports
+changes to version, MD5, format, install destination, owner
+or enforcement in `changes.updated`. A dependency change can set
+`changes.selection_changed` without changing the artifact. Cloning a build
+and renumbering memberships alone does not change the selection rules.
+
+If a comparison request returns 404, the loader retries once without `from`
+or the cached ETag and verifies the complete signed response.
 
 Send the returned `ETag` in `If-None-Match` on later identical requests. A
 `304 Not Modified` means the locally stored manifest may be reused. Responses
@@ -470,6 +493,7 @@ SolderPy Modpack Loader also accepts a local snapshot of this manifest format:
 ```json
 {
   "enabled": true,
+  "modpack": "example-pack",
   "target": "client",
   "manifestFile": "config/solderpy-loader/manifest.json"
 }

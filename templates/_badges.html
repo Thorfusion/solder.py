@@ -1,11 +1,24 @@
 {% macro integration_badge(provider, label) -%}
-{% if provider %}<span class="badge {% if provider|upper == 'MODRINTH' %}bg-success{% else %}bg-info text-dark{% endif %}">{{label or provider|title}}</span>{% endif %}
+{% if provider %}<span class="badge {% if provider|upper == 'MODRINTH' %}bg-success{% else %}bg-info text-dark{% endif %}">{{integration_name(provider, label)}}</span>{% endif %}
 {%- endmacro %}
 
-{% macro modtype_badge(modtype) -%}
-{% set kind = (modtype or 'NONE')|upper -%}
+{% macro version_badge(remote=false) -%}
+{% set color = 'primary' if remote else 'secondary' -%}
+<span class="badge bg-{{color}}-subtle text-{{color}}-emphasis">{{'Remote' if remote else 'Local'}}</span>
+{%- endmacro %}
+
+{% macro local_version(version) -%}
+{{version|stored_version_number}} {{version_badge()}}{{version_details(version.modloader, version.integration_provider, version.integration_label)}}
+{%- endmacro %}
+
+{% macro mod_badges(mod) -%}
+{% set kind = (mod.modtype or 'NONE')|upper -%}
 {% if kind == 'MCIL' %}{% set kind = 'BOOTSTRAP' %}{% endif -%}
+{% set side = (mod.side or 'BOTH')|upper -%}
+{% set color = {'CLIENT': 'primary', 'SERVER': 'warning'}.get(side, 'secondary') -%}
 <span class="badge" data-modtype="{{kind}}">{{kind}}{% if kind == 'LAUNCHER' %} (MODLOADER){% endif %}</span>
+<span class="badge bg-{{color}}-subtle text-{{color}}-emphasis" data-side="{{side}}">{{side}}</span>
+{{integration_badge(mod.integration_provider, mod.integration_label)}}
 {%- endmacro %}
 
 {% macro library_tabs(endpoint, modtype, query=none) -%}

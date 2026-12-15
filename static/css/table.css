@@ -58,6 +58,36 @@
   width: 20%;
 }
 
+.table .version-select {
+  min-width: min(18rem, 22vw);
+}
+
+/* Native selects keep the same text on browsers without styled options. */
+@supports (appearance: base-select) {
+  .version-select,
+  .version-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .version-select::picker-icon {
+    display: none;
+  }
+
+  .version-select selectedcontent {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .version-select::picker(select) {
+    background: var(--bs-body-bg);
+    color: var(--bs-body-color);
+    border: var(--bs-border-width) solid var(--bs-border-color);
+    border-radius: var(--bs-border-radius);
+  }
+}
+
 .tablewidthid {
   width: 2rem;
 }
