@@ -51,13 +51,15 @@ from .maven import (
     artifact_file_url,
     validate_solder_slug,
 )
-from .mod import DuplicateModError, Mod
+from .mod import DuplicateModError, Mod, plugin_slug
 from .mod_dependency import DependencyError, ModDependency
 from .mod_files import publish_exclusive
 from .mod_integration_settings import IntegrationChangedError, ModIntegrationSettings, VersionNameTaken
 from .modversion import Modversion
+from .modversion_provider_id import project_provider_key
 from .release import USER_AGENT
 from .repository_url import repository_slug_part
+from .version_selection import is_upgrade
 
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,12 @@ logger = logging.getLogger(__name__)
 MODRINTH = "MODRINTH"
 GITHUB = "GITHUB"
 SUPPORTED_PROVIDERS = (MODRINTH, MAVEN, GITHUB)
+# Modrinth v2 returns plugins as project_type=mod. A single project can
+# publish separate server plugins and mod JARs for the same game version.
+PLUGIN_LOADERS = frozenset({
+    "BUKKIT", "SPIGOT", "PAPER", "PURPUR", "FOLIA", "SPONGE",
+    "BUNGEECORD", "VELOCITY", "WATERFALL", "GEYSER",
+})
 SUPPORTED_LOADERS = (
     "FORGE",
     "NEOFORGE",
@@ -189,6 +197,8 @@ class ExternalProject:
     side: str = "BOTH"
     distribution_allowed: bool = True
     available: bool = True
+    modtype: str = "MOD"
+    loaders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -474,7 +484,9 @@ class ModrinthProvider(ExternalProvider):
         return hostname == "cdn.modrinth.com" or hostname.endswith(".modrinth.com")
 
     @staticmethod
-    def _project(payload, author=None):
+    def _project(payload, author=None, *, plugin=False):
+        loaders = tuple(str(value).upper() for value in payload.get("loaders") or ())
+        plugin = plugin or payload.get("project_type") == "plugin" or bool(loaders and PLUGIN_LOADERS.issuperset(loaders))
         environment = payload.get("environment") or []
         if environment:
             client_side = "unsupported" if all(
@@ -504,30 +516,54 @@ class ModrinthProvider(ExternalProvider):
                 or payload.get("author")
                 or ""
             ),
-            link=f"https://modrinth.com/mod/{payload.get('slug') or payload.get('id')}",
+            link=f"https://modrinth.com/{'plugin' if plugin else 'mod'}/{payload.get('slug') or payload.get('id')}",
             icon_url=payload.get("icon_url"),
             license=str(license_name) if license_name else None,
-            side=_side_from_support(client_side, server_side),
+            side="SERVER" if plugin else _side_from_support(client_side, server_side),
+            modtype="PLUGIN" if plugin else "MOD",
+            loaders=loaders,
             available=str(payload.get("status", "approved")) not in {"rejected", "withheld"},
             distribution_allowed=True,
             )
 
-    def search(self, query, limit=30):
+    def search(self, query, limit=30, *, modtype="MOD"):
+        plugin = modtype == "PLUGIN"
         payload = self._request_json(
             "/search",
             params={
                 "query": str(query or "").strip(),
-                "facets": json.dumps([["project_type:mod"]]),
+                "facets": json.dumps([["project_type:plugin" if plugin else "project_type:mod"]]),
                 "limit": min(max(int(limit), 1), 100),
             },
         )
-        return [self._project(item) for item in payload.get("hits", [])]
+        return [self._project(item, plugin=plugin) for item in payload.get("hits", [])]
+
+    @staticmethod
+    def as_plugin(project):
+        if project.loaders and PLUGIN_LOADERS.isdisjoint(project.loaders):
+            raise IntegrationError("This Modrinth project does not publish server plugins.")
+        return replace(project, modtype="PLUGIN", side="SERVER",
+                       link=f"https://modrinth.com/plugin/{project.slug}")
+
+    @staticmethod
+    def matches_type(version, modtype):
+        loaders = getattr(version, "loaders", ())
+        if modtype == "PLUGIN":
+            return not PLUGIN_LOADERS.isdisjoint(loaders)
+        return not loaders or not PLUGIN_LOADERS.issuperset(loaders)
+
+    @staticmethod
+    def release_loader(mod, loader):
+        # A hybrid server can load Bukkit plugins alongside Forge mods.
+        if getattr(mod, "modtype", None) == "PLUGIN" and normalize_modloader(loader) not in PLUGIN_LOADERS:
+            return None
+        return loader
 
     def get_project(self, project_id):
         project_id = self.project_reference(project_id)
         payload = self._request_json(f"/project/{project_id}")
-        if payload.get("project_type") != "mod":
-            raise IntegrationError("The selected Modrinth project is not a mod.")
+        if payload.get("project_type") not in {"mod", "plugin"}:
+            raise IntegrationError("The selected Modrinth project is not a mod or plugin.")
         members = self._request_json(f"/project/{project_id}/members")
         members = sorted(
             (
@@ -581,8 +617,8 @@ class ModrinthProvider(ExternalProvider):
             ):
                 raise IntegrationError("Enter a normal HTTPS Modrinth project URL.")
             parts = [part for part in parsed.path.split("/") if part]
-            if len(parts) != 2 or parts[0] not in {"mod", "project"}:
-                raise IntegrationError("Enter a Modrinth mod project URL.")
+            if len(parts) != 2 or parts[0] not in {"mod", "plugin", "project"}:
+                raise IntegrationError("Enter a Modrinth mod or plugin project URL.")
             value = parts[1]
         return external_id(value)
 
@@ -1157,6 +1193,12 @@ class ModIntegration:
         return value[:255]
 
     @classmethod
+    def _modrinth_slug(cls, project):
+        slug = cls._slug(project.slug or project.title)
+        # Stable paths regardless of which variant was added first.
+        return plugin_slug(slug) if getattr(project, "modtype", None) == "PLUGIN" else slug
+
+    @classmethod
     def configure_maven(
         cls, user_id, *, target_mod=None, can_link_existing=False,
         solderpy_loader_direct=False, **fields,
@@ -1215,7 +1257,15 @@ class ModIntegration:
                 "This project does not allow third-party distribution."
             )
 
-        existing = Mod.get_by_integration(project.provider, project.project_id)
+        metadata = metadata or {}
+        if provider_name == MODRINTH and (
+            metadata.get("modtype") == "PLUGIN" or (_change_context or {}).get("plugin")
+        ):
+            project = ModrinthProvider.as_plugin(project)
+        modtype = "PLUGIN" if getattr(project, "modtype", None) == "PLUGIN" else "MOD"
+        if _bootstrap and modtype == "PLUGIN":
+            raise IntegrationError("A server plugin cannot be a bootstrap mod.")
+        existing = Mod.get_by_integration(project.provider, project.project_id, plugin=modtype == "PLUGIN")
         if existing:
             if solder_slug is not None and existing.name != solder_slug:
                 raise IntegrationError("That Modrinth project is already linked to a different Solder slug.")
@@ -1223,15 +1273,14 @@ class ModIntegration:
                 raise MavenConflict("The Maven artifact already belongs to another mod.")
             return existing, False
 
-        metadata = metadata or {}
         title = str(metadata.get("name") or project.title)[:255]
         description = str(metadata.get("description") or project.description)[:255]
         author = str(metadata.get("author") or project.author)[:255]
         link = str(metadata.get("link") or project.link)[:255]
-        side = str(metadata.get("side") or project.side).upper()
+        side = "SERVER" if modtype == "PLUGIN" else str(metadata.get("side") or project.side).upper()
         # A configured Maven artifact already has a server-generated slug or
         # an explicitly selected local slug, which may contain underscores.
-        slug = project.slug if project.provider == MAVEN else solder_slug or cls._slug(project.slug or title)
+        slug = project.slug if project.provider == MAVEN else solder_slug or cls._modrinth_slug(project)
 
         if project.provider in {MODRINTH, MAVEN}:
             existing_slug = Mod.get_by_name_api(slug)
@@ -1262,10 +1311,10 @@ class ModIntegration:
                         raise IntegrationLinkPermissionError(
                             "Mod management permission is required to link another integration to an existing mod."
                         )
-                    if existing_slug.modtype != "MOD" and not (
+                    if existing_slug.modtype != modtype and not (
                         _bootstrap and existing_slug.modtype == "BOOTSTRAP"
                     ):
-                        raise IntegrationError("Only MOD entries can be linked to Modrinth.")
+                        raise IntegrationError(f"Only {modtype} entries can be linked to this Modrinth project.")
                 try:
                     linked = Mod.link_integration(
                         existing_slug.id,
@@ -1276,7 +1325,7 @@ class ModIntegration:
                     )
                 except DuplicateModError as error:
                     mapped = Mod.get_by_integration(
-                        project.provider, project.project_id
+                        project.provider, project.project_id, plugin=modtype == "PLUGIN"
                     )
                     if mapped and (target_mod_id is None or mapped.id == target_mod_id) and (
                         solder_slug is None or mapped.name == solder_slug
@@ -1289,7 +1338,8 @@ class ModIntegration:
                     if _change_context is not None:
                         _change_context.setdefault("linked_mods", []).append(
                             (
-                                linked.id, project.provider, project.project_id,
+                                linked.id, project_provider_key(project.provider, plugin=modtype == "PLUGIN"),
+                                project.project_id,
                                 existing_slug.side, side,
                             )
                         )
@@ -1316,14 +1366,14 @@ class ModIntegration:
                 link,
                 title,
                 side,
-                "MOD",
+                modtype,
                 f"Managed by {project.provider.title()} project {project.project_id}",
                 integration_provider=project.provider,
                 integration_project_id=project.project_id,
             )
         except DuplicateModError as error:
             existing = Mod.get_by_integration(
-                project.provider, project.project_id
+                project.provider, project.project_id, plugin=modtype == "PLUGIN"
             )
             if existing and (solder_slug is None or existing.name == solder_slug):
                 return existing, False
@@ -1405,18 +1455,22 @@ class ModIntegration:
             provider = GitHubProvider(http=http)
             project = provider.resolve_project(reference)
         else:
-            if str(mod.modtype or "").upper() != "MOD":
+            if str(mod.modtype or "").upper() not in {"MOD", "PLUGIN"}:
                 raise IntegrationError(
-                    "Modrinth projects can only be linked to MOD entries."
+                    "Modrinth projects can only be linked to MOD or PLUGIN entries."
                 )
             provider = ModrinthProvider(http=http)
             project = provider.get_project(
                 ModrinthProvider.project_reference(reference)
             )
+            if mod.modtype == "PLUGIN":
+                project = ModrinthProvider.as_plugin(project)
+            elif getattr(project, "modtype", None) == "PLUGIN":
+                raise IntegrationError("Set this entry's type to PLUGIN before linking it.")
 
         if not project.available or not project.distribution_allowed:
             raise IntegrationError("That upstream project cannot be used by Solder.")
-        existing = Mod.get_by_integration(project.provider, project.project_id)
+        existing = Mod.get_by_integration(project.provider, project.project_id, plugin=mod.modtype == "PLUGIN")
         if existing is not None and int(existing.id) != int(mod.id):
             raise IntegrationError(
                 "That upstream project is already linked to another mod."
@@ -1425,6 +1479,7 @@ class ModIntegration:
             linked = Mod.link_integration(
                 mod.id, project.provider, project.project_id,
                 side=project.side if project.provider == MODRINTH else None,
+                expected_modtype=mod.modtype,
             )
         except DuplicateModError as error:
             raise IntegrationError(
@@ -1442,6 +1497,8 @@ class ModIntegration:
                 release, matches = ModrinthProvider(http=http).match_existing_jar(
                     mod["integration_project_id"], version_id, jar
                 )
+                if not ModrinthProvider.matches_type(release, mod.get("modtype")):
+                    raise IntegrationError("The Modrinth release does not match this package type.")
             elif mod["integration_provider"] == MAVEN:
                 release, matches = MavenProvider(http=http).match_existing_jar(
                     mod, version_id, jar, force=force
@@ -1464,7 +1521,8 @@ class ModIntegration:
         except IntegrationError:
             raise
         except ValueError as error:
-            raise IntegrationError(str(error)) from error
+            logger.warning("Invalid metadata while verifying a provider release", exc_info=True)
+            raise IntegrationError("The provider returned invalid metadata for this release.") from error
         return release.version_id, source, False
 
     @staticmethod
@@ -1549,10 +1607,12 @@ class ModIntegration:
             raise IntegrationError(
                 "This provider no longer permits this project to be imported."
             )
-        lookup = (mod.integration_project_id, build.minecraft, build.modloader)
+        lookup = (mod.integration_project_id, build.minecraft, ModrinthProvider.release_loader(mod, build.modloader))
         if read_only and provider.provider == MAVEN:
             return provider.list_versions(*lookup, read_only=True)
         releases = provider.list_versions(*lookup)
+        if mod.integration_provider == MODRINTH:
+            releases = [v for v in releases if ModrinthProvider.matches_type(v, getattr(mod, "modtype", None))]
         if mod.integration_provider == MODRINTH and sources:
             return cls._without_maven_games(releases, sources)
         return releases
@@ -1576,6 +1636,8 @@ class ModIntegration:
         if mod.integration_provider != MAVEN or not getattr(mod, "maven_artifact_ids", ()):
             provider = provider_for_user(mod.integration_provider, user_id, http=http)
             versions = provider.list_all_versions(mod.integration_project_id)
+            if mod.integration_provider == MODRINTH:
+                versions = [v for v in versions if ModrinthProvider.matches_type(v, getattr(mod, "modtype", None))]
             releases.extend(cls._without_maven_games(versions, sources) if sources else versions)
         return [version for version in releases if version.version_id not in imported]
 
@@ -1839,18 +1901,21 @@ class ModIntegration:
         project = provider.get_project(project_id)
         if not project.available or not project.distribution_allowed:
             raise IntegrationError(f'Modrinth project "{project_id}" cannot be imported.')
+        if context.get("plugin"):
+            project = ModrinthProvider.as_plugin(project)
+        modtype = "PLUGIN" if getattr(project, "modtype", None) == "PLUGIN" else "MOD"
         context["projects"][project_id] = project
-        linked = Mod.get_by_integration(MODRINTH, project_id)
+        linked = Mod.get_by_integration(MODRINTH, project_id, plugin=modtype == "PLUGIN")
         if linked:
             return linked
-        slug = cls._slug(project.slug or project.title)
+        slug = cls._modrinth_slug(project)
         local = Mod.get_by_name_api(slug)
         if local and (local.integration_provider or local.integration_project_id):
             raise IntegrationError(f'The local mod slug "{slug}" already belongs to another integration.')
-        if local and local.modtype != "MOD":
-            raise IntegrationError(f'Only MOD entries can be linked to Modrinth. Check "{slug}".')
+        if local and local.modtype != modtype:
+            raise IntegrationError(f'Expected a {modtype} entry for "{slug}".')
         return SimpleNamespace(
-            id=local.id if local else None, name=slug, pretty_name=project.title,
+            id=local.id if local else None, name=slug, pretty_name=project.title, modtype=modtype,
             integration_provider=MODRINTH, integration_project_id=project_id,
         )
 
@@ -1875,18 +1940,35 @@ class ModIntegration:
         return replacement
 
     @staticmethod
-    def _dependency_release(provider, project_id, version_id, build, mod):
+    def _preferred_dependency_release(releases, minecraft):
+        """Keep provider order unless a comparable release is clearly newer."""
+        candidates = iter(releases)
+        selected = next(candidates, None)
+        for candidate in candidates:
+            if is_upgrade(
+                selected.version_number, candidate.version_number, minecraft,
+                current_channel=selected.release_type, candidate_channel=candidate.release_type,
+            ):
+                selected = candidate
+        return selected
+
+    @classmethod
+    def _dependency_release(cls, provider, project_id, version_id, build, mod):
         if version_id:
             return provider.get_version(
                 project_id, version_id, build.minecraft, build.modloader
             )
         versions = provider.list_versions(project_id, build.minecraft, build.modloader)
-        if not versions:
+        modtype = getattr(mod, "modtype", None)
+        release = cls._preferred_dependency_release(
+            (v for v in versions if ModrinthProvider.matches_type(v, modtype)), build.minecraft
+        )
+        if release is None:
             raise IntegrationError(
                 f'Required dependency "{mod.pretty_name}" '
                 "has no compatible Modrinth version for this build."
             )
-        return versions[0]
+        return release
 
     @classmethod
     def _maven_dependency(cls, mod, build, minecraft, *, http, read_only):
@@ -1898,9 +1980,10 @@ class ModIntegration:
         if len(games) != 1:
             raise IntegrationError("Import each Minecraft version with Maven dependencies separately.")
         releases = cls._maven_releases(sources[games[0]], build.modloader)
-        if not releases:
+        release = cls._preferred_dependency_release(releases, games[0])
+        if release is None:
             raise IntegrationError(f'No compatible Maven release for "{mod.name}".')
-        return releases[0]
+        return release
 
     @classmethod
     def _materialize_modrinth_dependencies(
@@ -2079,6 +2162,10 @@ class ModIntegration:
                         provider, project_id, version_id, dependency_build, dependency_mod
                     )
                 if preview is not None:
+                    if dependency_version.provider == MODRINTH and not ModrinthProvider.matches_type(
+                        dependency_version, getattr(dependency_mod, "modtype", None)
+                    ):
+                        raise IntegrationError("The selected Modrinth release does not match this package type.")
                     dependency_version.validate_compatibility(
                         stored_minecraft or dependency_build.minecraft,
                         stored_modloader or dependency_build.modloader,
@@ -2309,6 +2396,7 @@ class ModIntegration:
                 if _build_rules is None:
                     _build_rules = ModDependency.inherited_for_build(build.id)
             _dependency_context = {
+                "plugin": getattr(mod, "modtype", None) == "PLUGIN",
                 "resolve": resolve_dependencies,
                 "overrides": dependency_overrides,
                 "inherited": (_build_rules or {}).get(mod.id, {}),
@@ -2480,6 +2568,13 @@ class ModIntegration:
         provider = _provider or provider_for_user(
             mod.integration_provider, user_id, http=http
         )
+        modtype = getattr(mod, "modtype", "MOD")
+        if modtype == "PLUGIN":
+            if mod.integration_provider != MODRINTH:
+                raise IntegrationError("Only Modrinth can import plugin versions.")
+            build = SimpleNamespace(
+                minecraft=build.minecraft, modloader=ModrinthProvider.release_loader(mod, build.modloader)
+            )
         external = _external
         if external is None:
             project = provider.get_project(mod.integration_project_id)
@@ -2503,6 +2598,8 @@ class ModIntegration:
             raise IntegrationError(
                 "The resolved provider version does not belong to this mod."
             )
+        if mod.integration_provider == MODRINTH and not ModrinthProvider.matches_type(external, modtype):
+            raise IntegrationError("The selected Modrinth release does not match this package type.")
         if preview is not None:
             if not _dependency_path:
                 preview.update(version=external.management_json(), already_imported=bool(existing))
@@ -2530,6 +2627,10 @@ class ModIntegration:
         stored_minecraft = _stored_minecraft or build.minecraft
         stored_modloader = _stored_modloader or selected_loader
         external.validate_compatibility(stored_minecraft, stored_modloader)
+        if modtype == "PLUGIN":
+            # The modloader column filters builds. A plugin platform is
+            # independent of the modpack's loader.
+            stored_modloader = None
 
         if mod.integration_provider == MODRINTH and (_dependency_context or {}).get("resolve", True):
             project_id = external_id(mod.integration_project_id)
@@ -2614,10 +2715,7 @@ class ModIntegration:
                     external, staged_jar
                 )
                 jar_filesize = staged_jar.stat().st_size
-                with zipfile.ZipFile(
-                    staged_zip, "w", compression=zipfile.ZIP_STORED
-                ) as package:
-                    package.write(staged_jar, f"mods/{installed_jar_filename or jar_filename}")
+                Mod.package_jar(staged_zip, staged_jar, installed_jar_filename or jar_filename, modtype)
                 artifacts.publish(staged_jar, final_jar)
                 artifacts.publish(staged_zip, final_zip)
                 package_md5 = Mod.file_md5(final_zip)

@@ -61,7 +61,7 @@ from models.maven import (
     maven_version_id,
 )
 from models.mcinstance import MCInstanceExportError, MCInstanceJar
-from models.mod import Mod, normalize_modtype
+from models.mod import MOD_TYPES, Mod, normalize_modtype, plugin_slug
 from models.mod_dependency import DependencyError, ModDependency
 from models.mod_integration_settings import IntegrationChangedError, ModIntegrationSettings
 from models.mod_files import ModFiles
@@ -74,7 +74,7 @@ _MISSING = object()
 _SLUG = re.compile(r"^[A-Za-z0-9_-]+$")
 _MD5 = re.compile(r"^[0-9a-fA-F]{32}$")
 _SIDES = {"CLIENT", "SERVER", "BOTH"}
-_MOD_TYPES = {"MOD", "LAUNCHER", "RES", "CONFIG", "BOOTSTRAP", "MCIL", "NONE"}
+_MOD_TYPES = MOD_TYPES | {"MCIL"}
 
 R2 = boto3.client(
     "s3",
@@ -386,16 +386,8 @@ def private_response(response):
 
 
 @write_api_blueprint.errorhandler(ApiRequestProblem)
-def handle_request_problem(error):
-    return jsonify({"error": error.error}), error.status
-
-
 @write_api_blueprint.errorhandler(WriteApiProblem)
 @write_api_blueprint.errorhandler(ModDeletionError)
-def handle_write_problem(error):
-    return jsonify({"error": str(error)}), error.status
-
-
 @write_api_blueprint.errorhandler(IntegrationError)
 @write_api_blueprint.errorhandler(IntegrationChangedError)
 @write_api_blueprint.errorhandler(DependencyError)
@@ -403,7 +395,15 @@ def handle_write_problem(error):
 @write_api_blueprint.errorhandler(IntegrationManifestError)
 @write_api_blueprint.errorhandler(MCInstanceExportError)
 @write_api_blueprint.errorhandler(MavenError)
-def handle_integration_problem(error):
+def handle_write_problem(error):
+    # Blueprint handlers also run for exceptions raised during authentication.
+    if not g.get("write_principal"):
+        current_app.logger.exception("Write API authentication failed")
+        return jsonify(error="Unauthenticated."), 401
+    if isinstance(error, ApiRequestProblem):
+        return jsonify({"error": error.error}), error.status
+    if isinstance(error, (WriteApiProblem, ModDeletionError)):
+        return jsonify({"error": str(error)}), error.status
     return jsonify({"error": str(error)}), 422
 
 
@@ -693,6 +693,10 @@ def _mod_values(data, *, partial=False):
     if modtype is not _MISSING:
         modtype = normalize_modtype(modtype)
     _include(values, "modtype", modtype)
+    if modtype == "PLUGIN":
+        values["side"] = "SERVER"
+        if not partial:
+            values["name"] = plugin_slug(values["name"])
     _include(
         values,
         "enforce",
@@ -718,9 +722,13 @@ def update_mod(slug):
     _permission("mods_manage")
     mod = _mod(slug)
     data = _payload()
-    row = WriteApiStore.update_mod(
-        mod, _mod_values(data, partial=True), _dependencies(data)
-    )
+    values = _mod_values(data, partial=True)
+    plugin = values.get("modtype", mod.get("modtype")) == "PLUGIN"
+    if plugin != (mod.get("modtype") == "PLUGIN") and mod.get("integration_provider"):
+        raise ApiRequestProblem("Disconnect the integration before switching between mods and plugins.", 409)
+    if plugin:
+        values["side"] = "SERVER"
+    row = WriteApiStore.update_mod(mod, values, _dependencies(data))
     return _written(_mod_json(row))
 
 
@@ -922,6 +930,7 @@ def delete_token(token_id):
 def _project_json(project, imported=False):
     return {
         "provider": project.provider,
+        "modtype": project.modtype,
         "project_id": project.project_id,
         "slug": project.slug,
         "title": project.title,
@@ -1396,8 +1405,12 @@ def build_updates(slug, version):
             )
     except (BuildUpdateConflict, DependencyError, MissingDependencyVersionError) as error:
         # Provider imports may already be stored even if the build transaction rolled back.
-        result["error"] = str(error)
-        return _written(result, 409 if isinstance(error, BuildUpdateConflict) else 422)
+        current_app.logger.warning("Could not update build %s", build.id, exc_info=True)
+        if isinstance(error, BuildUpdateConflict):
+            result["error"] = "The build or its available versions changed. Check for updates again."
+            return _written(result, 409)
+        result["error"] = "Could not resolve dependencies for this build. Check the selected versions."
+        return _written(result, 422)
     return _written(result)
 
 
@@ -1433,10 +1446,13 @@ def batch_library_versions():
     for slug, options in releases:
         try:
             result, status = _library_release(slug, options, dry_run=dry_run)
-        except (ApiRequestProblem, WriteApiProblem, IntegrationError, IntegrationChangedError,
-                MavenError, MCInstanceExportError) as error:
-            result = {"error": getattr(error, "error", str(error))}
-            status = getattr(error, "status", 422)
+        except ApiRequestProblem as error:
+            result, status = {"error": error.error}, error.status
+        except (WriteApiProblem, IntegrationError, IntegrationChangedError, MavenError,
+                MCInstanceExportError, DependencyError, MissingDependencyVersionError) as error:
+            current_app.logger.warning("Batch import rejected for mod %r", slug, exc_info=True)
+            result = {"error": "Could not import this release. Check the provider, version and dependencies."}
+            status = error.status if isinstance(error, WriteApiProblem) else 422
         except (OSError, BotoCoreError, ClientError, IntegrityError):
             # Earlier items may already be committed. Report the failure for
             # this item and still invalidate caches for the completed work.
@@ -1456,8 +1472,9 @@ def search_modrinth():
         _validation("q", "The q field is required.")
     if len(query) > 100:
         _validation("q", "The q field may not exceed 100 characters.")
-    projects = provider_for_user(MODRINTH, g.write_principal.user_id).search(query)
-    imported_ids = Mod.get_integration_project_ids(MODRINTH)
+    modtype = _enum(request.args, "modtype", {"MOD", "PLUGIN"}, "MOD")
+    projects = provider_for_user(MODRINTH, g.write_principal.user_id).search(query, modtype=modtype)
+    imported_ids = Mod.get_integration_project_ids(MODRINTH, plugin=modtype == "PLUGIN")
     return _response(
         {
             "projects": [
@@ -1471,10 +1488,13 @@ def search_modrinth():
 @write_api_blueprint.post("/api/integration/modrinth/mod")
 def import_modrinth_mod():
     _permission("mods_create")
-    project_id = _string(_payload(), "project_id", required=True, maximum=64)
+    data = _payload()
+    project_id = _string(data, "project_id", required=True, maximum=64)
+    modtype = _enum(data, "modtype", {"MOD", "PLUGIN"}, "MOD")
     try:
         mod, created = ModIntegration.import_project(
             MODRINTH, external_id(project_id), g.write_principal.user_id,
+            metadata={"modtype": modtype},
             can_link_existing=g.write_principal.allows("mods_manage"),
         )
     except IntegrationLinkPermissionError as error:
@@ -1562,15 +1582,15 @@ def link_provider_version(provider, slug, version):
     if (
         mod.get("integration_provider") != provider
         or not mod.get("integration_project_id")
-        or mod.get("modtype") != "MOD"
+        or mod.get("modtype") not in ({"MOD", "PLUGIN"} if provider == MODRINTH else {"MOD"})
     ):
-        raise ApiRequestProblem(f"Link this MOD to its {provider.title()} project first.")
+        raise ApiRequestProblem(f"Link this entry to its {provider.title()} project first.")
     version_id = _link_version_id(provider, mod, data, force)
     current = _modversion(mod, version)
     existing = current.get("integration_version_id")
     if existing and version_id and existing != version_id:
         raise ApiRequestProblem("This version is already linked to a different release.", 409)
-    with MCInstanceJar.prepare_link(mod["name"], current, md5_repo_url, UPLOAD_FOLDER) as jar:
+    with MCInstanceJar.prepare_link(mod["name"], current, md5_repo_url, UPLOAD_FOLDER, modtype=mod["modtype"]) as jar:
         release_id, source, tracking_only = ModIntegration.verify_version_link(
             mod, current, version_id, jar, force=force
         )

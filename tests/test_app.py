@@ -32,6 +32,87 @@ class SecurityConfigurationTests(unittest.TestCase):
         self.assertTrue(resolve_session_cookie_secure("true"))
 
 
+class PublicErrorTests(unittest.TestCase):
+    def setUp(self):
+        from models.runtime import RuntimeSettings
+
+        with patch("models.session.Session.start_session_loop"), patch("boto3.client"):
+            from app import create_app
+            self.app = create_app(RuntimeSettings.from_environment({"WRITE_API": "true"}))
+        self.app.debug = True
+        self.client = self.app.test_client()
+
+    def test_internal_errors_before_authentication_are_logged_only(self):
+        for path, target in (
+            ("/api/mod", "api.ApiToken.authenticate"),
+            ("/api/token", "api_write.ApiToken.authenticate"),
+            ("/login", "alogin._already_logged_in"),
+        ):
+            with (
+                self.subTest(path=path),
+                patch(target, side_effect=RuntimeError("private server path")),
+                self.assertLogs(self.app.logger, level="ERROR") as logs,
+            ):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 500)
+                self.assertTrue(response.cache_control.no_store)
+                self.assertIn("private server path", logs.output[0])
+                self.assertNotIn(b"private server path", response.data)
+                self.assertNotIn(b"Traceback", response.data)
+                if path.startswith("/api/"):
+                    self.assertEqual(response.json, {"error": "Internal Server Error"})
+
+    def test_write_error_handler_requires_verified_credentials(self):
+        with (
+            patch("api_write.ApiToken.authenticate", side_effect=IntegrationError("private token detail")),
+            self.assertLogs(self.app.logger, level="ERROR"),
+        ):
+            response = self.client.get("/api/token", headers={"Authorization": "Bearer invalid"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json, {"error": "Unauthenticated."})
+
+    def test_http_errors_hide_custom_descriptions_but_keep_protocol_headers(self):
+        from werkzeug.exceptions import BadRequest
+
+        with patch("alogin._already_logged_in", side_effect=BadRequest("private server path")):
+            response = self.client.get("/login")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Bad Request", response.data)
+        self.assertNotIn(b"private server path", response.data)
+        wrong_method = self.client.put("/api/token")
+        self.assertEqual(wrong_method.status_code, 405)
+        self.assertIn("GET", wrong_method.allow)
+
+    def test_public_forms_never_show_management_messages(self):
+        for path in ("/setup", "/login"):
+            with self.client.session_transaction() as state:
+                state["_flashes"] = [("error", "private error"), ("success", "private result")]
+            with patch("asetup.User.any_user_exists", return_value=False):
+                response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b"private", response.data)
+
+    def test_expired_form_message_has_no_server_configuration(self):
+        self.client.get("/login")
+        response = self.client.post("/login", data={"_csrf_token": "ø"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Reload the page", response.data)
+        self.assertNotIn(b"SESSION_COOKIE_SECURE", response.data)
+
+    def test_failed_session_lookup_does_not_flash_database_details(self):
+        with self.client.session_transaction() as state:
+            state["token"] = "unverified"
+        with (
+            patch("models.database.connector.connect", side_effect=ConnectionError("private database host")),
+            patch("models.database.ErrorPrinter.message"),
+            patch("models.database.flash") as flash,
+        ):
+            response = self.client.get("/login")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(b"private database host", response.data)
+        flash.assert_not_called()
+
+
 class ApplicationSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -44,7 +125,9 @@ class ApplicationSmokeTests(unittest.TestCase):
             cls.app_module = importlib.import_module("app")
 
         cls.app_module.app.config.update(TESTING=True)
-        cls.client = cls.app_module.app.test_client()
+
+    def setUp(self):
+        self.client = self.app_module.app.test_client()
 
     def test_application_exposes_its_version(self):
         self.assertEqual(self.app_module.__version__, "1.11.1")
@@ -1900,9 +1983,11 @@ class ApplicationSmokeTests(unittest.TestCase):
         with self.client.session_transaction() as flask_session:
             flask_session["token"] = "valid-test-token"
 
-        mod = SimpleNamespace(id=9)
+        mod = SimpleNamespace(id=9, name="example", integration_provider="MODRINTH", integration_project_id="PROJ")
+        entry = dict(modid=9, name="example", modverid=12, mcversion="1.21.1", version="1.0",
+                     integration_provider="MODRINTH", integration_project_id="PROJ", versions=[])
         build = SimpleNamespace(id=7, minecraft="1.21.1", modloader="FABRIC")
-        latest = SimpleNamespace(version_id="LATEST")
+        latest = SimpleNamespace(version_id="LATEST", version_number="1.1")
         with (
             patch("asite.Session.verify_session", return_value=True),
             patch("asite.Session.get_user_id", return_value=4),
@@ -1914,18 +1999,17 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=True,
             ),
             patch(
-                "asite.Build_modversion.get_integrated_mods",
-                return_value=[
-                    {"id": 9, "name": "example", "pretty_name": "Example"}
-                ],
+                "asite.Build_modversion.get_update_candidates", return_value=[entry],
             ),
             patch("asite.Mod.get_by_id", return_value=mod),
+            patch("asite.Modversion.get_by_integration", return_value=None),
             patch(
-                "asite.ModIntegration.list_versions", return_value=[latest]
+                "asite.ModIntegration.list_versions",
+                return_value=[SimpleNamespace(version_id="BACKFILL", version_number="0.9"), latest],
             ),
             patch(
-                "asite._materialize_integration_version",
-                return_value=SimpleNamespace(version=SimpleNamespace(id=33)),
+                "asite.ModIntegration.materialize",
+                return_value=SimpleNamespace(version=SimpleNamespace(id=33, version="1.1")),
             ) as materialize,
             patch(
                 "asite.ModDependency.inherited_for_build", return_value={9: {"LIB": {"fork"}}}
@@ -1939,11 +2023,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 302)
-        rules.assert_called_once_with("7")
-        materialize.assert_called_once_with(
-            9, "7", "LATEST", build=build, build_rules=rules.return_value
-        )
-        update_all.assert_called_once_with("7", {9: 33}, skip_mods=set())
+        rules.assert_called_once_with(7)
+        self.assertEqual(materialize.call_args.args[:4], (mod, build, "LATEST", 4))
+        self.assertEqual(materialize.call_args.kwargs["_build_rules"], rules.return_value)
+        update_all.assert_called_once_with("7", {9: 33}, expected_versions={9: 12})
 
     def test_failed_provider_lookup_skips_the_mod_in_update_all(self):
         with self.client.session_transaction() as flask_session:
@@ -1955,13 +2038,19 @@ class ApplicationSmokeTests(unittest.TestCase):
             patch("asite.Build.get_modpackid_by_id", return_value=3),
             patch("asite.Build.get_by_id", return_value=SimpleNamespace(id=7)),
             patch("asite.User_modpack.get_user_modpackpermission", return_value=True),
-            patch("asite.Build_modversion.get_integrated_mods", return_value=[{"id": 9, "pretty_name": "Example"}]),
-            patch("asite.latest_provider_version", side_effect=IntegrationError("Maven unavailable")),
+            patch("asite.Build_modversion.get_update_candidates", return_value=[
+                dict(modid=9, name="example", version="1.0", mcversion="1.21.1", versions=[],
+                     integration_provider="MAVEN", integration_project_id="1")
+            ]),
+            patch("asite.Mod.get_by_id", return_value=SimpleNamespace(
+                name="example", integration_provider="MAVEN", integration_project_id="1")),
+            patch("asite.ModIntegration.list_versions", side_effect=IntegrationError("Maven unavailable")) as lookup,
             patch("asite.Build_modversion.update_all_compatible", return_value=0) as update_all,
         ):
             response = self.client.post("/modpackbuild/7", data={"update_all_mods_submit": "1"})
         self.assertEqual(response.status_code, 302)
-        update_all.assert_called_once_with("7", {}, skip_mods={9})
+        lookup.assert_called_once()
+        update_all.assert_not_called()
 
     def test_check_updates_marks_rows_without_importing_or_updating(self):
         with self.client.session_transaction() as flask_session:
@@ -2036,6 +2125,10 @@ class ApplicationSmokeTests(unittest.TestCase):
             optional_mode=0,
         )
 
+        for row in editor.buildlist:
+            row.update(name=f"example-{row['modid']}", version="1.0", mcversion=build.minecraft,
+                       integration_project_id="PROJ" if row["integration_provider"] else None)
+
         def provider_versions(mod, _build, _user_id, *, read_only):
             self.assertTrue(read_only)
             if mod.id == 9:
@@ -2064,21 +2157,15 @@ class ApplicationSmokeTests(unittest.TestCase):
                 return_value=editor,
             ),
             patch(
-                "asite.Build_modversion.get_integrated_mods",
-                return_value=[
-                    {"id": 9, "pretty_name": "Provider Update"},
-                    {"id": 11, "pretty_name": "Provider Current"},
-                ],
+                "asite.Build_modversion.get_update_candidates", return_value=editor.buildlist,
             ),
-            patch(
-                "asite.Mod.get_by_id",
-                side_effect=lambda mod_id: SimpleNamespace(id=mod_id),
-            ),
-            patch(
-                "asite.ModIntegration.list_versions",
-                side_effect=provider_versions,
-            ),
-            patch("asite._materialize_integration_version") as materialize,
+            patch("asite.Mod.get_by_id", side_effect=lambda mod_id: SimpleNamespace(
+                id=mod_id, name=f"example-{mod_id}", integration_project_id="PROJ",
+                integration_provider="MODRINTH" if mod_id == 9 else "MAVEN"
+            )),
+            patch("asite.Modversion.get_by_integration", return_value=None),
+            patch("asite.ModIntegration.list_versions", side_effect=provider_versions),
+            patch("asite.ModIntegration.materialize") as materialize,
             patch("asite.Build_modversion.update_all_compatible") as update_all,
             patch(
                 "asite.DistributionSettings.get_all",
@@ -2711,8 +2798,8 @@ class ApplicationSmokeTests(unittest.TestCase):
                 patch("asite.UPLOAD_FOLDER", directory),
                 patch("asite.R2_BUCKET", None),
             ):
-                with self.assertRaisesRegex(RuntimeError, "database failed"):
-                    self.client.post(
+                with self.assertLogs(self.client.application.logger, level="ERROR") as logs:
+                    response = self.client.post(
                         "/modlibrary",
                         data={
                             "form-submit": "1",
@@ -2727,6 +2814,9 @@ class ApplicationSmokeTests(unittest.TestCase):
                         content_type="multipart/form-data",
                     )
 
+            self.assertEqual(response.status_code, 500)
+            self.assertIn("database failed", logs.output[0])
+            self.assertNotIn(b"database failed", response.data)
             artifact = Path(
                 directory,
                 "example-config",

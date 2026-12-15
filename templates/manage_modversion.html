@@ -51,7 +51,7 @@
                         <form method="post">
                             <button class="btn btn-primary" type="submit" name="verify_zip_submit" value="1">Verify ZIP</button>
                         </form>
-                        {%if mod.modtype in ['MOD', 'LAUNCHER']%}
+                        {%if mod.modtype in ['MOD', 'PLUGIN', 'LAUNCHER']%}
                         <form method="post">
                             <button class="btn btn-info" type="submit" name="jar_action_submit" value="1">{%if jar_ready%}Verify JAR{%else%}Create JAR{%endif%}</button>
                         </form>
@@ -62,6 +62,7 @@
         </div>
     </div>
 
+    {%if mod.modtype != 'PLUGIN'%}
     <div class="card mb-3">
             <div class="card-body">
             <h5 class="card-title">SolderPy Modpack Loader JAR source override</h5>
@@ -79,6 +80,7 @@
         </div>
     </div>
 
+    {%endif%}
     {%if curseforge_mapping%}
     <div class="card mb-3">
         <div class="card-body">

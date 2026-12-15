@@ -8,14 +8,14 @@ import re
 from mysql.connector import IntegrityError, errorcode
 from werkzeug.utils import secure_filename
 
-from .database import Database, transaction
+from .database import Database, JAR_PACKAGE_TYPES, transaction
 from .maven import MAVEN, MavenArtifact, MavenConflict
 from .mod_bootstrap_settings import ModBootstrapSettings
 from .mod_integration_settings import ModIntegrationSettings, SETTINGS_COLUMNS
 from .modversion import ModDeletionError, Modversion
 from .modversion_provider_id import (
     MOD_SOURCE_COLUMNS, MOD_SOURCE_JOIN, VERSION_SOURCE_COLUMNS,
-    VERSION_SOURCE_JOIN, maven_artifact_ids as parse_artifact_ids,
+    VERSION_SOURCE_JOIN, maven_artifact_ids as parse_artifact_ids, project_provider_key, project_row,
 )
 import zipfile
 
@@ -29,7 +29,12 @@ class UploadVerificationError(ValueError):
 
 
 _MAX_UPLOAD_JAR_SIZE = 512 * 1024 * 1024
-MOD_TYPES = frozenset({"MOD", "LAUNCHER", "RES", "CONFIG", "BOOTSTRAP", "NONE"})
+MOD_TYPES = frozenset((*JAR_PACKAGE_TYPES, "RES", "CONFIG", "NONE"))
+
+
+def plugin_slug(slug):
+    """Reserve a separate repository path for a project's server plugin."""
+    return slug if slug.lower().endswith("-plugin") else slug[:248] + "-plugin"
 
 
 def normalize_modtype(value):
@@ -147,7 +152,9 @@ class Mod:
                     side,
                     modtype,
                     notes,
-                    None if integration_provider == MAVEN else integration_provider,
+                    None if integration_provider == MAVEN else project_provider_key(
+                        integration_provider, plugin=modtype == "PLUGIN"
+                    ),
                     None if integration_provider == MAVEN else integration_project_id,
                 ),
             )
@@ -341,7 +348,7 @@ class Mod:
         cur = conn.cursor(dictionary=True)
         try:
             cur.execute("SELECT * FROM mods ORDER BY id ASC")
-            return [cls._from_row(row) for row in cur.fetchall()]
+            return [cls._from_row(project_row(row)) for row in cur.fetchall()]
         finally:
             cur.close()
             conn.close()
@@ -362,7 +369,7 @@ class Mod:
             conn.close()
 
     @classmethod
-    def get_by_integration(cls, provider, project_id):
+    def get_by_integration(cls, provider, project_id, *, plugin=False):
         provider = str(provider).upper()
         if provider == MAVEN:
             mod = cls._find(
@@ -372,7 +379,7 @@ class Mod:
             return mod.for_maven(project_id) if mod else None
         return cls._find(
             "mods.integration_provider = %s AND mods.integration_project_id = %s",
-            (provider, str(project_id)),
+            (project_provider_key(provider, plugin=plugin), str(project_id)),
         )
 
     @classmethod
@@ -399,7 +406,7 @@ class Mod:
                          AND (%s = 'MODRINTH' OR NOT EXISTS (
                              SELECT 1 FROM maven_artifacts WHERE mod_id = mods.id
                          ))""",
-                    (provider, str(project_id), side, now, id,
+                    (project_provider_key(provider, plugin=expected_modtype == "PLUGIN"), str(project_id), side, now, id,
                      expected_modtype or ("CONFIG" if provider == "GITHUB" else "MOD"), provider),
                 )
                 if cur.rowcount != 1:
@@ -430,7 +437,7 @@ class Mod:
                 """SELECT integration_provider, integration_project_id
                    FROM mods WHERE id = %s FOR UPDATE""", (id,),
             )
-            mod = cur.fetchone()
+            mod = project_row(cur.fetchone())
             if not mod:
                 return False
             if provider == MAVEN:
@@ -514,7 +521,7 @@ class Mod:
             return True
 
     @staticmethod
-    def get_integration_project_ids(provider):
+    def get_integration_project_ids(provider, *, plugin=False):
         conn = Database.get_connection()
         cur = conn.cursor(dictionary=True)
         try:
@@ -528,7 +535,7 @@ class Mod:
                 cur.execute(
                     """SELECT integration_project_id FROM mods
                        WHERE integration_provider = %s""",
-                    (provider,),
+                    (project_provider_key(provider, plugin=plugin),),
                 )
             return {
                 str(row["integration_project_id"])
@@ -646,25 +653,63 @@ class Mod:
         return actual_md5
 
     @staticmethod
-    def _archive_jar_path(info):
+    def jar_directory(modtype):
+        return "plugins" if str(modtype).upper() == "PLUGIN" else "mods"
+
+    @staticmethod
+    def package_jar(archive, jar, installed_name, modtype):
+        """Package a verified JAR in the directory used by its loader."""
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as package:
+            package.write(jar, f"{Mod.jar_directory(modtype)}/{installed_name}")
+
+    @staticmethod
+    def repackage_plugin_jar(archive, jar, expected_md5, *, raw=False):
+        """Handle a direct JAR or a single mods/ JAR sent by an older upload form."""
+        if raw:
+            installed_name = jar.name
+            archive.replace(jar)
+        else:
+            installed_name = Mod.single_archive_jar_path(archive, require_only_jar=True)
+            if not installed_name or "/" in installed_name:
+                return None
+            Modversion.normalize_installed_jar_filename(installed_name)
+            Mod.extract_jar_from_zip(archive, output_name=jar.name, require_only_jar=True)
+        digest = (
+            Mod.verify_file_md5(jar, expected_md5, "the raw JAR")
+            if expected_md5 != "0" else Mod.file_md5(jar)
+        )
+        Mod.package_jar(archive, jar, installed_name, "PLUGIN")
+        return installed_name, digest
+
+    @staticmethod
+    def _archive_jar_path(info, modtype="MOD"):
+        directory = Mod.jar_directory(modtype)
         path = PurePosixPath(info.filename.replace("\\", "/"))
         if (
-            not info.is_dir() and len(path.parts) >= 2 and path.parts[0] == "mods"
+            not info.is_dir() and len(path.parts) >= 2 and path.parts[0] == directory
             and ".." not in path.parts and path.suffix.lower() == ".jar"
         ):
-            relative = path.relative_to("mods").as_posix()
+            relative = path.relative_to(directory).as_posix()
             if len(relative) <= 255:
                 return relative
         return None
 
     @staticmethod
-    def single_archive_jar_path(archive):
+    def single_archive_jar_path(archive, modtype="MOD", *, require_only_jar=False):
         """Read only the ZIP index of a prepackaged upload, without extracting it."""
         try:
             with zipfile.ZipFile(archive) as package:
-                paths = filter(None, map(Mod._archive_jar_path, package.infolist()))
-                first = next(paths, None)
-                return first if next(paths, None) is None else None
+                first = None
+                for info in package.infolist():
+                    if info.is_dir():
+                        continue
+                    path = Mod._archive_jar_path(info, modtype)
+                    if not path and not require_only_jar:
+                        continue
+                    if not path or first is not None:
+                        return None
+                    first = path
+                return first
         except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
             return None
 
@@ -676,6 +721,7 @@ class Mod:
         require_only_jar=False,
         allow_any_jar=False,
         return_archive_path=False,
+        modtype="MOD",
     ):
         """Extract one package JAR and optionally verify its MD5.
 
@@ -704,7 +750,7 @@ class Mod:
                             allow_any_jar
                             or (
                                 len(path.parts) >= 2
-                                and path.parts[0] == "mods"
+                                and path.parts[0] == Mod.jar_directory(modtype)
                             )
                         )
                     ):
@@ -716,7 +762,7 @@ class Mod:
                     )
                 if require_only_jar and payload_files != jar_files:
                     raise UploadVerificationError(
-                        "The package contains files other than its single mods JAR."
+                        f"The package contains files other than its single {Mod.jar_directory(modtype)} JAR."
                     )
                 if jar_files[0].file_size > _MAX_UPLOAD_JAR_SIZE:
                     raise UploadVerificationError(
@@ -757,7 +803,7 @@ class Mod:
                     output_path.unlink(missing_ok=True)
                     raise
                 if return_archive_path:
-                    return Mod._archive_jar_path(jar_files[0])
+                    return Mod._archive_jar_path(jar_files[0], modtype)
                 return safe_jar_name
         except UploadVerificationError:
             raise

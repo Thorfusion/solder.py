@@ -1766,7 +1766,8 @@ class PlatformPackExport:
             package
             for package in cls._actual_packages(packages)
             if not (
-                str(package.integration_provider or "").upper() == "MODRINTH"
+                package.modtype != "PLUGIN"
+                and str(package.integration_provider or "").upper() == "MODRINTH"
                 and str(package.integration_project_id or "")
                 in excluded_modrinth_projects
             )
@@ -1860,7 +1861,8 @@ class PlatformPackExport:
             str(package.integration_project_id)
             for package in packages
             if str(package.integration_provider or "").upper() == "MODRINTH" and (
-                not package.integration_version_id
+                package.modtype == "PLUGIN"
+                or not package.integration_version_id
                 or package.membership_id in grouped_memberships
                 or (not launcher_handles_optional and cls._optional_state(package) == 1)
                 or (not launcher_handles_filenames and getattr(package, "installed_jar_filename", None))

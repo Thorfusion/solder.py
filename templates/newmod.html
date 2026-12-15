@@ -2,11 +2,13 @@
 <title>solder.py</title>
 
 {%endblock%}{%block main%}
+{%set selected_type = request.form.get('type', 'PLUGIN' if request.args.get('modtype') == 'PLUGIN' else 'MOD')%}
+{%set selected_side = 'SERVER' if selected_type == 'PLUGIN' else request.form.get('flexRadioDefault', 'BOTH')%}
 <div class="minwidth">
     <form method="post" action="" enctype="multipart/form-data">
         <div class="mb-3">
             <label for="pretty_name" class="form-label">Mod Name</label>
-            <input type="text" class="form-control" name="pretty_name" id="pretty_name" value="{{request.form.get('pretty_name', '')}}" required onkeyup="toslug('name', 'pretty_name')">
+            <input type="text" class="form-control" name="pretty_name" id="pretty_name" value="{{request.form.get('pretty_name', '')}}" required oninput="updateModSlug(this.form)">
         </div>
         <div class="form-check mb-3">
             <input class="form-check-input" type="checkbox"
@@ -43,31 +45,35 @@
             <div class="mb-3 grid1">
                 <label>Select side</label>
                 <div class="form-check">
-                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault1" value="CLIENT" {%if request.form.get('flexRadioDefault') == 'CLIENT'%}checked{%endif%}>
+                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault1" value="CLIENT" {%if selected_side == 'CLIENT'%}checked{%endif%}>
                     <label class="form-check-label" for="flexRadioDefault1">
                         Client
                     </label>
                 </div>
                 <div class="form-check">
-                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault2" value="SERVER" {%if request.form.get('flexRadioDefault') == 'SERVER'%}checked{%endif%}>
+                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault2" value="SERVER" {%if selected_side == 'SERVER'%}checked{%endif%}>
                     <label class="form-check-label" for="flexRadioDefault2">
                         Server
                     </label>
                 </div>
                 <div class="form-check">
-                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault3" value="BOTH" {%if request.form.get('flexRadioDefault', 'BOTH') == 'BOTH'%}checked{%endif%}>
+                    <input class="form-check-input" type="radio" name="flexRadioDefault" id="flexRadioDefault3" value="BOTH" {%if selected_side == 'BOTH'%}checked{%endif%}>
                     <label class="form-check-label" for="flexRadioDefault3">
                         Both
                     </label>
                 </div>
             </div>
-            <div class="mb-3 grid2">
+            <div class="mb-3 grid2" onchange="updateModSlug(this.closest('form'))">
                 <label>Select Type</label>
                 <div class="form-check">
-                    <input class="form-check-input" type="radio" name="type" id="type_MOD" value="MOD" required {%if request.form.get('type', 'MOD') == 'MOD'%}checked{%endif%}>
+                    <input class="form-check-input" type="radio" name="type" id="type_MOD" value="MOD" required {%if selected_type == 'MOD'%}checked{%endif%}>
                     <label class="form-check-label" for="type_MOD">
                         MOD
                     </label>
+                </div>
+                <div class="form-check">
+                    <input class="form-check-input" type="radio" name="type" id="type_PLUGIN" value="PLUGIN" required {%if selected_type == 'PLUGIN'%}checked{%endif%} onchange="this.form.elements.flexRadioDefault.value='SERVER'">
+                    <label class="form-check-label" for="type_PLUGIN">PLUGIN (server only)</label>
                 </div>
                 <div class="form-check">
                     <input class="form-check-input" type="radio" name="type" id="type_LAUNCHER" value="LAUNCHER" required {%if request.form.get('type') == 'LAUNCHER'%}checked{%endif%}>
@@ -105,7 +111,7 @@
             <label for="notes" class="form-label">Notes (private)</label>
             <textarea name="notes" id="notes" class="form-control" rows="5">{{request.form.get('notes', request.form.get('internal_note', ''))}}</textarea>
         </div>
-        <input class="btn btn-success" type="submit" value="Add Mod">
+        <input class="btn btn-success" type="submit" value="Add {{'Plugin' if selected_type == 'PLUGIN' else 'Mod'}}">
     </form>
 </div>
 

@@ -22,11 +22,12 @@ from .compatibility import (
     resolved_minecraft_versions,
     version_is_compatible,
 )
-from .database import Database, transaction
+from .database import Database, JAR_PACKAGE_TYPES, transaction
 from .mod_integration_settings import ModIntegrationSettings, VersionNameTaken
 from .mod_dependency import ModDependency
 from .modversion_provider_id import STORED_RELEASE_FILTER
 from .repository_url import is_repository_component
+from .version_selection import is_upgrade
 
 
 _JAR_FILENAME_CHARS = frozenset(ascii_letters + digits + "._ ()+![]-")
@@ -322,8 +323,8 @@ class Modversion:
         cur.execute(
             """UPDATE mods SET modtype = 'MOD'
                WHERE id = %s
-                 AND (modtype IS NULL OR modtype NOT IN ('MOD', 'BOOTSTRAP', 'LAUNCHER'))""",
-            (mod_id,),
+                 AND (modtype IS NULL OR modtype NOT IN (%s, %s, %s, %s))""",
+            (mod_id, *JAR_PACKAGE_TYPES),
         )
         return True
 
@@ -493,8 +494,12 @@ class Modversion:
                 continue
             ModDependency.check_saved_overrides(graph, dependency_mod_id)
 
+            # The WHERE clause accepts matching or universal rows. Prefer an
+            # explicit Minecraft match first, then an explicit loader match.
             cur.execute(
-                f"""SELECT id
+                f"""SELECT id, version, mcversion,
+                          IF(mcversion IS NULL, 2, 0) +
+                          IF(%s IS NOT NULL AND modloader IS NULL, 1, 0) AS fallback_rank
                    FROM modversions
                    WHERE mod_id = %s
                       AND (
@@ -514,20 +519,10 @@ class Modversion:
                       AND {STORED_RELEASE_FILTER}
                       AND (%s IS NULL OR FIND_IN_SET(%s, modloader) > 0
                            OR modloader IS NULL)
-                    ORDER BY CASE WHEN mcversion = %s
-                                            OR FIND_IN_SET(%s, mcversion) > 0
-                                            OR EXISTS (
-                                                SELECT 1
-                                                FROM modversion_minecraft_versions compatibility
-                                                WHERE compatibility.modversion_id = modversions.id
-                                                  AND compatibility.minecraft_version = %s
-                                            )
-                                  THEN 0 ELSE 1 END,
-                             CASE WHEN FIND_IN_SET(%s, modloader) > 0
-                                  THEN 0 ELSE 1 END,
-                            id DESC
-                   LIMIT 1 FOR UPDATE""",  # nosec B608
+                    ORDER BY fallback_rank, id DESC
+                    FOR UPDATE""",  # nosec B608
                 (
+                    modloader,
                     dependency_mod_id,
                     minecraft,
                     minecraft,
@@ -536,19 +531,24 @@ class Modversion:
                     minecraft,
                     modloader,
                     modloader,
-                    minecraft,
-                    minecraft,
-                    minecraft,
-                    modloader,
                 ),
             )
-            dependency_version = cur.fetchone()
+            candidates = iter(cur.fetchall())
+            dependency_version = next(candidates, None)
             if dependency_version is None:
                 raise MissingDependencyVersionError(
                     dependency_name,
                     minecraft,
                     modloader,
                 )
+            for candidate in candidates:
+                if candidate["fallback_rank"] != dependency_version["fallback_rank"]:
+                    break
+                if is_upgrade(
+                    dependency_version["version"], candidate["version"], minecraft,
+                    current_mc=dependency_version["mcversion"], candidate_mc=candidate["mcversion"],
+                ):
+                    dependency_version = candidate
 
             cur.execute(
                 """INSERT INTO build_modversion
@@ -652,10 +652,8 @@ class Modversion:
                        INNER JOIN modversions ON modversions.mod_id = mods.id
                        SET mods.modtype = 'MOD'
                        WHERE modversions.id = %s
-                         AND (mods.modtype IS NULL
-                              OR mods.modtype NOT IN
-                                 ('MOD', 'BOOTSTRAP', 'LAUNCHER'))""",
-                    (id,),
+                         AND (mods.modtype IS NULL OR mods.modtype NOT IN (%s, %s, %s, %s))""",
+                    (id, *JAR_PACKAGE_TYPES),
                 )
             conn.commit()
         except Exception:

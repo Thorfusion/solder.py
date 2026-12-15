@@ -93,7 +93,8 @@ Create-mod requests require `name` and `pretty_name`. New mods, Maven artifacts
 and integration manifest imports accept descriptions up to 255 characters.
 Create-mod requests may include
 `author`, `description`, `link`, private management `notes`, `side`, `modtype`,
-`enforce`, and `dependencies`.
+`enforce`, and `dependencies`. Setting `modtype` to `PLUGIN` forces `side` to
+`SERVER`.
 `enforce` is a mod-wide boolean that defaults to `true`;
 set it to `false` for SolderPy Modpack Loader packages whose installed files
 may be changed or removed while the package is unchanged. Initial installation
@@ -138,8 +139,10 @@ Authorization: Bearer 12|TOKEN_SECRET
 ```
 
 This checks the build against compatible stored versions, Modrinth releases,
-Maven mappings and GitHub config tags. Local candidates without a Minecraft
-version are skipped. The response lists each proposed change in `updates`
+Maven mappings and GitHub config tags. The first clearly newer compatible
+release in the existing list order wins. Entries with missing Minecraft
+versions or unrecognized version labels are skipped.
+The response lists each proposed change in `updates`
 with `mod_slug`, `current_version`, `available_version`, `provider` and
 `integration_version_id`. The last two are null for a local update.
 
@@ -208,6 +211,26 @@ dependency failure. Any releases already imported remain in the library.
 To add or update a provider-managed mod in a build, send
 `integration_version_id` instead of `mod_version`. solder.py downloads,
 verifies and packages that one release on demand before changing the build.
+
+### Import a Modrinth plugin
+
+Use a token with `mods_create`. Search with
+`GET /api/integration/modrinth/search?q=example&modtype=PLUGIN`, then use
+the returned `project_id` in the import request.
+
+```http
+POST /api/integration/modrinth/mod
+Content-Type: application/json
+Authorization: Bearer 12|TOKEN_SECRET
+
+{"project_id":"PROJECT_ID","modtype":"PLUGIN"}
+```
+
+Use the returned `name` as the local slug. Generated plugin slugs end in
+`-plugin` so the same project can also supply a mod. Use the normal
+`integration-versions` routes with that slug and omit `modloader` when
+importing a plugin release. Check the release's `loaders` for supported
+server platforms. An `installed_jar_filename` applies under `plugins/`.
 
 ### Prepare releases before changing a build
 
@@ -284,7 +307,7 @@ and `errors` before importing releases.
 
 Linking and unlinking require `mods_manage`. Use `modrinth` or `maven` for
 `{provider}`, and use the local slug and version in the path. For Modrinth,
-link the existing `MOD` using a project ID, slug, or HTTPS project URL.
+link the existing `MOD` or `PLUGIN` using a project ID, slug, or HTTPS project URL.
 
 ```http
 PUT /api/integration/modrinth/mod/my-omniconfig
@@ -294,7 +317,8 @@ Authorization: Bearer 12|TOKEN_SECRET
 {"project_id":"n8Lpf41o"}
 ```
 
-The first link sets **Side** from Modrinth's client and server support.
+The first link sets a mod's **Side** from Modrinth's client and server support.
+Plugins always use `SERVER`.
 Repeating the same link keeps later edits. For each existing version, choose
 automatic matching or send a specific Modrinth release ID.
 
@@ -343,7 +367,8 @@ Read the IDs from `mod.maven_artifact_ids` in `GET /api/mod/{slug}/integration`.
 Each stored version reports its own `integration_provider` and
 `integration_project_id`. Available releases include `provider` and `project_id`.
 
-Both providers check the ZIP's MD5 and expect a single JAR under `mods/`.
+Both providers check the ZIP's MD5 and expect a single JAR under `mods/`
+for mods. Modrinth plugins require a single JAR under `plugins/`.
 If the ZIP is missing locally, solder.py reads it from `MD5_REPO_LOCATION`.
 With neither a configured repository nor a local ZIP, a local JAR with a
 stored MD5 also works. A successful link extracts any missing JAR, uploads it

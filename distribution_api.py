@@ -266,7 +266,8 @@ def _director_bundle(pack_slug, selector, bundle_name, setting):
             packages = [
                 package for package in packages
                 if not (
-                    str(package.integration_provider or "").upper() == "MODRINTH"
+                    package.modtype != "PLUGIN"
+                    and str(package.integration_provider or "").upper() == "MODRINTH"
                     and str(package.integration_project_id or "") in launcher_projects
                 )
             ]

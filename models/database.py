@@ -18,6 +18,11 @@ db_name = getenv("DB_DATABASE")
 
 MYSQL_TEXT_MAX_BYTES = 65_535
 
+# Append new roles to preserve the existing MySQL ENUM positions.
+MODTYPE_COLUMN_SQL = "modtype ENUM('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE','PLUGIN') DEFAULT 'MOD'"
+# Detecting a raw JAR must preserve the role of an existing JAR package.
+JAR_PACKAGE_TYPES = ("MOD", "BOOTSTRAP", "LAUNCHER", "PLUGIN")
+
 
 def fits_mysql_text(value: str) -> bool:
     """MySQL TEXT capacity is measured in bytes, including for utf8mb4."""
@@ -809,15 +814,13 @@ class Database:
                SET mods.modtype = 'MOD'
                WHERE CHAR_LENGTH(TRIM(modversions.jarmd5)) = 32
                  AND TRIM(modversions.jarmd5) NOT REGEXP '[^0-9A-Fa-f]'
-                 AND (
-                     mods.modtype IS NULL
-                     OR mods.modtype NOT IN ('MOD', 'BOOTSTRAP', 'LAUNCHER')
-                 )"""
+                 AND (mods.modtype IS NULL OR mods.modtype NOT IN (%s, %s, %s, %s))""",
+            JAR_PACKAGE_TYPES,
         )
 
     @staticmethod
     def migrate_bootstrap_modtype(cur) -> None:
-        """Rename the former MCIL-specific package role without losing rows."""
+        """Expand the package roles, preserving existing MCIL rows as BOOTSTRAP."""
         if not Database.column_exists(cur, "mods", "modtype"):
             return
         cur.execute(
@@ -832,22 +835,18 @@ class Database:
         column_type = str(row[0] if row else "").upper()
         had_mcil = "'MCIL'" in column_type
         had_bootstrap = "'BOOTSTRAP'" in column_type
-        if not had_bootstrap:
+        if had_mcil and not had_bootstrap:
             cur.execute(
                 "ALTER TABLE mods MODIFY modtype "
-                "ENUM('MOD','LAUNCHER','RES','CONFIG','MCIL','BOOTSTRAP','NONE') "
+                "ENUM('MOD','LAUNCHER','RES','CONFIG','MCIL','BOOTSTRAP','NONE','PLUGIN') "
                 "DEFAULT 'MOD'"
             )
         if had_mcil:
             cur.execute(
                 "UPDATE mods SET modtype = 'BOOTSTRAP' WHERE modtype = 'MCIL'"
             )
-        if had_mcil or not had_bootstrap:
-            cur.execute(
-                "ALTER TABLE mods MODIFY modtype "
-                "ENUM('MOD','LAUNCHER','RES','CONFIG','BOOTSTRAP','NONE') "
-                "DEFAULT 'MOD'"
-            )
+        if had_mcil or not had_bootstrap or "'PLUGIN'" not in column_type:
+            cur.execute("ALTER TABLE mods MODIFY " + MODTYPE_COLUMN_SQL)
 
     @staticmethod
     def repair_maven_associations(cur) -> None:
@@ -1029,7 +1028,7 @@ class Database:
             # Connections are also checked while the application is importing,
             # before Flask has established a request context.
             if notify and has_request_context():
-                if request.blueprint in {"api", "write_api", "distribution_api"}:
+                if request.blueprint in {"api", "write_api", "distribution_api", "alogin", "asetup"}:
                     raise DatabaseUnavailable() from error
                 flash("Error connecting to database", "error")
             return None
@@ -1048,7 +1047,7 @@ class Database:
             tables_found = cur.fetchall()
         except Exception as error:
             ErrorPrinter.message("Database setup check failed.", error)
-            if has_request_context():
+            if has_request_context() and request.blueprint != "asetup":
                 flash("An error occurred whilst trying to check database setup", "error")
             return 2
         finally:
@@ -1110,7 +1109,7 @@ class Database:
                           COLLATE=utf8mb4_unicode_ci"""
             )
             cur.execute(
-                """CREATE TABLE IF NOT EXISTS mods (
+                f"""CREATE TABLE IF NOT EXISTS mods (
                         id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                         name VARCHAR(255) NOT NULL UNIQUE,
                         pretty_name VARCHAR(255) DEFAULT(''),
@@ -1121,7 +1120,7 @@ class Database:
                         integration_provider VARCHAR(16),
                         integration_project_id VARCHAR(64),
                         side enum('CLIENT', 'SERVER', 'BOTH') DEFAULT 'BOTH',
-                        modtype enum('MOD', 'LAUNCHER', 'RES', 'CONFIG', 'BOOTSTRAP', 'NONE') DEFAULT 'MOD',
+                        {MODTYPE_COLUMN_SQL},
                         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                         UNIQUE INDEX uq_mods_integration_project
@@ -1287,7 +1286,7 @@ class Database:
             (
                 "mods",
                 "modtype",
-                "ALTER TABLE mods ADD COLUMN modtype ENUM('MOD', 'LAUNCHER', 'RES', 'CONFIG', 'BOOTSTRAP', 'NONE') DEFAULT 'MOD'",
+                "ALTER TABLE mods ADD COLUMN " + MODTYPE_COLUMN_SQL,
             ),
             (
                 "builds",

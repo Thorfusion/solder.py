@@ -9,6 +9,9 @@ from tests.test_write_api import (
 )
 from models.build_modversion import BuildUpdateConflict
 from models.integration import IntegrationError
+from models.mod_dependency import DependencyError
+from models.modversion import MissingDependencyVersionError
+from models.version_selection import is_upgrade
 
 
 PATH = "/api/modpack/example-pack/1.0/updates"
@@ -16,7 +19,7 @@ PATH = "/api/modpack/example-pack/1.0/updates"
 
 def member(mod_id, slug, provider=None):
     return {
-        "modid": mod_id, "name": slug, "modverid": mod_id * 10, "version": "1.0",
+        "modid": mod_id, "name": slug, "modverid": mod_id * 10, "version": "1.0", "mcversion": "1.20.1",
         "integration_provider": provider, "integration_project_id": slug if provider else None,
         "integration_version_id": "old" if provider else None,
         "versions": [{"id": mod_id * 10 + 1, "version": "2.0", "mcversion": "1.20.1"}],
@@ -78,6 +81,58 @@ class BuildUpdateTests(unittest.TestCase):
         self.bump.assert_not_called()
         self.assertTrue(response.cache_control.no_store)
 
+    def test_later_publication_of_an_older_release_never_updates_the_build(self):
+        for provider in ("MAVEN", "MODRINTH"):
+            self.entries[1]["integration_provider"] = self.mod.integration_provider = provider
+            for current, older in (
+                ("2.8.24", "2.7.229"), ("0.12.18", "0.11.60"), ("1.15.8", "1.14.126"),
+                ("4.12.3", "4.11.42"), ("7.2.2", "7.1.66"), ("2.7.2", "2.6.54"),
+                ("1.6.8", "1.6.7"), ("2.8.24", "2.8.24"), ("2.8.24", "2.9.0-fork"),
+            ):
+                with self.subTest(provider=provider, current=current, candidate=older):
+                    self.entries[1]["version"] = "1.20.1-" + current
+                    self.latest.version_number = older
+                    for preview in (True, False):
+                        result = self.client.post(PATH, json={"mods": ["remote"], "dry_run": preview})
+                        self.assertEqual(result.status_code, 200)
+                        self.assertEqual(result.json["errors"], [])
+                        self.assertEqual(result.json["updates"], [])
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_update_skips_backfills_without_reordering_provider_releases(self):
+        self.entries[1]["version"] = "1.20.1-2.8.24-1a2b3c"
+        self.versions.return_value = [
+            SimpleNamespace(version_id=key, version_number=version)
+            for key, version in [("backfill", "2.7.229"), ("old", "2.8.24"),
+                                 ("next", "2.8.25"), ("other", "2.9.0")]
+        ]
+        result = self.client.get(PATH)
+        self.assertEqual(result.json["updates"][1]["integration_version_id"], "next")
+
+    def test_unavailable_provider_and_local_backfill_do_not_trigger_fallbacks(self):
+        self.versions.return_value = []
+        self.entries[0]["versions"][0]["version"] = "0.9"
+        result = self.client.post(PATH, json={"dry_run": False})
+        self.assertEqual(result.json["errors"], [])
+        self.assertEqual(result.json["updates"], [])
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_version_comparisons_are_conservative(self):
+        for current, candidate in (
+            ("1.9", "1.10"), ("v1.2.3.9", "1.2.3.10"), ("1.7.10-1.9", "1.10"),
+            ("2.0-alpha.5", "2.0-beta1"), ("2.0-rc.2", "2.0-rc.10"), ("2.0-rc1", "2.0"),
+        ):
+            with self.subTest(current=current, candidate=candidate):
+                self.assertTrue(is_upgrade(current, candidate, "1.7.10"))
+                self.assertFalse(is_upgrade(candidate, current, "1.7.10"))
+        self.assertTrue(is_upgrade("MULTI-1.9", "1.10", "1.7.10", current_mc="MULTI"))
+        for value in ("1.0.0", "2.0-beta", "2.0+other", "1.12.2-3.0", "nightly", None):
+            self.assertFalse(is_upgrade("1.0", value, "1.7.10"))
+        self.assertFalse(is_upgrade("1.0", "2.0", candidate_channel="beta"))
+        self.assertFalse(is_upgrade("custom", "2.0"))
+
     def test_preview_and_apply_use_the_same_build_dependency_rules(self):
         data = {"mods": ["remote"], "dependency_overrides": {"remote": {"lib": "fork", "omit": None}}}
         self.materialize.return_value = {"dependencies": [], "conflicts": []}
@@ -136,9 +191,16 @@ class BuildUpdateTests(unittest.TestCase):
         self.apply.assert_called_once_with(3, {2: 22}, expected_versions={2: 20}, resolve_dependencies=True)
 
     def test_provider_error_never_falls_back_to_an_unrelated_stored_release(self):
-        self.versions.side_effect = IntegrationError("Provider unavailable")
-        result = self.client.post(PATH, json={"dry_run": False, "resolve_dependencies": False})
-        self.assertEqual(result.json["errors"], [{"mod_slug": "remote", "error": "Provider unavailable"}])
+        self.versions.side_effect = IntegrationError("Provider unavailable at /private/provider")
+        with self.assertLogs("models.build_updates", level="WARNING") as logs:
+            preview = self.client.get(PATH)
+            result = self.client.post(PATH, json={"dry_run": False, "resolve_dependencies": False})
+        self.assertIn("/private/provider", logs.output[0])
+        for response in (preview, result):
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(b"/private/provider", response.data)
+            self.assertEqual([item["mod_slug"] for item in response.json["errors"]], ["remote"])
+            self.assertIn("provider", response.json["errors"][0]["error"])
         self.apply.assert_called_once_with(3, {1: 11}, expected_versions={1: 10}, resolve_dependencies=False)
         self.materialize.assert_not_called()
 
@@ -156,10 +218,18 @@ class BuildUpdateTests(unittest.TestCase):
         self.assertTrue(result.json["errors"])
         self.apply.assert_not_called()
 
-    def test_concurrent_edit_returns_conflict_without_applying_other_changes(self):
-        self.apply.side_effect = BuildUpdateConflict("Build changed.")
-        result = self.client.post(PATH, json={"dry_run": False, "mods": ["local"]})
-        self.assertEqual(result.status_code, 409)
-        self.assertEqual(result.json["updated"], 0)
-        self.assertEqual(result.json["error"], "Build changed.")
+    def test_apply_errors_keep_status_and_log_details_privately(self):
+        for error, status, hint in (
+            (BuildUpdateConflict("private detail"), 409, "Check for updates"),
+            (DependencyError("private detail"), 422, "dependencies"),
+            (MissingDependencyVersionError("private detail", "1.20.1"), 422, "dependencies"),
+        ):
+            with self.subTest(error=type(error)), self.assertLogs(self.client.application.logger) as logs:
+                self.apply.side_effect = error
+                result = self.client.post(PATH, json={"dry_run": False, "mods": ["local"]})
+                self.assertEqual(result.status_code, status)
+                self.assertEqual(result.json["updated"], 0)
+                self.assertIn(hint, result.json["error"])
+                self.assertNotIn(b"private detail", result.data)
+                self.assertIn("private detail", logs.output[0])
         self.lookup.assert_not_called()

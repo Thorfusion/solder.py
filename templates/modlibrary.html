@@ -1,11 +1,14 @@
 {%extends "layout.html"%} {%from "_badges.html" import integration_badge, modtype_badge%} {%from "_modloader_dropdown.html" import modloader_dropdown%}
 {% set active_page = "modlibrary" %}
+{%from "_badges.html" import library_tabs%}
+{%set plugin = modtype == 'PLUGIN'%}
 {%block head%}
 <title>solder.py</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='css/table.css') }}" />
 {%endblock%}{%block main%}
 
 <div class="">
+  {{library_tabs('asite.modlibrary', modtype)}}
   <table class="table table-striped table-hover" id="table">
     <thead class="table-light sticky-md-top">
       <tr>
@@ -47,9 +50,9 @@
 {% endblock %}
 {%block aside%}
 <div class="">
-  <form method="post" action="" enctype="multipart/form-data">
+  <form method="post" action="" enctype="multipart/form-data" data-modtype="{{modtype}}">
     <div class="mb-3">
-      <label for="mod" class="form-label">selected mod</label>
+      <label for="mod" class="form-label">Selected {{'plugin' if plugin else 'mod'}}</label>
       <input type="text" class="form-control" name="mod" id="mod" required onchange="zipfile_mods('mod', 'mcversion', 'version', 'file', '0')">
     </div>
     <div class="mb-3">
@@ -68,7 +71,7 @@
     <div class="form-check">
       <input class="form-check-input" type="radio" name="filetype" id="filetypejar" readonly onclick="return false">
       <label class="form-check-label" for="filetypejar">
-        mod.jar
+        {{'plugin.jar' if plugin else 'mod.jar'}}
       </label>
     </div>
     <div class="form-check">
@@ -87,6 +90,7 @@
       <label for="mcversion" class="form-label">Minecraft Version number</label>
       <input type="text" class="form-control" name="mcversion" id="mcversion" required onchange="zipfile_mods('mod', 'mcversion', 'version', 'file', '0')">
     </div>
+    {%if not plugin%}
     <div class="mb-3">
       <label for="modloader_dropdown" class="form-label">Modloaders</label>
       {{modloader_dropdown(
@@ -96,8 +100,9 @@
         empty_label='All modloaders'
       )}}
     </div>
+    {%endif%}
     <div class="mb-3">
-      <label for="version" class="form-label">Mod Version number</label>
+      <label for="version" class="form-label">{{'Plugin' if plugin else 'Mod'}} Version number</label>
       <input type="text" class="form-control" name="version" id="version" required onchange="zipfile_mods('mod', 'mcversion', 'version', 'file', '0')">
     </div>
     <div class="form-check">
@@ -114,8 +119,7 @@
       <input type="text" class="form-control invisible" name="modid" id="modid" readonly>
     </div>
     <div class="mb-3">
-      <a href="{{ url_for('asite.newmod') }}"><button type="button" class="btn btn-success tablewidth2">New
-          mod</button></a>
+      <a href="{{url_for('asite.newmod', modtype='PLUGIN' if plugin else none)}}" class="btn btn-success tablewidth2">New {{'plugin' if plugin else 'mod'}}</a>
     </div>
     <div class="mb-3">
       <label for="jarmd5" class="form-label">MD5 for jarfile</label>

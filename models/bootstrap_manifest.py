@@ -411,9 +411,9 @@ class BootstrapManifest:
                 raise BootstrapManifestError(
                     "A build package has an invalid install owner."
                 )
-            # Native launcher formats cannot represent advanced group rules.
-            # A grouped package therefore always remains Loader-owned.
-            if group is not None and owner == "launcher":
+            # Only Technic installs the original ZIP with its plugins/ path.
+            # Native mod lists also cannot represent advanced group rules.
+            if owner == "launcher" and (group is not None or (modtype == "PLUGIN" and not technic_native)):
                 owner = "loader"
             managed = owner == "loader"
             enforce = str(
@@ -434,7 +434,7 @@ class BootstrapManifest:
             )
             if state != 2 or grouped:
                 side = getattr(package, "side", "BOTH")
-                if owner == "launcher" and technic_native:
+                if modtype == "PLUGIN" or (owner == "launcher" and technic_native):
                     destinations.add_archive(package, side, membership_id)
                 elif download["format"] == "jar" and (
                     managed or (owner == "launcher" and getattr(package, "installed_jar_filename", None))

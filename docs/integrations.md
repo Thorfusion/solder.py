@@ -9,7 +9,7 @@ Upstream references: [Modrinth API](https://docs.modrinth.com/api/) and the
 
 ## How an import works
 
-1. Open **Browse mods** and search Modrinth for a Minecraft mod.
+1. Open **Modrinth → Mods** and search for a Minecraft mod.
 2. Add the project. solder.py creates a linked mod-library entry but downloads
    no version files. Linking a matching manual `MOD` requires `mods_manage`
    and preserves its local versions and build selections. Other mod types
@@ -56,6 +56,21 @@ server support. All other local metadata, versions, dependencies, repository
 files and build memberships stay in place. Importing an already linked project
 preserves any later edits to **Side**. **Disconnect Modrinth** removes the
 association without deleting materialized versions.
+
+## Modrinth plugins
+
+Open **Modrinth → Plugins**, search and choose **Add plugin**. Import a release
+from **Mod Library → Plugins** or select one in a build. For an existing
+manual `PLUGIN`, use **Link Modrinth** to keep its local slug and versions.
+
+A project that publishes both mods and plugins can appear once in each tab.
+For example, importing `example` as a mod and a plugin creates `example` and
+`example-plugin`. Each entry lists releases for its own type. Plugin ZIPs
+install under `plugins/` and always use the `SERVER` side.
+
+Check **Server platforms** before choosing a release. A hybrid server may
+support both Forge mods and Bukkit plugins. The build's Minecraft version
+still applies, but a modloader such as Forge does not filter out plugins.
 
 ## GitHub config repositories
 
@@ -285,7 +300,7 @@ the exact export-time behavior when
 
 ## Batch integration manifests
 
-**Browse mods** can import a reviewed JSON manifest containing up to 250
+The **Modrinth** page can import a reviewed JSON manifest containing up to 250
 Modrinth projects and Maven artifacts. This lets a person or AI resolve a
 written mod list to stable Modrinth project IDs or exact Maven coordinates
 before an administrator imports it. The importer never guesses from a name.
@@ -311,9 +326,18 @@ Its root contract is:
 }
 ```
 
-A Modrinth item requires `provider: "modrinth"` and `project_id`. A Maven item
-requires `provider: "maven"`, a `repository` object containing `name` and
-`url`, plus `group_id` and `artifact_id`. Maven items can also set `classifier`,
+A Modrinth item requires `provider: "modrinth"` and `project_id`. To import
+the plugin variant, include `modtype` in its entry in `mods`.
+
+```json
+{"provider":"modrinth","project_id":"PROJECT_ID","modtype":"PLUGIN"}
+```
+
+Replace `PROJECT_ID` with the Modrinth project ID. Export keeps the plugin's
+type and `solder_slug`. Maven supports only `MOD` entries.
+
+A Maven item requires `provider: "maven"`, a `repository` object containing
+`name` and `url`, plus `group_id` and `artifact_id`. Maven items can also set `classifier`,
 `modloader`, and a Minecraft mapping:
 
 ```json
@@ -341,7 +365,7 @@ The complete file is limited to 512 KiB and is validated before provider calls b
 Maven entries require `mods_create`, `solder_env`, and the form's
 redistribution confirmation because they may add a trusted repository URL.
 Modrinth-only manifests require `mods_create`. Linking an existing manual
-`MOD` also requires `mods_manage`. Individual provider failures are
+`MOD` or `PLUGIN` also requires `mods_manage`. Individual provider failures are
 reported while other valid items continue importing.
 
 ## Database compatibility

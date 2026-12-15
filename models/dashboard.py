@@ -4,8 +4,10 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .build_modversion import COMPATIBLE_UPDATE_SQL
 from .database import Database
-from .modversion_provider_id import BUILD_CANDIDATE_FILTER, VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN
+from .modversion_provider_id import VERSION_SOURCE_COLUMNS, VERSION_SOURCE_JOIN
+from .version_selection import is_upgrade
 
 
 class Dashboard:
@@ -200,8 +202,11 @@ class Dashboard:
                 data["marked_build"] = cur.fetchone()
 
                 cur.execute(
-                    f"""SELECT COUNT(DISTINCT builds.id) AS item_count,
-                               MIN(builds.id) AS target_id
+                    f"""SELECT builds.id AS build_id, builds.minecraft,
+                               current_version.version AS installed_version,
+                               current_version.mcversion AS current_mc,
+                               candidate.version AS candidate_version,
+                               candidate.mcversion AS candidate_mc
                         FROM build_modversion
                         INNER JOIN modversions current_version
                             ON build_modversion.modversion_id = current_version.id
@@ -209,6 +214,9 @@ class Dashboard:
                             ON build_modversion.build_id = builds.id
                         INNER JOIN modpacks
                             ON builds.modpack_id = modpacks.id
+                        INNER JOIN modversions candidate
+                            ON candidate.mod_id = current_version.mod_id
+                           AND candidate.id <> current_version.id
                         WHERE (%s = 1 OR EXISTS (
                             SELECT 1 FROM user_modpack dashboard_access
                             WHERE dashboard_access.user_id = %s
@@ -219,44 +227,29 @@ class Dashboard:
                               FROM builds latest_build
                               WHERE latest_build.modpack_id = builds.modpack_id
                           )
-                          AND EXISTS (
-                              SELECT 1 FROM modversions candidate
-                              WHERE candidate.mod_id = current_version.mod_id
-                                AND candidate.id > current_version.id
-                                AND {BUILD_CANDIDATE_FILTER}
-                                AND (
-                                     candidate.mcversion IS NULL
-                                     OR candidate.mcversion = builds.minecraft
-                                     OR FIND_IN_SET(builds.minecraft,
-                                                    candidate.mcversion) > 0
-                                     OR (
-                                         candidate.mcversion = 'MULTI'
-                                         AND EXISTS (
-                                             SELECT 1
-                                             FROM modversion_minecraft_versions compatibility
-                                             WHERE compatibility.modversion_id = candidate.id
-                                               AND compatibility.minecraft_version = builds.minecraft
-                                         )
-                                     )
-                                )
-                                AND (builds.modloader IS NULL
-                                     OR FIND_IN_SET(builds.modloader,
-                                                    candidate.modloader) > 0
-                                     OR candidate.modloader IS NULL)
-                          )""",  # nosec B608
+                          AND current_version.mcversion IS NOT NULL
+                          AND current_version.mcversion <> ''
+                          AND {COMPATIBLE_UPDATE_SQL}""",  # nosec B608
                     params,
                 )
-                update_count = cur.fetchone() or {}
-                if update_count.get("item_count"):
+                # Stored releases may have been imported out of order.
+                builds_with_updates = set()
+                for row in cur:
+                    if row["build_id"] not in builds_with_updates and is_upgrade(
+                        row["installed_version"], row["candidate_version"], row["minecraft"],
+                        current_mc=row["current_mc"], candidate_mc=row["candidate_mc"],
+                    ):
+                        builds_with_updates.add(row["build_id"])
+                if builds_with_updates:
                     data["attention"].append(
                         {
                             "title": "Stored updates available",
                             "detail": (
-                                f"{update_count['item_count']} build(s) contain "
+                                f"{len(builds_with_updates)} build(s) contain "
                                 "older compatible mod versions"
                             ),
                             "target": "build",
-                            "target_id": update_count["target_id"],
+                            "target_id": min(builds_with_updates),
                         }
                     )
 

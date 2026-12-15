@@ -85,5 +85,20 @@ class SetupValidationTests(unittest.TestCase):
             response = self.client.post("/setup", data={
                 "setupemail": "admin@example.test", "setuppassword": "never-return-this-password",
             })
+        self.assertEqual(response.status_code, 503)
         self.assertNotIn(b"never-return-this-password", response.data)
         create.assert_not_called()
+
+    def test_setup_timeout_is_logged_but_never_returned_to_the_browser(self):
+        with (
+            patch("asetup.Database.is_setup", return_value=1),
+            patch("asetup.User.any_user_exists", return_value=False),
+            patch("asetup.User.new", side_effect=TimeoutError("private database host")),
+            self.assertLogs(self.app.logger, level="ERROR") as logs,
+        ):
+            response = self.client.post("/setup", data={
+                "setupemail": "admin@example.test", "setuppassword": "password",
+            })
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(b"private database host", response.data)
+        self.assertIn("private database host", logs.output[0])

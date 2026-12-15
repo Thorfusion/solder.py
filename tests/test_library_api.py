@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from flask import Flask
+from mysql.connector import IntegrityError
 
 from tests.test_write_api import (
     ApiPrincipal, FULL_PRINCIPAL, build_row, mod_row, modpack_row, version_row,
@@ -100,11 +101,12 @@ class LibraryApiTests(unittest.TestCase):
     def test_batch_apply_reports_independent_outcomes_in_order(self):
         items = [dict(RELEASE, mod_slug=slug) for slug in ("missing", "disk", "angelica")]
         with self.assertLogs(self.app.logger, level="ERROR"), patch("api_write._library_release", side_effect=[
-            IntegrationError("No compatible release."), OSError("/private/path"), ({"created": False}, 200)
+            IntegrationError("Private provider error"), OSError("/private/path"), ({"created": False}, 200)
         ]) as release:
             response = self.client.post(BATCH, json={"items": items, "dry_run": False})
         self.assertFalse(release.call_args.kwargs["dry_run"])
         self.assertEqual([row["status"] for row in response.json["results"]], [422, 500, 200])
+        self.assertNotIn(b"Private provider error", response.data)
         self.assertNotIn(b"/private/path", response.data)
         self.assertEqual(response.json["results"][0]["mod_slug"], "missing")
 
@@ -174,6 +176,21 @@ class LibraryApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 422)
             self.assertIn("description", response.json["error"])
             create.assert_not_called()
+
+    def test_manifest_keeps_importing_without_exposing_database_or_provider_errors(self):
+        data = {"format": MANIFEST_FORMAT, "version": MANIFEST_VERSION,
+                "mods": [{"provider": "modrinth", "project_id": name} for name in ("first", "second", "third")]}
+        with self.assertLogs("models.integration_manifest") as logs, patch(
+            "models.integration_manifest.ModIntegration.import_project",
+            side_effect=[IntegrityError("private SQL key"), ValueError("private provider value"), (None, True)],
+        ):
+            response = self.client.post(MANIFEST, json=data)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["created"], 1)
+        self.assertEqual([msg.split(":")[0] for msg in response.json["errors"]], ["first", "second"])
+        self.assertNotIn(b"private", response.data)
+        self.assertIn("private SQL key", logs.output[0])
+        self.assertIn("private provider value", logs.output[1])
 
     def test_manifest_validation_and_apply(self):
         data = {"format": MANIFEST_FORMAT, "version": MANIFEST_VERSION,

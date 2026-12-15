@@ -642,7 +642,7 @@ class WriteApiRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7, can_link_existing=True)
+        import_project.assert_called_once_with(MODRINTH, "PROJECT", 7, metadata={"modtype": "MOD"}, can_link_existing=True)
 
     def test_modrinth_import_does_not_reassign_an_unmanageable_slug(self):
         local = SimpleNamespace(
@@ -718,6 +718,25 @@ class WriteApiRouteTests(unittest.TestCase):
                 response = self.client.put(path + "/version/1.0", json=payload)
                 self.assertEqual(response.status_code, expected, response.json)
             verify.assert_not_called()
+
+    def test_modrinth_link_does_not_return_invalid_provider_metadata(self):
+        path = "/api/integration/modrinth/mod/example-mod/version/1.0"
+        mod = mod_row(integration_provider=MODRINTH, integration_project_id="PROJECT")
+        release = {"id": "RELEASE", "files": [{"filename": "mod.jar", "size": "private provider value"}]}
+        with (
+            patch("api_write.WriteApiStore.get_mod", return_value=mod),
+            patch("api_write.WriteApiStore.get_modversion", return_value=version_row()),
+            patch("api_write.MCInstanceJar.prepare_link"),
+            patch.object(ModrinthProvider, "_request_json", return_value=release),
+            patch("api_write.WriteApiStore.link_provider_version") as save,
+            self.assertLogs("models.integration") as logs,
+        ):
+            response = self.client.put(path, json={"version_id": "RELEASE"})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("invalid metadata", response.json["error"])
+        self.assertNotIn(b"private provider value", response.data)
+        self.assertIn("private provider value", logs.output[0])
+        save.assert_not_called()
 
     def test_modrinth_link_verifies_legacy_zip_before_saving(self):
         slug = "example-mod"
